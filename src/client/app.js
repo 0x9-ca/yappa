@@ -2793,23 +2793,26 @@ async function sendChat(tab, message, replyId) {
 // Tapping Chat must not take focus from the message box, or a phone's keyboard closes on every send.
 $("send").addEventListener("mousedown", (e) => e.preventDefault());
 
-// Hold Chat to send the same message again, slowly and a few times: every 5 seconds (or just over the
-// channel's slow-mode wait), at most REPEAT_MAX more, stopping when you let go, switch channel or Twitch
-// refuses a send (Twitch drops an identical message within 30 seconds, which is reported and ends it).
+// Hold Chat (0.7 s) to send the message again a few times: the first goes now, then one every 31 seconds
+// (Twitch drops an identical message sent within 30 s, so anything faster is just refused; a slow-mode
+// wait longer than that is respected), at most REPEAT_MAX more. It keeps going after you let go, and ends
+// when you tap the button (it reads "Stop"), switch channel, hide the page, or Twitch refuses a send.
 const HOLD_MS = TEST_TIMING.holdMs || 700;
-const REPEAT_MS = TEST_TIMING.repeatMs || 5000;
+const REPEAT_MS = TEST_TIMING.repeatMs || 31000;
 const REPEAT_MAX = 5;
-let holdTimer = null, repeater = null, firstSendFailed = false; // (the last normal send: a held repeat ends if it was refused)
+let holdTimer = null, repeater = null, firstSendFailed = false, swallowClick = false; // (firstSendFailed: the last normal send was refused)
 
-function stopRepeat() {
+function stopRepeat(why) {
   clearTimeout(holdTimer);
   holdTimer = null;
   if (!repeater) return;
   repeater.stop = true;
   clearTimeout(repeater.timer);
+  const sent = repeater.n + 1, tab = repeater.tab;
   repeater = null;
   $("send").textContent = "Chat";
   $("send").removeAttribute("aria-label");
+  if (why && tab) sysLine(tab, "Stopped repeating after " + sent + " message" + (sent === 1 ? "" : "s") + ": " + why, "err");
 }
 
 function startRepeat() {
@@ -2817,19 +2820,23 @@ function startRepeat() {
   if (!text || !tab || !tab.broadcaster || sending || text.startsWith("/") || $("send").disabled) return;
   const slow = tab.settings && tab.settings.slow_mode ? (tab.settings.slow_mode_wait_time || 30) * 1000 + 500 : 0;
   const gap = Math.max(REPEAT_MS, slow);
-  const rep = (repeater = { stop: false, timer: null, n: 0 });
+  const rep = (repeater = { stop: false, timer: null, n: 0, tab });
   firstSendFailed = false;
   $("send-form").requestSubmit(); // the first send goes the normal way
-  const label = () => { $("send").textContent = (rep.n + 1) + "/" + (REPEAT_MAX + 1); $("send").setAttribute("aria-label", "Sent " + (rep.n + 1) + " of " + (REPEAT_MAX + 1) + ". Keep holding to send again, release to stop."); };
+  const label = () => {
+    $("send").textContent = "Stop " + (rep.n + 1) + "/" + (REPEAT_MAX + 1);
+    $("send").setAttribute("aria-label", "Sent " + (rep.n + 1) + " of " + (REPEAT_MAX + 1) + ". Tap to stop sending it again.");
+  };
   label();
   const next = () => {
     rep.timer = setTimeout(async () => {
-      if (rep.stop || active !== tab) return stopRepeat();
+      if (rep.stop) return;
+      if (active !== tab) return stopRepeat("you switched channel.");
       if (sending) return next(); // the previous send hasn't come back yet
-      if (firstSendFailed) return stopRepeat();
+      if (firstSendFailed) return stopRepeat("Twitch refused the first one" + ($("send-error").textContent ? " (" + $("send-error").textContent + ")" : "") + ".");
       const r = await sendChat(tab, text);
       if (rep.stop) return;
-      if (!r.ok) { $("send-error").textContent = r.error; show("send-error", true); return stopRepeat(); }
+      if (!r.ok) { $("send-error").textContent = r.error; show("send-error", true); return stopRepeat(r.error); }
       window.toolsSent?.(tab);
       rep.n++;
       label();
@@ -2841,18 +2848,20 @@ function startRepeat() {
 }
 
 $("send").addEventListener("pointerdown", (e) => {
-  if (e.button > 0 || $("send").disabled) return;
+  if (e.button > 0) return;
+  if (repeater) { swallowClick = true; setTimeout(() => { swallowClick = false; }, 600); stopRepeat(); return; } // a tap while repeating stops it (and sends nothing)
+  if ($("send").disabled) return;
   clearTimeout(holdTimer);
   holdTimer = setTimeout(startRepeat, HOLD_MS);
 });
-// The release is listened for on the whole page: the button is disabled while a send is in flight, and a
-// disabled button can miss its own pointerup (the repeat would then never end).
-for (const ev of ["pointerup", "pointercancel", "touchend", "touchcancel", "mouseup", "blur"]) (ev === "blur" ? window : document).addEventListener(ev, stopRepeat, true);
+// Letting go (anywhere: a disabled button can miss its own release) before the hold time is up is just a tap.
+for (const ev of ["pointerup", "pointercancel", "touchend", "touchcancel", "mouseup"]) document.addEventListener(ev, () => { clearTimeout(holdTimer); holdTimer = null; }, true);
 $("send").addEventListener("contextmenu", (e) => e.preventDefault()); // a long press must not open the phone's menu
-document.addEventListener("visibilitychange", () => { if (document.hidden) stopRepeat(); });
+document.addEventListener("visibilitychange", () => { if (document.hidden) stopRepeat("the page was hidden."); });
 
 $("send-form").addEventListener("submit", async (e) => {
   e.preventDefault();
+  if (swallowClick) { swallowClick = false; return; } // that tap only stopped a repeat
   const text = composer.getText().trim();
   const tab = active;
   // Enter calls requestSubmit(), which works even while the button is disabled.

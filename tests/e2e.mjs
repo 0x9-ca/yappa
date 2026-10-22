@@ -1973,51 +1973,62 @@ followingMode = "ok";
   await page.click("#search-close");
   await page.evaluate(() => closeTab(tabs.get("deepchan")));
 }
-// Holding Chat repeats the message, slowly, a few times, and stops when you let go or Twitch refuses one.
+// Holding Chat repeats the message, slowly, a few times; tapping it again (or a refused send) ends that.
 {
   await page.evaluate(() => { activate(tabs.get("yappa")); active.settings = { ...(active.settings || {}), slow_mode: false }; });
   await settle(100);
-  const hold = async (ms, text) => {
-    await page.evaluate((t) => composer.setText(t), text);
-    const n0 = log.sent.length;
+  const press = async (ms) => { // (0 = a plain tap)
     const box = await page.locator("#send").boundingBox();
     await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
     await page.mouse.down();
-    await page.waitForTimeout(ms);
-    const label = await page.textContent("#send");
+    if (ms) await page.waitForTimeout(ms);
     await page.mouse.up();
-    await settle(400);
-    return { sent: log.sent.slice(n0), label };
   };
-  const quick = await hold(20, "tap once");
-  check("a normal tap still sends exactly once", quick.sent.length === 1 && quick.sent[0] === "tap once" && quick.label === "Chat", JSON.stringify(quick));
-  const held = await hold(150 + 200 * 2 + 120, "again and again");
-  check("holding sends it again every so often while held, showing the count, then stops on release",
-    held.sent.length >= 3 && held.sent.length <= 4 && held.sent.every((m) => m === "again and again") && /^\d\/6$/.test(held.label) && (await page.textContent("#send")) === "Chat", JSON.stringify(held));
-  const after = log.sent.length;
-  await page.waitForTimeout(600);
-  check("nothing more is sent after letting go", log.sent.length === after);
-  const long = await hold(150 + 200 * 9, "capped");
-  check("a long hold is capped (1 + 5 sends at most)", long.sent.length === 6 && long.sent.every((m) => m === "capped"), JSON.stringify(long.sent.length));
-  // Let go while the first send is still in flight (the button is disabled then): it must still end.
-  slowSend = 700;
-  const inflight = await hold(150 + 300, "mid-flight");
-  slowSend = 0;
+  const sentOf = (t) => log.sent.filter((m) => m === t).length;
+  await page.evaluate(() => composer.setText("tap once"));
+  await press(0);
+  await settle(300);
+  check("a normal tap still sends exactly once", sentOf("tap once") === 1 && (await page.textContent("#send")) === "Chat");
+  await page.evaluate(() => composer.setText("again and again"));
+  await press(300);
+  await page.waitForFunction(() => document.getElementById("send").textContent.startsWith("Stop"));
+  check("holding sends it now and the button counts, saying Stop", sentOf("again and again") >= 1 && /^Stop \d\/6$/.test(await page.textContent("#send")), await page.textContent("#send"));
+  await page.waitForFunction((n) => document.getElementById("send").textContent === "Stop " + n + "/6", 3, { timeout: 5000 });
+  check("it keeps sending after you let go, one every so often", sentOf("again and again") >= 3 && !(await page.isDisabled("#send")), String(sentOf("again and again")));
+  const before = sentOf("again and again");
+  await press(0);
+  await settle(100);
+  const label = await page.textContent("#send");
   await page.waitForTimeout(700);
-  check("letting go while the send is still in flight ends the repeat", (await page.textContent("#send")) === "Chat" && log.sent.filter((m) => m === "mid-flight").length === 1, JSON.stringify([await page.textContent("#send"), log.sent.filter((m) => m === "mid-flight").length]));
+  check("tapping the button stops it, sending nothing itself", label === "Chat" && sentOf("again and again") === before && (await page.evaluate(() => composer.getText())) === "", JSON.stringify([label, before, sentOf("again and again")]));
+  await page.evaluate(() => composer.setText("capped"));
+  await press(300);
+  await page.waitForFunction(() => document.getElementById("send").textContent === "Chat" && !document.getElementById("send").disabled, null, { timeout: 8000 });
+  await page.waitForTimeout(100);
+  check("left alone it stops by itself after 1 + 5 sends", sentOf("capped") === 6, String(sentOf("capped")));
   sendFailure = "Your message was not sent because it is identical to the previous one you sent less than 30 seconds ago.";
-  const dropped = await hold(150 + 200 * 4, "dupe");
+  await page.evaluate(() => composer.setText("dupe"));
+  await press(300);
+  await page.waitForFunction(() => document.getElementById("send").textContent === "Chat", null, { timeout: 5000 });
   sendFailure = null;
-  check("a refused send ends the repeat and shows why", (log.sendTries || []).filter((m) => m === "dupe").length === 1 && /identical/.test(await page.textContent("#send-error")) && (await page.textContent("#send")) === "Chat");
+  const err = await page.textContent("#send-error");
+  check("a refused send ends the repeat and says so, under the box and in the chat", (log.sendTries || []).filter((m) => m === "dupe").length === 1 && /identical/.test(err) && /Stopped repeating/.test(await page.textContent(".messages:not([hidden])")), err);
   await page.evaluate(() => { show("send-error", false); composer.setText(""); });
-  const slowCase = await (async () => {
-    await page.evaluate(() => { active.settings = { ...active.settings, slow_mode: true, slow_mode_wait_time: 2 }; });
-    const r = await hold(150 + 400, "slow one");
-    await page.evaluate(() => { active.settings = { ...active.settings, slow_mode: false }; });
-    return r;
-  })();
-  check("in slow mode the repeat waits for the slow-mode time (so nothing is repeated within 0.5 s)", slowCase.sent.length === 1, JSON.stringify(slowCase.sent));
-  await page.evaluate(() => { composer.setText(""); });
+  await page.evaluate(() => { active.settings = { ...active.settings, slow_mode: true, slow_mode_wait_time: 2 }; composer.setText("slow one"); });
+  await press(300);
+  await page.waitForTimeout(700);
+  check("in slow mode the repeat waits for the slow-mode time (nothing repeated within 0.7 s)", sentOf("slow one") === 1);
+  await press(0);
+  await page.evaluate(() => { active.settings = { ...active.settings, slow_mode: false }; composer.setText(""); });
+  await settle(100);
+  const other = await page.evaluate(() => { composer.setText("leaving"); return [...tabs.keys()].find((k) => k !== "yappa"); });
+  await press(300);
+  await page.waitForFunction(() => document.getElementById("send").textContent.startsWith("Stop"));
+  await page.evaluate((n) => activate(tabs.get(n)), other);
+  await page.waitForFunction(() => document.getElementById("send").textContent === "Chat", null, { timeout: 3000 });
+  check("switching channel ends the repeat", sentOf("leaving") <= 2);
+  await page.evaluate(() => activate(tabs.get("yappa")));
+  await settle(100);
 }
 // =============== light theme ===============
 {

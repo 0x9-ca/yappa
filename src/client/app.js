@@ -1772,6 +1772,8 @@ function actionButton(label, onClick, danger) {
 }
 
 function renderMessage(tab, ev, opts = {}) {
+  // Your own badges say whether Twitch's duplicate-message rule applies to you here (VIPs, moderators and the broadcaster can repeat themselves).
+  if (me && ev.chatter_user_id === me.userId && !opts.historical) tab.exemptDup = (ev.badges || []).some((b) => ["broadcaster", "moderator", "vip"].includes(b.set_id));
   if (ev.message_id) {
     if (tab.seen.has(ev.message_id)) return;
     tab.seen.add(ev.message_id);
@@ -2799,6 +2801,7 @@ $("send").addEventListener("mousedown", (e) => e.preventDefault());
 // when you tap the button (it reads "Stop"), switch channel, hide the page, or Twitch refuses a send.
 const HOLD_MS = TEST_TIMING.holdMs || 700;
 const REPEAT_MS = TEST_TIMING.repeatMs || 31000;
+const REPEAT_FAST_MS = TEST_TIMING.repeatFastMs || 5000; // for VIPs, moderators and the broadcaster, who Twitch lets repeat themselves
 const REPEAT_MAX = 5;
 let holdTimer = null, repeater = null, firstSendFailed = false, swallowClick = false; // (firstSendFailed: the last normal send was refused)
 
@@ -2818,9 +2821,13 @@ function stopRepeat(why) {
 function startRepeat() {
   const tab = active, text = composer.getText().trim();
   if (!text || !tab || !tab.broadcaster || sending || text.startsWith("/") || $("send").disabled) return;
-  const slow = tab.settings && tab.settings.slow_mode ? (tab.settings.slow_mode_wait_time || 30) * 1000 + 500 : 0;
-  const gap = Math.max(REPEAT_MS, slow);
-  const rep = (repeater = { stop: false, timer: null, n: 0, tab });
+  // How long to leave between sends: 5 s for those exempt from the duplicate rule (and slow mode), else 31 s or the slow-mode wait.
+  const gapFor = () => {
+    const exempt = tab.exemptDup ?? tab.isMod === true;
+    const slow = !exempt && tab.settings && tab.settings.slow_mode ? (tab.settings.slow_mode_wait_time || 30) * 1000 + 500 : 0;
+    return Math.max(exempt ? REPEAT_FAST_MS : REPEAT_MS, slow);
+  };
+  const rep = (repeater = { stop: false, timer: null, n: 0, tab, last: Date.now() });
   firstSendFailed = false;
   $("send-form").requestSubmit(); // the first send goes the normal way
   const label = () => {
@@ -2829,9 +2836,11 @@ function startRepeat() {
   };
   label();
   const next = () => {
+    // (check at the shortest gap, then wait out the rest: your role may only be known once your first message comes back)
     rep.timer = setTimeout(async () => {
       if (rep.stop) return;
       if (active !== tab) return stopRepeat("you switched channel.");
+      if (Date.now() - rep.last < gapFor() - 20) return next();
       if (sending) return next(); // the previous send hasn't come back yet
       if (firstSendFailed) return stopRepeat("Twitch refused the first one" + ($("send-error").textContent ? " (" + $("send-error").textContent + ")" : "") + ".");
       const r = await sendChat(tab, text);
@@ -2839,10 +2848,11 @@ function startRepeat() {
       if (!r.ok) { $("send-error").textContent = r.error; show("send-error", true); return stopRepeat(r.error); }
       window.toolsSent?.(tab);
       rep.n++;
+      rep.last = Date.now();
       label();
       if (rep.n >= REPEAT_MAX) return stopRepeat();
       next();
-    }, gap);
+    }, Math.min(REPEAT_FAST_MS, 1000));
   };
   next();
 }

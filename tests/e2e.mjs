@@ -15,7 +15,7 @@ const browser = await chromium.launch({
 });
 const ctx = await browser.newContext({ viewport: { width: 390, height: 760 }, isMobile: true, hasTouch: true, deviceScaleFactor: process.env.SHOTS ? 2 : 1 }); // 2x only for the README gallery
 // Shorten the app's own waits (color-bump grace, raid countdown, sync delay) so tests don't sit through them.
-await ctx.addInitScript(() => { window.__timing = { bump: 100, raidTick: 60, sync: 60, clipRetry: 150, sayMs: 300, watchdog: 250, find: 60, holdMs: 150, repeatMs: 200 }; });
+await ctx.addInitScript(() => { window.__timing = { bump: 100, raidTick: 60, sync: 60, clipRetry: 150, sayMs: 300, watchdog: 250, find: 60, holdMs: 150, repeatMs: 200, repeatFastMs: 60 }; });
 // Lets the tests wait for "the page has stopped reacting" instead of sleeping a fixed time (see settle()).
 // Anything that can still change the page counts as activity: requests, socket traffic, DOM changes,
 // scrolling and resizing, and short timers that haven't fired yet.
@@ -1976,6 +1976,7 @@ followingMode = "ok";
 // Holding Chat repeats the message, slowly, a few times; tapping it again (or a refused send) ends that.
 {
   await page.evaluate(() => { activate(tabs.get("yappa")); active.settings = { ...(active.settings || {}), slow_mode: false }; });
+  await page.evaluate(() => { active.exemptDup = false; active.isMod = false; }); // (the ordinary, non-exempt case first)
   await settle(100);
   const press = async (ms) => { // (0 = a plain tap)
     const box = await page.locator("#send").boundingBox();
@@ -2020,6 +2021,21 @@ followingMode = "ok";
   check("in slow mode the repeat waits for the slow-mode time (nothing repeated within 0.7 s)", sentOf("slow one") === 1);
   await press(0);
   await page.evaluate(() => { active.settings = { ...active.settings, slow_mode: false }; composer.setText(""); });
+  await settle(100);
+  // A VIP, moderator or broadcaster (known from the badges on their own messages) can repeat quickly: Twitch doesn't apply the duplicate rule to them.
+  cur().send(chat("999", "own-vip", "TestUser", "111", "hello", { badges: [{ set_id: "vip", id: "1" }] }));
+  await page.waitForSelector('li[data-id="own-vip"]', { state: "attached" });
+  check("your own VIP badge marks you exempt from the duplicate rule here", await page.evaluate(() => active.exemptDup === true));
+  await page.evaluate(() => composer.setText("fast one"));
+  await press(300);
+  await page.waitForTimeout(450);
+  const fastCount = sentOf("fast one");
+  await press(0);
+  check("so the repeat goes out quickly for you (several within 0.5 s here, where others wait longer)", fastCount >= 5, String(fastCount));
+  cur().send(chat("999", "own-plain", "TestUser", "111", "hi", {}));
+  await page.waitForSelector('li[data-id="own-plain"]', { state: "attached" });
+  check("and without such a badge you are not", await page.evaluate(() => active.exemptDup === false));
+  await page.evaluate(() => { composer.setText(""); });
   await settle(100);
   const other = await page.evaluate(() => { composer.setText("leaving"); return [...tabs.keys()].find((k) => k !== "yappa"); });
   await press(300);

@@ -51,7 +51,8 @@ WebSocket and Helix API, and it runs as a web app you can install on your phone 
 - Tap an emote for its name and source; tap a name for their user card (badges with a plain-language
   explanation of each, follow age, recent messages, quick timeouts).
 - Optional chat history (via [recent-messages.robotty.de](https://recent-messages.robotty.de/), only after
-  you opt in) with older pages as you scroll up, and gap filling after a reconnect.
+  you opt in) with older pages as you scroll up, and gap filling after a reconnect (a gap too long to fill is
+  marked, with a button to load more). If history can't be loaded, the chat says so and offers Retry.
 - Links to X/Twitter posts show a preview card (author, text, picture, counts); the Worker fetches it from the
   unofficial [mbedfx](https://mbedfx.app) service so your address isn't shared with it. Links to
   images can show the picture too, and Imgur album links a card with the first pictures (opt-in, via Imgur's website API). Both are under Settings → Chat → Link previews.
@@ -86,11 +87,12 @@ WebSocket and Helix API, and it runs as a web app you can install on your phone 
 
 ### Staying on top of things
 
-- **Mentions** (account menu or Alt+M) collects @mentions and highlights from every open channel; **All chats**
-  (Alt+A) shows them all in one feed.
+- **Mentions** (account menu or Alt+M) collects @mentions and highlights from every open channel, including
+  those missed while disconnected; **All chats** (Alt+A) shows them all in one feed.
 - Highlight rules, notifications and sound; go-live alerts for followed channels and a line in chat when a
   channel changes its title or category (only while Yappa is open).
-- Mute filters: hide known bots, `!commands`, and words, phrases or `/patterns/`.
+- Mute filters: hide known bots, `!commands`, and words, phrases or `/patterns/`. Ignored, blocked and muted
+  text is also left out of resub notices and reply quotes.
 - Tap the live chip for uptime and a viewer graph; a countdown shows when slow mode lets you chat again.
 - **Discover** top live streams, browse categories, search channels and see schedules.
 - Whispers, your Twitch block list, and a chip showing your subscription to the open channel.

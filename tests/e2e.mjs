@@ -119,12 +119,14 @@ const MASTER = ["#EXTM3U", '#EXT-X-TWITCH-INFO:NODE="x",USER-IP="1.2.3.4"',
   rendition("360p30", "360p", 640, 360, 30, 630000), rendition("160p30", "160p", 284, 160, 30, 230000),
   rendition("chunked", "1080p60 (source)", 1920, 1080, 60, 6890302),
   '#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="audio_only",NAME="audio_only",AUTOSELECT=NO,DEFAULT=NO\n#EXT-X-STREAM-INF:BANDWIDTH=160000,CODECS="mp4a.40.2",VIDEO="audio_only"\nhttps://use23.playlist.ttvnw.net/v1/playlist/audio_only.m3u8'].join("\n") + "\n";
+let override = null; // a block's own answers: (url, route, json) => true if it answered
 const subFailures = []; // queued error messages for the next /api/chat/subscribe calls
 const svg = (h) => `<svg xmlns="http://www.w3.org/2000/svg" width="56" height="56"><circle cx="28" cy="28" r="26" fill="hsl(${h},70%,55%)"/></svg>`;
 await ctx.route("**/*", async (route) => {
   const u = new URL(route.request().url());
   const j = (d) => route.fulfill({ json: d });
   const body = () => route.request().postDataJSON();
+  if (override && await override(u, route, j)) return;
   if (u.host === "yappa.test") {
     if (u.pathname === "/") return route.fulfill({ body: html, contentType: "text/html", headers: PAGE_HEADERS });
     // Stand-in for hls.js (headless Chromium can't play real Twitch video): records calls.
@@ -2110,7 +2112,7 @@ check("history marks messages deleted before they were loaded", await page.evalu
   // A failed badge/cheermote lookup is retried at the next join, not forgotten all session.
   extrasFail = true;
   await page.evaluate(() => { const t = tabs.get("yappa"); t.loadedExtras = true; return loadTabExtras(t); });
-  check("failed badges/cheermotes lookup → empty for now, retried next join", await page.evaluate(() => tabs.get("yappa").loadedExtras === false && Object.keys(tabs.get("yappa").badges).length === 0));
+  check("failed badges/cheermotes lookup → what we had is kept, retried next join", await page.evaluate(() => { const t = tabs.get("yappa"); return t.loadedExtras === false && !!t.badges["moderator/1"] && t.cheermotes.has("cheer"); }));
   extrasFail = false;
   await page.evaluate(() => { const t = tabs.get("yappa"); return loadTabExtras(t).then(() => { t.loadedExtras = true; }); });
   check("…and a later success sticks", await page.evaluate(() => tabs.get("yappa").loadedExtras === true));
@@ -2165,6 +2167,375 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await page.press("#emote-search", "Enter");
   check("emote picker: Enter right after typing picks the matching emote", (await page.evaluate(() => composer.getText())).startsWith("yappaHype"), await page.evaluate(() => composer.getText()));
   await page.evaluate(() => { composer.setText(""); closePicker(); });
+}
+
+// =============== joining, reconnecting and history when things go wrong (on a page of its own) ===============
+{
+  const keep = await page.evaluate(() => ({ ...localStorage })), keepSync = syncStore, keepOff = syncMockOff;
+  syncMockOff = true;
+  const chans = ["c1", "c2", "c3", "c4", "c5"];
+  chans.forEach((c, i) => { ids[c] = "900" + (i + 1); });
+  const p = await ctx.newPage();
+  await p.addInitScript(() => {
+    Object.assign(window.__timing, { extWait: 300, extTimeout: 900 });
+    if (/slowclock/.test(location.search)) { const real = Date.now; Date.now = () => real() - 120000; }
+  });
+  const pageErrors = [];
+  p.on("pageerror", (e) => pageErrors.push(e.message));
+  let holdWelcome = false, pongs = true;
+  const ps = [], pIrc = [];
+  const welcome = (ws) => ws.send(JSON.stringify({ metadata: { message_type: "session_welcome", message_timestamp: new Date().toISOString() }, payload: { session: { id: ws.sid, keepalive_timeout_seconds: 600 } } }));
+  await p.routeWebSocket(/eventsub\.wss\.twitch\.tv/, (ws) => { ps.push(ws); ws.sid = "p" + ps.length; if (!holdWelcome) welcome(ws); });
+  await p.routeWebSocket(/irc-ws\.chat\.twitch\.tv/, (ws) => { pIrc.push(ws); ws.onMessage((m) => { if (pongs && String(m).startsWith("PING")) ws.send(":tmi.twitch.tv PONG tmi.twitch.tv :yappa\r\n"); }); });
+  const live = (id, user, uid, text, extra = {}, bid = ids.c1) => ps.at(-1).send(chat(bid, id, user, uid, text, extra).replace('"metadata":{', '"metadata":{"message_timestamp":"' + new Date().toISOString() + '",'));
+  const event = (type, ev) => ps.at(-1).send(msg("notification", { subscription: { type }, event: { broadcaster_user_id: ids.c1, ...ev } }));
+  const line = (id, user, uid, text, ts, tags = "") => "@badges=moderator/1;color=;rm-received-ts=" + (ts + 50) + ";display-name=" + user + ";id=" + id + ";tmi-sent-ts=" + ts + ";user-id=" + uid + tags + " :" + user.toLowerCase() + "!x@x PRIVMSG #c1 :" + text;
+  // What the services answer in here; each step sets what it needs.
+  const hist = {}, ext = {}, joins = [], given = new Set();
+  let answerJoin = null, emoteFail = null;
+  override = async (u, route, j) => {
+    const chan = u.pathname.split("/").pop();
+    if (u.host === "recent-messages.robotty.de" && chans.includes(chan)) {
+      const lines = hist[chan] ? hist[chan](u.searchParams) : [];
+      await (lines ? j({ messages: lines }) : route.fulfill({ status: 500, body: "" }));
+      return true;
+    }
+    if (/7tv\.io|betterttv\.net/.test(u.host) && emoteFail) {
+      const how = emoteFail(u);
+      if (how === "hang") return new Promise(() => {}); // never answers
+      if (how) { await route.fulfill({ status: how, body: "" }); return true; }
+    }
+    if (ext[u.pathname]) { await j(ext[u.pathname]); return true; }
+    const b = u.pathname === "/api/chat/subscribe" || u.pathname === "/api/chat/unsubscribe" ? route.request().postDataJSON() : {};
+    if (u.pathname === "/api/chat/unsubscribe" && b.ids.some((i) => given.has(i))) { b.ids.forEach((i) => given.delete(i)); await j({ ok: true }); return true; }
+    if (u.pathname !== "/api/chat/subscribe" || !chans.includes(b.channel)) return false;
+    joins.push(b.channel + "@" + b.session_id);
+    const id = b.channel + "@" + b.session_id;
+    const taken = given.has(id);
+    given.add(id); // (from the moment it's asked for, not from the answer)
+    const failure = answerJoin && await answerJoin(b);
+    if (failure) { given.delete(id); await route.fulfill({ status: 502, json: failure }); return true; }
+    if (taken) { await route.fulfill({ status: 502, json: { ok: false, error: "Subscribe to channel.chat.message failed (409): subscription already exists" } }); return true; } // as Twitch does
+    await j({ ok: true, broadcaster: { id: ids[b.channel], login: b.channel, name: b.channel.toUpperCase() }, isMod: false, subscriptionIds: [id], automod: false, settings: {}, feeds: {} });
+    return true;
+  };
+  let visit = 0;
+  const open = async (list, query = "", extra = {}) => {
+    await page.evaluate(([list, extra]) => { localStorage.setItem("tabs", JSON.stringify(list)); localStorage.setItem("lastChannel", list[0]); localStorage.setItem("chanIds", "{}"); localStorage.removeItem("pinnedVideo"); localStorage.setItem("settings", JSON.stringify({ history: true, video: false, ...extra })); }, [list, extra]);
+    joins.length = 0; given.clear();
+    await p.goto("https://yappa.test/?v=" + ++visit + query + "#" + list[0]);
+  };
+  const joined = (n = 1) => p.waitForFunction((n) => document.querySelectorAll(".tab.joined").length >= n, n, { timeout: 5000 });
+  const text = () => p.evaluate(() => [...active.list.children].map((l) => l.textContent.replace(/ReplySave.*$/, "")).join("\n"));
+  const has = (t, ms = 5000) => p.waitForFunction((t) => active && active.list.textContent.includes(t), t, { timeout: ms }).then(() => true, () => false);
+  const now = () => Date.now();
+
+  // ---- emote services that are slow, down or send nonsense ----
+  hist.c1 = () => [line("e1", "Early", "1", "from history", now() - 60000)];
+  ext["/3/cached/frankerfacez/users/twitch/9001"] = [{ id: 1, code: "NoPicture" }, null, { id: 2, images: { "1x": "https://cdn.betterttv.net/x" } }, { id: 3, code: "GoodOne", images: { "1x": "https://cdn.betterttv.net/frankerfacez_emote/3/1" } }];
+  emoteFail = (u) => (u.pathname.startsWith("/v3/users/") ? "hang" : u.pathname === "/v3/emote-sets/global" ? 503 : 0);
+  await open(chans);
+  await joined(5).catch(() => {});
+  check("an emote service that never answers doesn't keep other channels from joining", (await p.$$(".tab.joined")).length === 5 && await p.evaluate(() => !active.ext.has("catJAM") && active.emotesLogged === undefined));
+  check("...or history and badges from showing", await has("from history", 800) && await p.$eval('li[data-id="e1"]', (l) => !!l.querySelector("img.badge")));
+  check("a malformed entry is skipped, the good ones still load", await p.evaluate(() => active.ext.has("GoodOne") && !active.ext.has("NoPicture") && active.ext.has("uwuDance")));
+  check("the service that didn't answer is named in the chat", await has("Couldn't load 7TV emotes"));
+  emoteFail = null;
+  await p.evaluate(() => { retriedAt = 0; onResume(); });
+  await p.waitForFunction(() => active.ext.has("catJAM") && extGlobal.has("PETPET"), null, { timeout: 3000 }).catch(() => {});
+  check("coming back to the app loads what failed, this channel's and the global emotes", await p.evaluate(() => active.ext.has("catJAM") && active.ext.has("uwuDance") && extGlobal.has("PETPET") && extGlobal.has("OMEGALUL") && active.loadedExtras && !extGlobalFailed));
+  emoteFail = (u) => (u.pathname.startsWith("/v3/users/") ? 503 : 0);
+  await p.evaluate(() => { active.loadedExtras = true; return loadTabExtras(active); });
+  check("a later failure keeps the emotes already loaded", await p.evaluate(() => active.ext.has("catJAM") && active.loadedExtras === false));
+  emoteFail = (u) => (u.pathname.includes("/twitch/") ? 404 : 0);
+  await p.evaluate(() => { active.loadedExtras = true; return loadTabExtras(active); });
+  check("no account with a service (404) isn't a failure", await p.evaluate(() => active.loadedExtras === true));
+  emoteFail = null;
+  await p.evaluate(() => { active.cheermotes.set("4head", active.cheermotes.get("cheer")); });
+  check("a cheer whose name holds a digit is recognised in history", await p.evaluate(() => { const d = document.createElement("div"); appendText(active, d, "4Head100 Cheer1 word5", true); return d.querySelectorAll("img").length === 2 && d.textContent.includes("word5"); }));
+
+  // ---- a gap: live messages during the rejoin, moderation and mentions missed meanwhile ----
+  hist.c1 = hist.c2 = () => [];
+  await open(["c1", "c2"], "", { hidden: [{ id: "66", name: "Pest" }] });
+  await joined(2);
+  const before = now();
+  live("m1", "Rude", "5", "about to be deleted");
+  live("n1", "Other", "7", "in the other tab", {}, ids.c2);
+  await has("about to be deleted");
+  await sleep(30);
+  const lost = now();
+  hist.c1 = (q) => (q.get("after") ? [line("m1", "Rude", "5", "about to be deleted", before, ";rm-deleted=1"), line("g1", "Gap", "8", "said while away", lost), line("g2", "Asker", "9", "@testuser are you there", lost + 1)] : []);
+  hist.c2 = (q) => (q.get("after") ? [line("n1", "Other", "7", "in the other tab", before), line("n2", "Pest", "66", "ignored words", lost)] : []);
+  answerJoin = async (b) => { if (b.channel === "c1") { live("m2", "Quick", "6", "live before the join is answered"); await sleep(80); } };
+  const c2unread = await p.evaluate(() => tabs.get("c2").unread);
+  await ps.at(-1).close();
+  check("a live message during the rejoin doesn't hide what was missed", await has("Caught up on 2 missed messages") && /said while away[^]*live before the join is answered/.test(await text()), await text());
+  answerJoin = null;
+  check("a message deleted while we were away is marked where it already stands", await p.$eval('li[data-id="m1"]', (l) => l.classList.contains("deleted")));
+  check("the gap is settled once fetched", await p.evaluate(() => active.gapFrom === null));
+  await p.waitForSelector('li[data-id="n2"]', { state: "attached" });
+  check("missed messages from someone you ignore don't count as unread", (await p.evaluate(() => tabs.get("c2").unread)) === c2unread, String(c2unread));
+  live("men9", "Later", "10", "@testuser again", { fragments: [{ type: "mention", text: "@testuser", mention: { user_id: "111" } }] });
+  await has("@testuser again");
+  await p.keyboard.press("Alt+m");
+  const mentions = await p.$$eval("#sheet .mention-row .mr-text", (r) => r.map((x) => x.textContent));
+  check("mentions missed while disconnected are in the Mentions list, in time order", mentions.join("|") === "@testuser again|@testuser are you there", mentions.join("|"));
+  await p.keyboard.press("Escape");
+
+  // ---- a gap longer than one fill ----
+  const base = now() - 1300 * 1000;
+  hist.c1 = (q) => {
+    let all = Array.from({ length: 1000 }, (_, i) => ({ i, ts: base + 1000 + i * 1000 }));
+    if (q.get("before")) all = all.filter((m) => m.ts + 50 < Number(q.get("before")));
+    return all.slice(-100).map((m) => line("b" + m.i, "Busy", "20", "busy line " + m.i, m.ts));
+  };
+  await p.evaluate((t) => { active.gapFrom = t; }, base);
+  await ps.at(-1).close();
+  check("a gap too long to fill says so instead of claiming to have caught up", await has("Caught up on the last 800 missed messages; some before that are missing.", 15000), (await text()).slice(-200));
+  const hole = await p.evaluate(() => { const h = active.list.querySelector(".history-hole"), ts = (n) => Number(n.dataset.ts); return h && { next: h.nextElementSibling.dataset.id, sorted: ts(h) <= ts(h.nextElementSibling) && (!h.previousElementSibling || ts(h.previousElementSibling) <= ts(h)) }; });
+  check("the hole is marked just above the oldest message loaded, in time order", !!hole && hole.next === "b200" && hole.sorted, JSON.stringify(hole));
+  await p.click(".history-hole button");
+  await p.waitForSelector('li[data-id="b0"]', { state: "attached", timeout: 10000 }).catch(() => {});
+  await sleep(100);
+  check("Load more fetches the rest of it", await p.evaluate(() => !!active.list.querySelector('[data-id="b0"]') && active.list.querySelectorAll('[data-id^="b"]').length === 1000));
+
+  // ---- the history service failing ----
+  hist.c1 = () => null;
+  await open(["c1"]);
+  await joined();
+  check("history that can't be loaded says so", await has("Couldn't load the chat history."));
+  await p.click('.sys:has-text("load the chat history") button');
+  await sleep(200);
+  check("retrying while it's still down keeps a single line", await p.evaluate(() => active.list.querySelectorAll(".sys.err").length === 1));
+  hist.c1 = () => [line("r1", "Back", "1", "history is back", now() - 5000)];
+  await p.click('.sys:has-text("load the chat history") button');
+  check("Retry loads it and the line goes away", await has("history is back") && await p.evaluate(() => !active.list.querySelector(".sys.err")));
+  live("r2", "Someone", "2", "before the drop");
+  await has("before the drop");
+  hist.c1 = () => null;
+  const from = await p.evaluate(() => active.lastTs);
+  await ps.at(-1).close();
+  check("a gap that can't be fetched says so, and is remembered", await has("Couldn't load all the messages you missed.") && (await p.evaluate(() => active.gapFrom)) === from);
+  hist.c1 = () => [line("r2", "Someone", "2", "before the drop", from - 5), line("r3", "Missed", "3", "missed at last", from + 5)];
+  await p.click('.sys:has-text("messages you missed") button');
+  check("...and Retry fills it", await has("missed at last") && await has("Caught up on 1 missed message.") && await p.evaluate(() => active.gapFrom === null && !active.list.querySelector(".sys.err")));
+
+  // ---- Twitch moving the session ----
+  hist.c1 = () => [];
+  await open(["c1", "c2"]);
+  await joined(2);
+  holdWelcome = true;
+  const first = ps.at(-1);
+  first.send(msg("session_reconnect", { session: { reconnect_url: "wss://eventsub.wss.twitch.tv/ws?r=2" } }));
+  await p.waitForFunction(() => !!migratingSock);
+  await sleep(50);
+  const moved = ps.at(-1);
+  holdWelcome = false;
+  await first.close();
+  await has("Reconnected to #C1");
+  welcome(moved);
+  await sleep(150);
+  check("the old socket dying first: a late welcome doesn't take over from the reconnect", moved !== first && await p.evaluate(() => [...tabs.values()].every((t) => t.joined) && !document.getElementById("send").disabled) && (await p.evaluate(() => sessionId)) !== moved.sid);
+  let release;
+  answerJoin = (b) => (b.channel === "c3" ? new Promise((r) => { release = r; }) : null);
+  await p.evaluate(() => { openTab("c3"); });
+  await sleep(100);
+  ps.at(-1).send(msg("session_reconnect", { session: { reconnect_url: "wss://eventsub.wss.twitch.tv/ws?r=3" } }));
+  await sleep(150);
+  release();
+  answerJoin = null;
+  await p.waitForFunction(() => tabs.get("c3").joined, null, { timeout: 2000 }).catch(() => {});
+  check("a join answered after the session moved still counts", await p.evaluate(() => tabs.get("c3").joined && tabs.get("c3").subIds.length === 1));
+
+  // ---- a socket that never says welcome ----
+  await p.evaluate(() => { welcomeMs = 300; resumedAt = 0; });
+  holdWelcome = true;
+  const count = ps.length;
+  await ps.at(-1).close();
+  await sleep(100);
+  holdWelcome = false;
+  await p.waitForFunction(() => [...tabs.values()].every((t) => t.joined), null, { timeout: 6000 }).catch(() => {});
+  check("a socket that never gets its welcome is replaced", ps.length >= count + 2 && await p.evaluate(() => active.joined), String(ps.length - count));
+
+  // ---- joins that keep failing ----
+  await open(["c1"]);
+  await joined();
+  await p.evaluate(() => { joinRetryMs = 5; });
+  answerJoin = () => ({ ok: false, error: "Network connection lost.", retry: true });
+  joins.length = 0;
+  await p.evaluate(() => openTab("c4"));
+  await p.waitForSelector('.messages:not([hidden]) .sys.err button:has-text("Retry")', { timeout: 5000 });
+  check("a dropped connection while joining is retried a few times, then offers Retry, in one line", joins.length === 5 && await p.evaluate(() => active.list.querySelectorAll(".sys.err").length === 1), joins.length + " joins");
+  answerJoin = null;
+  await p.evaluate(() => { retriedAt = 0; onResume(); });
+  await joined(2);
+  check("coming back to the app joins it after all, and clears the error", await p.evaluate(() => active.login === "c4" && active.joined && !active.list.querySelector(".sys.err")));
+  answerJoin = () => ({ ok: false, error: "No Twitch channel named c5." });
+  joins.length = 0;
+  await p.evaluate(() => openTab("c5"));
+  await has("Couldn't join");
+  await p.evaluate(() => { retriedAt = 0; onResume(); });
+  await sleep(100);
+  check("a wrong channel name isn't tried again when you come back", joins.length === 1);
+  answerJoin = null;
+  await p.click('.messages:not([hidden]) .sys.err button:has-text("Retry")');
+  await p.waitForFunction(() => active.joined, null, { timeout: 2000 }).catch(() => {});
+  check("its Retry button does try", await p.evaluate(() => active.joined));
+
+  // ---- closing and reopening a channel while it joins; a reply doesn't follow you ----
+  let slow = true;
+  answerJoin = async (b) => { if (b.channel === "c3" && slow) { slow = false; await sleep(150); } };
+  await p.evaluate(() => { openTab("c3"); });
+  await sleep(40);
+  await p.evaluate(() => { closeTab(tabs.get("c3")); openTab("c3"); });
+  await p.waitForFunction(() => active.joined, null, { timeout: 2000 }).catch(() => {});
+  answerJoin = null;
+  check("a channel reopened while it was still joining joins, with its own subscription", await p.evaluate(() => active.login === "c3" && active.joined && !active.list.querySelector(".sys.err")), await text());
+  await p.evaluate(() => { setReply({ id: "x1", user: "Bob", text: "hi" }); closeTab(active); });
+  check("closing a tab drops the reply you were writing there", await p.evaluate(() => replyTo === null && document.getElementById("replying").hidden && !!active));
+
+  // ---- a device clock that runs slow ----
+  hist.c1 = () => [line("k1", "Older", "1", "five minutes ago", now() - 300000), line("k2", "Recent", "2", "a minute ago", now() - 60000)];
+  await open(["c1"], "&slowclock=1");
+  await joined();
+  await has("five minutes ago");
+  check("a slow device clock doesn't hide the latest history, nor put it below the join line", /five minutes ago[^]*a minute ago[^]*Joined #C1/.test(await text()), await text());
+
+  // ---- the first-time-chatter connection ----
+  await p.evaluate(() => { resumedAt = 0; ircPongMs = 200; ircMsgAt = Date.now() - 7 * 60000; });
+  const ircBefore = pIrc.length;
+  await sleep(900);
+  const ircAfter = pIrc.length;
+  pongs = false;
+  await p.evaluate(() => { ircMsgAt = Date.now() - 7 * 60000; });
+  await sleep(900);
+  check("a silent IRC connection is asked if it's alive, and replaced only if it doesn't answer", ircAfter === ircBefore && pIrc.length === ircBefore + 1, [ircBefore, ircAfter, pIrc.length].join());
+  pongs = true;
+
+  // ---- hidden people's words in notices and reply quotes ----
+  hist.c1 = () => [];
+  await open(["c1", "c2"], "", { hidden: [{ id: "66", name: "Pest" }], mute: { words: ["slurword"], bots: false, commands: false } });
+  await joined(2);
+  const notice = (id, uid, user, words, sys = user + " resubscribed", bid = ids.c1) => event("channel.chat.notification", { broadcaster_user_id: bid, message_id: id, chatter_user_id: uid, chatter_user_login: user.toLowerCase(), chatter_user_name: user, color: "", badges: [], system_message: sys, notice_type: sys ? "resub" : "announcement", message: { text: words, fragments: [{ type: "text", text: words }] } });
+  notice("s1", "66", "Pest", "rude stuff");
+  notice("s2", "67", "Muted", "a slurword here");
+  notice("s3", "68", "Nice", "thanks all");
+  notice("s4", "66", "Pest", "announced rudeness", "");
+  notice("s5", "66", "Pest", "rude elsewhere", "Pest resubscribed", ids.c2);
+  live("q1", "Answerer", "70", "no", { reply: { parent_message_id: "z", parent_user_id: "66", parent_user_login: "pest", parent_user_name: "Pest", parent_message_body: "quoted rudeness" } });
+  live("q2", "Answerer", "70", "yes", { reply: { parent_message_id: "y", parent_user_id: "68", parent_user_login: "nice", parent_user_name: "Nice", parent_message_body: "quoted kindness" } });
+  live("q3", "Answerer", "70", "hm", { reply: { parent_message_id: "w", parent_user_id: "111", parent_user_login: "testuser", parent_user_name: "testuser", parent_message_body: "my own slurword" } });
+  await p.waitForSelector('li[data-id="q3"]');
+  const seen = () => p.evaluate(() => active.list.innerText);
+  let vis = await seen();
+  check("an ignored person's and a muted resub message is left out; Twitch's line stays", /Pest resubscribed/.test(vis) && /Muted resubscribed/.test(vis) && !/rude stuff|slurword here/.test(vis) && /thanks all/.test(vis), vis);
+  check("a notice that is nothing but their words isn't shown at all", !/announce/.test(vis));
+  check("...nor counted as unread", await p.evaluate(() => tabs.get("c2").unread === 0));
+  check("a reply doesn't quote them; other quotes, and your own words, stay", /Replying to @Pest/.test(vis) && !/quoted rudeness/.test(vis) && /@Nice: quoted kindness/.test(vis) && /my own slurword/.test(vis), vis);
+  await p.evaluate(() => { setHidden({ id: "68", name: "Nice" }, true); setHidden({ id: "66", name: "Pest" }, false); });
+  vis = await seen();
+  check("ignoring or unignoring someone later applies there too; a muted one stays hidden", !/thanks all|quoted kindness/.test(vis) && /rude stuff/.test(vis) && /announced rudeness/.test(vis) && /quoted rudeness/.test(vis) && !/slurword here/.test(vis), vis);
+  await p.evaluate(() => setHidden({ id: "68", name: "Nice" }, false));
+  event("channel.chat.message_delete", { message_id: "s3" });
+  event("channel.chat.clear_user_messages", { target_user_id: "66", target_user_name: "Pest" });
+  await has("Pest was timed out");
+  check("a deleted or banned person's words in a notice are marked like a message", await p.evaluate(() => { const f = (id) => (active.list.querySelector('.user-text[data-id="' + id + '"] .flag.deleted') || {}).textContent; return f("s3") === "Deleted by a moderator" && /timed out or banned/.test(f("s1")) && !f("s2"); }));
+  event("channel.chat.clear", {});
+  await has("Chat was cleared");
+  check("clearing chat marks them too, but not Twitch's own notices", await p.evaluate(() => !!active.list.querySelector('.user-text[data-id="s2"] .flag.deleted') && !active.list.querySelector(".notice.deleted")));
+
+  // ---- who spoke last comes first ----
+  live("w0", "Samwise", "300", "first");
+  for (let i = 0; i < 9; i++) live("w" + (i + 1), "Sa" + i, String(301 + i), "hi");
+  await p.waitForSelector('li[data-id="w9"]');
+  await sleep(5);
+  live("w10", "Samwise", "300", "me again");
+  await p.waitForSelector('li[data-id="w10"]');
+  const sugg = await p.evaluate(() => { noteChatter(active, { chatter_user_login: "saold", chatter_user_name: "SaOld", ts: Date.now() - 3600e3 }); return computeSuggestions("@sa").map((x) => x.user); });
+  check("@ suggests whoever spoke last first; people from older history don't push in", sugg[0] === "Samwise" && !sugg.includes("SaOld") && sugg.length === 8, sugg.join());
+
+  // ---- one message in two channels sharing a chat ----
+  await p.evaluate(() => { window.__pings = 0; ping = () => { window.__pings++; }; settings.sound = true; status.cycle = { enabled: true, changes: 0 }; });
+  const bumps = log.bumps;
+  const at = [{ type: "mention", text: "@testuser", mention: { user_id: "111" } }];
+  live("sh1", "Friend", "400", "@testuser hey", { fragments: at });
+  live("sh1-copy", "Friend", "400", "@testuser hey", { fragments: at, source_message_id: "sh1", source_broadcaster_user_id: ids.c1 }, ids.c2);
+  live("sh2-copy", "Friend", "400", "@testuser copy first", { fragments: at, source_message_id: "sh2", source_broadcaster_user_id: ids.c1 }, ids.c2);
+  live("sh3-copy", "Friend", "400", "@testuser from elsewhere", { fragments: at, source_message_id: "sh3", source_broadcaster_user_id: "12345" }, ids.c2);
+  live("sh3-copy2", "Friend", "400", "@testuser from elsewhere", { fragments: at, source_message_id: "sh3", source_broadcaster_user_id: "12345" }, ids.c2);
+  await p.waitForSelector('li[data-id="sh3-copy2"]', { state: "attached" });
+  check("a mention you're looking at doesn't alert again from another channel's copy; one from elsewhere does, once", (await p.evaluate(() => window.__pings)) === 1, String(await p.evaluate(() => window.__pings)));
+  await p.keyboard.press("Alt+m");
+  check("...and is listed once under Mentions", (await p.$$eval("#sheet .mention-row", (r) => r.filter((x) => x.textContent.includes("@testuser hey")).length)) === 1);
+  await p.keyboard.press("Escape");
+  await p.evaluate(() => { sentIds.add("mine1"); });
+  live("mine1", "TestUser", "111", "my message");
+  live("mine1-copy", "TestUser", "111", "my message", { source_message_id: "mine1", source_broadcaster_user_id: ids.c1 }, ids.c2);
+  await p.waitForSelector('li[data-id="mine1-copy"]', { state: "attached" });
+  await sleep(300);
+  check("your own message coming back in the other channel doesn't change the color again", log.bumps === bumps, String(log.bumps - bumps));
+  await p.evaluate(() => { settings.sound = false; status.cycle.enabled = false; });
+
+  // ---- raids: only follow when nothing is lost, and say what happened ----
+  const raidTo = (to) => event("channel.raid", { from_broadcaster_user_id: ids.c1, from_broadcaster_user_name: "C1", to_broadcaster_user_login: to, to_broadcaster_user_name: to, viewers: 5 });
+  const note = () => p.evaluate(() => { const n = tabs.get("c1").list.querySelectorAll(".notice.raid"); return n[n.length - 1].querySelector(".raid-actions").textContent; });
+  await p.evaluate(() => composer.setText("half a sentence"));
+  raidTo("c2");
+  await has("Not following");
+  check("a raid isn't followed while you have an unsent message", (await note()) === "Go to #c2Not following: you have an unsent message." && (await p.evaluate(() => active.login + composer.getText())) === "c1half a sentence", await note());
+  await p.evaluate(() => { composer.setText(""); raidTickMs = 400; });
+  raidTo("c2");
+  await has("Following in");
+  await p.click('.notice.raid:last-of-type button:has-text("Go to")');
+  await p.waitForFunction(() => active.login === "c2");
+  check("going there yourself ends the countdown and its Stay button", (await note()) === "Go to #c2", await note());
+  await p.evaluate(() => { activate(tabs.get("c1")); raidTickMs = 20; for (let i = 0; tabs.size < 20; i++) tabs.set("full" + i, { login: "full" + i }); }); // (bare stand-ins: only the count matters)
+  raidTo("c5");
+  await has("Couldn't follow");
+  check("a raid that can't be followed at the tab limit says why", /Couldn't follow: 20 tabs are open/.test(await note()) && (await p.evaluate(() => active.login)) === "c1", await note());
+  await p.evaluate(() => { setError(""); for (const k of [...tabs.keys()]) if (k.startsWith("full")) tabs.delete(k); });
+
+  // ---- lists stop growing ----
+  await p.evaluate(() => { window.__fill = (tab, n, tag) => { for (let i = 0; i < n; i++) handleEvent("channel.chat.message", { broadcaster_user_id: tab.broadcaster.id, message_id: tag + i, chatter_user_id: "1", chatter_user_name: "F", chatter_user_login: "f", badges: [], message: { text: "x", fragments: [{ type: "text", text: "row " + tag + i }] } }, Date.now()); }; });
+  const grown = await p.evaluate(async () => {
+    const t = active, out = {};
+    __fill(t, 300, "a");
+    maxRows = 400;
+    t.list.scrollTop -= 1500;
+    await new Promise((r) => setTimeout(r, 60));
+    const top = t.list.getBoundingClientRect().top;
+    const reading = [...t.list.children].find((n) => n.getBoundingClientRect().bottom > top);
+    const y = reading.getBoundingClientRect().top;
+    __fill(t, 200, "b");
+    out.rows = t.list.childElementCount;
+    out.still = reading.isConnected && Math.abs(reading.getBoundingClientRect().top - y) < 2 && !!t.list.querySelector('[data-id="b199"]');
+    out.older = await loadOlder(Object.assign(t, { historyDone: false, historyBefore: 5 }));
+    __fill(t, 600, "c");
+    out.end = t.list.childElementCount;
+    out.follows = atBottom(t) && t.list.textContent.includes("Chat went back to the newest messages");
+    return out;
+  });
+  check("scrolled up, the list stops growing without moving or dropping what you're reading", grown.rows <= 400 && grown.still, JSON.stringify(grown));
+  check("far too far behind, it returns to the newest messages and says so", grown.end <= 1000 && grown.follows, JSON.stringify(grown));
+  const older = await p.evaluate(async () => { const t = active; maxRows = 100; t.historyDone = false; t.historyBefore = 5; const r = await loadOlder(t); return r; });
+  check("a full list doesn't load older history on top (it would be dropped again)", older === false);
+  const searching = await p.evaluate(() => {
+    const bg = tabs.get("c2");
+    maxRows = 1500;
+    filterText = "row d1"; applyFilter();
+    __fill(bg, 1200, "d");
+    __fill(active, 1700, "e");
+    const r = [bg.list.childElementCount, active.list.childElementCount];
+    filterText = ""; applyFilter();
+    return r;
+  });
+  check("a search pauses trimming in its own channel only, and not without end", searching[0] === 1000 && searching[1] > 1000 && searching[1] <= 1500, searching.join());
+
+  check("no errors on that page", pageErrors.length === 0, pageErrors.join(" | "));
+  await p.close();
+  override = null;
+  syncStore = keepSync; syncMockOff = keepOff;
+  await page.evaluate((k) => { localStorage.clear(); for (const [a, b] of Object.entries(k)) localStorage.setItem(a, b); }, keep);
 }
 
 // =============== channel points redemptions that show up in chat ===============

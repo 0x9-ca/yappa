@@ -4417,7 +4417,6 @@ check("history marks messages deleted before they were loaded", await page.evalu
 {
   const modTab = (name) => page.click(`#sheet .browse-tabs button:has-text("${name}")`);
   const modText = () => page.textContent("#sheet .modtools");
-  const gate = () => { let open; const p = new Promise((ok) => { open = ok; }); return [p, open]; };
   // One channel's late answer, with another channel's panel open by then.
   await page.evaluate(() => { tabs.get("otherchan").isMod = true; activate(tabs.get("yappa")); });
   const [shieldWait, shieldGo] = gate();
@@ -4971,8 +4970,11 @@ check("history marks messages deleted before they were loaded", await page.evalu
   check("an error code that is an object's built-in property shows nothing", await p2.$eval("#error", (e) => e.hidden));
 
   // The usual case: not signed in at the new address yet, so the sign-in page and Twitch come in between.
+  // Storage is only touched from a page that isn't the app: one still starting up would write its own data back.
+  const leaveApp = () => p2.goto("https://yappa.test/theme.js");
+  await leaveApp();
   const kept = await p2.evaluate(() => JSON.stringify(localStorage));
-  const fresh = (first = {}) => p2.evaluate((d) => { localStorage.clear(); sessionStorage.clear(); for (const [k, v] of Object.entries(d)) localStorage.setItem(k, v); }, first);
+  const fresh = async (first = {}) => { await leaveApp(); await p2.evaluate((d) => { localStorage.clear(); sessionStorage.clear(); for (const [k, v] of Object.entries(d)) localStorage.setItem(k, v); }, first); };
   const importLink = (data) => "https://yappa.test/?i=" + Math.random() + "#import=" + encodeURIComponent(JSON.stringify(Object.fromEntries(Object.entries(data).map(([k, v]) => [k, typeof v === "string" ? v : JSON.stringify(v)]))));
   syncMockOff = true;
   asked.length = 0;

@@ -5154,7 +5154,7 @@ check("history marks messages deleted before they were loaded", await page.evalu
   const user = (id, extra = {}) => ({ login: "user" + id, userId: id, displayName: "User" + id, avatar: null, missingScopes: [], missingOptionalScopes: [], ...extra });
   const answer = (u, id, extra) => ({ ...(u.searchParams.has("sync") ? { sync: syncStore && { ...syncStore, now: Date.now() } } : {}), twitch: id ? user(id, extra) : null, cycle });
   /** Opens the app in a browser holding `stored` (null: as the last page left it). */
-  const start = async (stored, { wait = true, hash = "", timing = {} } = {}) => {
+  const start = async (stored, { wait = true, hash = "", arrived = "", timing = {} } = {}) => {
     const p = await ctx.newPage();
     p.on("pageerror", (e) => errors.push("fresh page: " + e.message));
     p.on("dialog", (d) => d.accept());
@@ -5163,6 +5163,7 @@ check("history marks messages deleted before they were loaded", await page.evalu
     await p.addInitScript((t) => { Object.assign(window.__timing, t); }, timing);
     await p.goto("https://yappa.test/app.css");
     if (stored) await p.evaluate((o) => { localStorage.clear(); for (const [k, v] of Object.entries(o)) localStorage.setItem(k, typeof v === "string" ? v : JSON.stringify(v)); }, stored);
+    if (arrived) await p.evaluate((c) => sessionStorage.setItem("arrivedChannel", c), arrived);
     await p.goto("https://yappa.test/" + hash);
     if (wait) await p.waitForFunction(() => restored);
     return p;
@@ -5194,6 +5195,21 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await sleep(200);
   check("someone else signing in from another browser tab reloads the page instead of mixing the two", (await p.evaluate(() => window.__reloads)) === 1 && posts() === n && (await p.evaluate(() => me.userId)) === "222");
   await p.close();
+
+  // A channel link opened while signed out (theme.js put it aside) by someone other than the last person here.
+  statusMock = (u) => answer(u, "222");
+  for (const [link, stored, opens, what] of [
+    ["#yappa", dataOfA, true, "a channel link opened before signing in still opens when the account is a different one"],
+    ["#otherchan", { ...dataOfA, lastChannel: "yappa" }, false, "...but not a channel the last person had open"],
+    ["#otherchan", { ...dataOfA, tabs: ["yappa"] }, false, "...or was last on"],
+  ]) {
+    syncStore = { at: ago(60 * MIN), settings: {}, tabs: ["alphachan"], pinned: null };
+    p = await start(stored, { arrived: link });
+    s = await read(p);
+    const want = opens ? ["alphachan", link.slice(1)] : ["alphachan"];
+    check(what, JSON.stringify(s.open) === JSON.stringify(want) && s.active === want.at(-1) && !s.all.includes("private to A"), JSON.stringify(s));
+    await p.close();
+  }
 
   statusMock = (u) => answer(u, "222");
   syncStore = null;

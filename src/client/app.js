@@ -367,6 +367,11 @@ function claimData(userId) {
 }
 
 function switchData(from, to) {
+  // The address may name the previous person's channel (their sign-in ended while it was open), or one
+  // from a link that was just opened: only a channel they had open counts as theirs.
+  const saved = savedJson("tabs");
+  const theirs = [...(Array.isArray(saved) ? saved : []), safeGet("lastChannel")].map(normalizeChannel);
+  const leftover = theirs.includes(normalizeChannel(location.hash.slice(1)));
   // Whatever the previous account hasn't synced exists only here: set it aside until they're back.
   if (settings.sync === false || changedAt) safeSet("account:" + from, JSON.stringify(Object.fromEntries(ACCOUNT_KEYS.map((k) => [k, safeGet(k)]))));
   const kept = savedJson("account:" + to);
@@ -388,7 +393,7 @@ function switchData(from, to) {
   prefetched = prefetchedExtras = null;
   for (const k of Object.keys(chanIds)) delete chanIds[k];
   window.toolsAccountChanged?.();
-  history.replaceState(null, "", "/" + location.search); // the address names the other person's channel
+  if (leftover) history.replaceState(null, "", "/" + location.search);
 }
 
 /** Someone else signed in from another tab of this browser: start over with their data. */

@@ -4,7 +4,9 @@ import swJs from "./client/sw.js";
 import toolsJs from "./client/tools.js";
 import themeJs from "./client/theme.js";
 // Served from our own origin so the page's CSP can stay at script-src 'self' (+ Twitch's player).
-import hlsJs from "hls.js/dist/hls.light.min.js";
+// The relative path matters: wrangler matches the "Text" rule against the path as written here, and the
+// rule's "**/hls.js/..." needs a folder in front. As "hls.js/dist/..." it was bundled as code, not text.
+import hlsJs from "../node_modules/hls.js/dist/hls.light.min.js";
 import appleTouchIcon from "./client/icons/apple-touch-icon.png";
 import favicon32 from "./client/icons/favicon-32.png";
 import icon192 from "./client/icons/icon-192.png";

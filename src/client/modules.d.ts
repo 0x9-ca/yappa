@@ -11,7 +11,7 @@ declare module "*/client/theme.js" {
   const source: string;
   export default source;
 }
-declare module "hls.js/dist/hls.light.min.js" {
+declare module "*/hls.js/dist/hls.light.min.js" {
   const source: string;
   export default source;
 }

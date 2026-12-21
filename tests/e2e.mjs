@@ -111,7 +111,7 @@ let embedScriptFails = false;
 let sessionExpiredMock = false, streamsFail = false, extrasFail = false;
 let masterFails = false;
 let noAvatar = false, noMyClips = false;
-let browseFails = false, clipGate = null, noClipsScope = false, clipCreateError = null, newClipPolls = 0, sendFailure = null;
+let browseFails = false, browseGate = null, clipGate = null, myClipsGap = null, noClipsScope = false, clipCreateError = null, newClipPolls = 0, sendFailure = null;
 const mkClip = (id, title, views, extra = {}) => ({ id, url: "https://clips.twitch.tv/" + id, title, creator: "Clipper" + id.slice(-1), broadcaster: "Yappa", views, createdAt: new Date(Date.now() - 2 * 86400e3).toISOString(), thumbnail: "https://img.test/clip-" + id + ".jpg", duration: 27.4, game: "Just Chatting", ...extra });
 const mkVideo = (id, title, views, seconds, type = "archive") => ({ id, url: "https://www.twitch.tv/videos/" + id, title, type, views, createdAt: new Date(Date.now() - 3 * 86400e3).toISOString(), thumbnail: "https://img.test/vod-" + id + ".jpg", seconds });
 // A master playlist shaped like Twitch's: best first (the source last in the file, as seen live), audio-only at the end.
@@ -150,6 +150,7 @@ await ctx.route("**/*", async (route) => {
     if (u.pathname === "/api/channel/clips" || u.pathname === "/api/channel/videos") {
       log.browse = [...(log.browse || []), u.pathname + u.search];
       if (browseFails) return route.fulfill({ status: 502, json: { ok: false, error: "Couldn't reach Twitch." } });
+      if (browseGate) await browseGate;
       const p = u.searchParams;
       if (discoverRestart && p.get("after")) return route.fulfill({ status: 502, json: { ok: false, error: "Twitch didn't accept that request. Try loading the list again.", restart: true } });
       if (u.pathname === "/api/channel/clips") {
@@ -164,6 +165,7 @@ await ctx.route("**/*", async (route) => {
     }
     if (u.pathname === "/api/clips/create") {
       const b = body(); log.clipCreates = [...(log.clipCreates || []), b];
+      if (clipGate) await clipGate;
       if (noClipsScope) return route.fulfill({ status: 403, json: { ok: false, error: "Missing clips:edit", needsScope: true } });
       if (clipGate) await clipGate;
       if (clipCreateError) return route.fulfill({ status: 502, json: { ok: false, error: clipCreateError } });
@@ -187,6 +189,7 @@ await ctx.route("**/*", async (route) => {
       log.following = (log.following || 0) + 1;
       if (u.searchParams.has("fresh")) log.followingFresh = (log.followingFresh || 0) + 1;
       if (followingMode === "scope") return j({ ok: false, error: "Missing user:read:follows", needsScope: true });
+      if (followingMode === "down") return route.fulfill({ status: 502, json: { ok: false, error: "Couldn't reach Twitch." } });
       if (followingMode === "newlive") return j({ ok: true, live: [{ id: "4040", login: "newstreamer", name: "NewStreamer", title: "just started", game: "Chess", viewers: 5, startedAt: new Date().toISOString() }], channels: [{ id: "4040", login: "newstreamer", name: "NewStreamer" }] });
       return j({ ok: true, more: moreFollowed,
         live: [{ id: "777", login: "targetchan", name: "TargetChan", title: "speedrun attempts", game: "Celeste", viewers: 4321, startedAt: new Date().toISOString() },
@@ -250,6 +253,8 @@ await ctx.route("**/*", async (route) => {
     if (u.pathname === "/api/my/clips") {
       log.mine = [...(log.mine || []), u.search];
       if (noMyClips) return j({ ok: true, clips: [], cursor: null });
+      if (myClipsGap === "endless") return j({ ok: true, clips: [], cursor: String(Number(u.searchParams.get("after") || 0) + 20) });
+      if (myClipsGap === "first" && !u.searchParams.get("after")) return j({ ok: true, clips: [], cursor: "20" });
       if (u.searchParams.get("after") === "20") return j({ ok: true, clips: [mkClip("MineThree", "Third of mine", 7)], cursor: null });
       return j({ ok: true, clips: [mkClip("MineOne", "My first clip", 120), mkClip("MineTwo", "My second clip", 80)], cursor: "20" });
     }
@@ -288,6 +293,7 @@ await ctx.route("**/*", async (route) => {
       return j({ ok: true, streams: [{ id: "1", login: "topstreamer", name: "TopStreamer", title: gid ? "Minecraft run" : "Huge stream", game: gid ? "Minecraft" : "Fortnite", viewers: 45000, startedAt: new Date().toISOString(), thumbnail: "https://img.test/thumb-top.jpg", language: "en" }], cursor: discoverRestart ? "old" : null });
     }
     if (u.pathname === "/api/chat/subscribe") { const b = body(); log.subs.push(b.channel + "@" + b.session_id); log.subBodies = [...(log.subBodies || []), b]; const extra = subExtra ? subExtra(b) : {}; return j({ ok: true, broadcaster: { id: ids[b.channel], login: b.channel, name: { yappa: "Yappa", otherchan: "OtherChan", targetchan: "TargetChan", alphachan: "AlphaChan" }[b.channel] || b.channel }, isMod: b.channel === "yappa" || b.channel === "testuser", subscriptionIds: [b.channel + "-s1", b.channel + "-s2"], automod: b.channel === "yappa", settings: b.channel === "yappa" ? chatSettings : null, ...extra }); }
+    if (u.pathname === "/api/streams") log.streams = (log.streams || 0) + 1;
     if (u.pathname === "/api/streams") return j([{ user_id: "999", title: "Building a chat app", game_name: "Software and Game Development", viewer_count: 1234, started_at: yappaStartedAt }]);
     if (u.pathname === "/api/chat/settings") { const b = body(); log.settings.push(b); Object.assign(chatSettings, b); delete chatSettings.broadcaster_id; return j({ ok: true, settings: chatSettings }); }
     if (u.pathname === "/api/chat/user") return j({ ok: true, user: { id: u.searchParams.get("user_id"), login: "spammer", display_name: "Spammer", description: "I sell followers", profile_image_url: "https://img.test/a.png", broadcaster_type: "", created_at: "2020-01-02T00:00:00Z" }, followedAt: "2024-05-06T00:00:00Z" });
@@ -434,6 +440,10 @@ const settle = async (max = 300) => {
   if (max <= 35) return;
   await page.waitForFunction(() => { const a = window.__act; return !a || (a.inflight === 0 && a.timers === 0 && performance.now() - a.last >= 25); }, null, { timeout: max - 35, polling: "raf" }).catch(() => {});
 };
+/** Waits up to `max` for something that should happen, and says whether it did. */
+const happens = (fn, arg = null, max = 2000) => page.waitForFunction(fn, arg, { timeout: max }).then(() => true, () => false);
+/** A promise and the function that lets it go, for holding a mocked answer back. */
+const gate = () => { let open; const p = new Promise((res) => { open = res; }); return [p, open]; };
 const state = () => page.evaluate(() => ({
   tabs: [...document.querySelectorAll(".tab")].map((t) => t.querySelector(".tab-name").textContent + (t.classList.contains("active") ? "*" : "") + (t.querySelector(".mod-pill").hidden ? "" : "[MOD]") + (t.querySelector(".unread").hidden ? "" : "(" + t.querySelector(".unread").textContent + (t.classList.contains("mentioned") ? "!" : "") + ")")).join(" | "),
   hash: location.hash, input: composer.getText(), placeholder: document.getElementById("message").dataset.placeholder,
@@ -1110,6 +1120,20 @@ check("search from:user filters", vis.join(",") === "card1,u2b" && (await page.t
 await page.fill("#search", "spicy");
 await settle(50);
 check("search by text includes AutoMod items", (await page.textContent("#search-count")) === "1 match");
+const shownIds = () => page.$$eval(".messages:not([hidden]) > li", (ls) => ls.filter((l) => getComputedStyle(l).display !== "none").map((l) => l.dataset.id || l.textContent));
+await page.fill("#search", "translate");
+const byButton = await shownIds();
+await page.fill("#search", "timeout");
+byButton.push(...(await shownIds()));
+check("search ignores the buttons every message carries", byButton.every((x) => /translate|timeout/i.test(x)), JSON.stringify(byButton));
+await page.fill("#search", "omegalul");
+check("search finds an emote by its name", (await shownIds()).join() === "ext1", (await shownIds()).join());
+await page.fill("#search", "from:spam");
+cur().send(chat("999", "u2c", "Spammer", "333", "spam while searching"));
+check("the match count grows with a new match", await happens(() => document.getElementById("search-count").textContent === "3 matches"), await page.textContent("#search-count"));
+await page.evaluate(() => setHidden({ id: "333", name: "Spammer" }, true));
+check("...and doesn't count messages you can't see", await happens(() => document.getElementById("search-count").textContent === "0 matches"), await page.textContent("#search-count"));
+await page.evaluate(() => { setHidden({ id: "333", name: "Spammer" }, false); document.querySelector('li[data-id="u2c"]').remove(); });
 await page.click("#search-close");
 check("closing search restores all", await page.$$eval(".messages:not([hidden]) > li.filtered", (ls) => ls.length) === 0);
 // Highlights + font size
@@ -2151,6 +2175,13 @@ check("without the follows permission: reconnect prompt", (await page.textConten
 await page.keyboard.press("Escape");
 check("Escape closes the list", await page.$eval("#follow-list", (b) => b.hidden));
 followingMode = "ok";
+await page.evaluate(() => { following = null; return loadFollowing(); });
+
+check("a channel can be given as any kind of Twitch link", await page.evaluate(() => ["https://m.twitch.tv/Foo", "twitch.tv/foo", "www.twitch.tv/foo?sr=a", "https://www.twitch.tv/foo/videos", "http://twitch.tv/foo", "m.twitch.tv/foo#x", "#foo", "@foo", "foo"].every((x) => normalizeChannel(x) === "foo")));
+await page.fill("#channel", "https://m.twitch.tv/zetachan");
+check("...and the followed list matches a pasted link", (await page.$$eval("#follow-list .fl-name", (n) => n.map((x) => x.textContent))).join() === "ZetaChan", (await page.textContent("#follow-list")).slice(0, 80));
+await page.fill("#channel", "");
+await page.keyboard.press("Escape");
 
 // =============== follow button ===============
 {
@@ -2176,6 +2207,29 @@ followingMode = "ok";
   await page.evaluate(() => { Object.defineProperty(document, "hidden", { configurable: true, get: () => false }); document.dispatchEvent(new Event("visibilitychange")); });
   await page.waitForFunction(() => document.getElementById("follow-btn").classList.contains("on"));
   check("coming back refreshes it (fresh fetch)", log.following === fb + 1 && log.followingFresh === 1, String(log.followingFresh));
+  // One failed request doesn't hide it for good.
+  followingMode = "down";
+  const fd = log.following;
+  await page.evaluate(() => { following = null; renderInfo(); });
+  await settle(200);
+  await page.evaluate(() => { renderInfo(); renderInfo(); });
+  await settle(200);
+  check("a failed lookup hides the follow button and isn't repeated at once", log.following === fd + 1 && !(await page.isVisible("#follow-btn")), String(log.following - fd));
+  followingMode = "ok";
+  await page.evaluate(() => { followingAt -= 61000; renderInfo(); });
+  check("...but it's tried again after a minute", await happens(() => !document.getElementById("follow-btn").hidden));
+  await page.evaluate(() => loadFollowing());
+  // Coming back after a while looks up who's live, once; a quick switch away and back doesn't.
+  await page.evaluate(() => refreshStreams());
+  const streams0 = log.streams;
+  const comeBack = () => page.evaluate(() => { document.dispatchEvent(new Event("visibilitychange")); window.dispatchEvent(new Event("focus")); });
+  await comeBack();
+  await sleep(450);
+  const quick = log.streams - streams0;
+  await page.evaluate(() => { streamsAt = Date.now() - 20000; });
+  await comeBack();
+  await sleep(450);
+  check("coming back refreshes the live status if it's old, with one request", quick === 0 && log.streams - streams0 === 1, quick + " " + (log.streams - streams0));
   await page.evaluate(() => openTab("yappa"));
   followedExtra = false;
 }
@@ -2261,9 +2315,14 @@ followingMode = "ok";
   await settle(100);
   const c1 = await page.textContent("#search-count");
   check("search offers earlier history while there is more", await page.isVisible("#search-older"), c1);
+  await page.evaluate(() => { active.list.scrollTop = 600; }); // (reading up in the results)
+  await settle(100);
+  const reading = await page.evaluate(() => { const top = active.list.getBoundingClientRect().top; const n = [...active.list.children].find((x) => x.getBoundingClientRect().bottom > top); return { id: n.dataset.id, y: n.getBoundingClientRect().top }; });
   await page.click("#search-older");
   await page.waitForFunction(() => active.list.querySelectorAll(".msg").length === 200, null, { timeout: 5000 });
-  await settle(100);
+  await settle(400);
+  const moved = await page.evaluate((x) => active.list.querySelector('[data-id="' + x.id + '"]').getBoundingClientRect().top - x.y, reading);
+  check("Search earlier keeps your place instead of jumping to the bottom", Math.abs(moved) < 3, String(moved));
   const c2 = await page.textContent("#search-count");
   check("searching earlier history adds matches from the older page", parseInt(c2) > parseInt(c1), c1 + " -> " + c2);
   await page.click("#search-older");
@@ -2837,6 +2896,8 @@ check("history marks messages deleted before they were loaded", await page.evalu
   check("a notice that is nothing but their words isn't shown at all", !/announce/.test(vis));
   check("...nor counted as unread", await p.evaluate(() => tabs.get("c2").unread === 0));
   check("a reply doesn't quote them; other quotes, and your own words, stay", /Replying to @Pest/.test(vis) && !/quoted rudeness/.test(vis) && /@Nice: quoted kindness/.test(vis) && /my own slurword/.test(vis), vis);
+  const finds = (text) => p.evaluate((t) => { filterText = t; applyFilter(); const ids = [...active.list.querySelectorAll(".msg:not(.filtered)")].map((n) => n.dataset.id).join(); filterText = ""; applyFilter(); return ids; }, text);
+  check("search doesn't find their hidden words, only the quotes you can see", (await finds("quoted rudeness")) === "" && (await finds("quoted kindness")) === "q2", JSON.stringify([await finds("quoted rudeness"), await finds("quoted kindness")]));
   await p.evaluate(() => { setHidden({ id: "68", name: "Nice" }, true); setHidden({ id: "66", name: "Pest" }, false); });
   vis = await seen();
   check("ignoring or unignoring someone later applies there too; a muted one stays hidden", !/thanks all|quoted kindness/.test(vis) && /rude stuff/.test(vis) && /announced rudeness/.test(vis) && /quoted rudeness/.test(vis) && !/slurword here/.test(vis), vis);
@@ -3107,6 +3168,36 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await page.evaluate(() => composer.setText(""));
   check("closing removed the embed", (await page.$$("#browse-body iframe")).length === 0);
 
+  // A player that's on stays on while the rest of the window is redrawn.
+  await page.click("#clips-btn");
+  await page.waitForSelector("#browse-body .bcard");
+  const [morePage, sendMore] = gate();
+  browseGate = morePage;
+  await page.click("#browse-body .browse-more");
+  await page.click("#browse-body .bcard");
+  await page.evaluate(() => { window.__frame = document.querySelector(".browse-player"); });
+  const embeds = log.clipEmbeds.length;
+  browseGate = null; sendMore();
+  await page.waitForFunction(() => browse.items.length === 5);
+  await page.evaluate(() => renderBrowse());
+  await settle(200);
+  check("a clip being watched isn't restarted when more clips load", await page.evaluate(() => __frame.isConnected && document.querySelector(".browse-player") === __frame) && log.clipEmbeds.length <= embeds + 1, String(log.clipEmbeds.length - embeds));
+  await page.click('#browse-body button:has-text("Back")');
+  check("...and they're in the list afterwards", (await page.$$("#browse-body .bcard")).length === 5);
+  await page.keyboard.press("Escape");
+  // Keyboard: Load more carries on at the first new clip, and a tab keeps the focus.
+  await page.click("#clips-btn");
+  await page.waitForSelector("#browse-body .browse-more");
+  await page.focus("#browse-body .browse-more");
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => document.querySelectorAll("#browse-body .bcard").length === 5);
+  check("after Load more the focus is on the first new clip", await page.evaluate(() => document.activeElement === document.querySelectorAll("#browse-body .bcard")[3]));
+  await page.focus('#browse-body .browse-tabs button:has-text("Uploads")');
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => document.getElementById("browse-body").textContent.includes("Nothing here yet."));
+  check("switching tabs keeps the focus on the tab", await page.evaluate(() => document.activeElement.textContent === "Uploads" && document.activeElement.classList.contains("on")));
+  await page.keyboard.press("Escape");
+
   // Failures can be retried.
   browseFails = true;
   await page.click("#clips-btn");
@@ -3145,12 +3236,23 @@ check("history marks messages deleted before they were loaded", await page.evalu
   check("live with the permission: a title box and 15 / 30 / 60 second buttons", JSON.stringify(lens) === '["Clip last 15s","Clip last 30s","Clip last 60s"]' && !!(await page.$("#clip-title")), JSON.stringify(lens));
   await page.screenshot({ path: dir + "/t34-clipper.png" });
   await shot("create-clip");
+  // Typing a title while the list is still loading.
+  await page.keyboard.press("Escape");
+  const [firstPage, sendFirst] = gate();
+  browseGate = firstPage;
+  await page.click("#clips-btn");
+  await page.click("#clip-title");
+  await page.keyboard.type("my ti");
+  browseGate = null; sendFirst();
+  await page.waitForSelector("#browse-body .bcard");
+  await page.keyboard.type("tle");
+  check("typing a clip title isn't interrupted by the list arriving", (await page.inputValue("#clip-title")) === "my title" && await page.evaluate(() => document.activeElement === document.getElementById("clip-title")), await page.inputValue("#clip-title"));
   await page.fill("#clip-title", "great play");
   await page.evaluate(() => composer.setText(""));
   const sentBeforeClip = log.sent.length;
   check("the 'post the link in chat' box is on by default", await page.$eval("#clip-post", (c) => c.checked));
-  let sendClip;
-  clipGate = new Promise((res) => { sendClip = res; }); // (so "Creating" is up long enough to be seen)
+  const [firstClip, sendClip] = gate();
+  clipGate = firstClip; // (so "Creating" is up long enough to be seen)
   const creating = page.waitForRequest("**/api/clips/create");
   await page.click('#browse-body .clipper button:has-text("30s")');
   await page.waitForSelector('#browse-body .clipper .state:has-text("Creating")');
@@ -3166,6 +3268,39 @@ check("history marks messages deleted before they were loaded", await page.evalu
   check("the new clip is first in the list, highlighted", await page.$eval("#browse-body .brow", (r) => r.classList.contains("fresh") && r.querySelector(".bt").textContent.length > 0));
   const note = await page.evaluate(() => { const li = [...active.list.querySelectorAll("li.clip-made")].at(-1); return li && { head: li.querySelector(".sysmsg").textContent, card: !!li.querySelector("a.clip-card"), edit: (li.querySelector("a.btn") || {}).href, buttons: [...li.querySelectorAll("button")].map((b) => b.textContent) }; });
   check("chat also gets a 'Clip created and posted' notice with the Edit link and share buttons (the card is on the posted message)", note && !note.card && note.head === "Clip created and posted in chat" && note.edit === "https://clips.twitch.tv/NewClip1/edit" && note.buttons[0] === "Put link in chat box", JSON.stringify(note));
+  const lookups = log.clips.length;
+  cur().send(chat("999", "clipback", "TestUser", "111", "https://clips.twitch.tv/NewClip1"));
+  check("the posted link gets its card without looking the clip up again", await happens(() => document.querySelector('li[data-id="clipback"] a.clip-card')) && log.clips.length === lookups, String(log.clips.length - lookups));
+  // Closed and reopened while Twitch is still at it: the progress is there, for this channel or another.
+  await page.keyboard.press("Escape");
+  const [created, finishClip] = gate();
+  clipGate = created;
+  await page.evaluate(() => { settings.postClips = false; });
+  await page.click("#clips-btn");
+  await page.waitForSelector("#browse-body .clipper button");
+  await page.click('#browse-body .clipper button:has-text("15s")');
+  await page.keyboard.press("Escape");
+  await page.click("#clips-btn");
+  await page.waitForSelector("#browse-body .clipper button");
+  const clipperNow = () => page.evaluate(() => ({ off: [...document.querySelectorAll("#browse-body .clipper .lens button")].every((b) => b.disabled), said: (document.querySelector("#browse-body .clipper .state") || {}).textContent || "" }));
+  const reopened = await clipperNow();
+  check("reopened while a clip is being created: the buttons are off and it says why", reopened.off && /Creating a 15-second clip/.test(reopened.said), JSON.stringify(reopened));
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => { const t = tabs.get("otherchan"); t.stream = { ...tabs.get("yappa").stream, user_id: "888" }; activate(t); });
+  await page.click("#clips-btn");
+  await page.waitForSelector("#browse-body .clipper button");
+  const elsewhere = await clipperNow();
+  check("...and in another channel's window it names the channel", elsewhere.off && /clip of #Yappa is being created/.test(elsewhere.said), JSON.stringify(elsewhere));
+  clipCreateError = "Twitch said no.";
+  clipGate = null; finishClip();
+  check("a failure is written in the clip's own chat when another window is open, and the buttons come back",
+    await happens(() => [...tabs.get("yappa").list.querySelectorAll(".sys.err")].some((n) => n.textContent.includes("Couldn't create the clip: Twitch said no."))) && !(await clipperNow()).off && (await clipperNow()).said === "", JSON.stringify(await clipperNow()));
+  clipCreateError = null;
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => { settings.postClips = true; tabs.get("otherchan").stream = null; activate(tabs.get("yappa")); });
+  await page.click("#clips-btn");
+  await page.waitForSelector("#browse-body .clipper button");
+  check("an old result is gone when the window is next opened", (await clipperNow()).said === "", (await clipperNow()).said);
   // No title: the clip is named after the stream.
   await page.keyboard.press("Escape");
   await page.click("#clips-btn");
@@ -3177,6 +3312,8 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await page.waitForSelector("#browse-body .clipper .state.ok", { timeout: 10000 });
   check("a blank title becomes the stream's title", !!streamTitle && JSON.stringify(log.clipCreates.at(-1)) === JSON.stringify({ broadcaster_id: "999", duration: 15, title: streamTitle }), JSON.stringify(log.clipCreates.at(-1)));
   check("a long stream title is cut to 100 characters", await page.evaluate(() => defaultClipTitle({ stream: { title: "é".repeat(140) } }).length === 100));
+  const emojiTitle = await page.evaluate(() => defaultClipTitle({ stream: { title: "a" + "\u{1F3AE}".repeat(60) + " end" } }));
+  check("...counted as the Worker counts it, with no emoji cut in half", emojiTitle === "a" + "\u{1F3AE}".repeat(49) && typeof lib.parseCreateClip({ broadcaster_id: "999", duration: 30, title: emojiTitle }) !== "string", emojiTitle.length + " " + JSON.stringify(lib.parseCreateClip({ broadcaster_id: "999", duration: 30, title: emojiTitle })));
   await page.evaluate(() => { settings.postClips = true; saveSettings(); });
   await page.keyboard.press("Escape");
   await page.evaluate(() => { [...active.list.querySelectorAll("li.clip-made button")][0].click(); });
@@ -3320,6 +3457,18 @@ check("history marks messages deleted before they were loaded", await page.evalu
   check("empty state for no clips yet", (await page.textContent("#browse-body")).includes("You haven't made any clips with Yappa yet."));
   noMyClips = false;
   await page.keyboard.press("Escape");
+  // The newest ones were deleted on Twitch: the page comes back empty, with more behind it.
+  const openMine = () => page.evaluate(() => { closeBrowse(); openBrowse({ mine: true }); });
+  myClipsGap = "first";
+  await openMine();
+  check("an empty page of your clips is skipped for the next one", await happens(() => document.querySelector("#browse-body .bt") && document.querySelector("#browse-body .bt").textContent === "Third of mine"), await page.textContent("#browse-body"));
+  myClipsGap = "endless";
+  const mine0 = log.mine.length;
+  await openMine();
+  const gaveUp = await happens(() => document.querySelector("#browse-body .browse-more"));
+  check("...up to five pages; then it offers Load more instead of saying you have none", gaveUp && log.mine.length === mine0 + 5 && !(await page.textContent("#browse-body")).includes("haven't made any"), log.mine.length - mine0 + " " + (await page.textContent("#browse-body")));
+  myClipsGap = null;
+  await page.keyboard.press("Escape");
 }
 
 
@@ -3387,6 +3536,48 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await page.evaluate(() => toolsReloadBlocks());
   await settle(300);
   check("reloading the block list doesn't bring muted messages back", await page.$eval('li[data-id="mu3"]', (l) => l.classList.contains("ignored")));
+  const isOff = (id) => page.$eval('li[data-id="' + id + '"]', (l) => l.classList.contains("ignored"));
+  await page.evaluate(() => setHidden({ id: "9102", name: "SomeoneElse" }, true));
+  cur().send(chat(bid, "mu7", "SomeoneElse", "9102", "a SpoilerWord while ignored"));
+  await page.waitForSelector('li[data-id="mu7"]', { state: "attached" });
+  const whileIgnored = await isOff("mu5");
+  await page.evaluate(() => setHidden({ id: "9102", name: "SomeoneElse" }, false));
+  check("unignoring someone brings their messages back, but not the muted ones", whileIgnored && !(await isOff("mu5")) && await isOff("mu3") && await isOff("mu7"), JSON.stringify([whileIgnored, await isOff("mu5"), await isOff("mu3"), await isOff("mu7")]));
+  // Hidden only by the Twitch block list: Unignore would do nothing, so it isn't offered.
+  const cardOf = async (id) => { await page.evaluate((x) => document.querySelector('li[data-id="' + x + '"] .name').click(), id); await page.waitForSelector("#sheet .card-actions"); return page.$$eval("#sheet .card-actions button", (b) => b.map((x) => x.textContent)); };
+  await page.evaluate(() => { blockedIds.add("9102"); });
+  const blockedCard = await cardOf("mu5");
+  check("someone you only blocked on Twitch gets Unblock, not Unignore", blockedCard.includes("Unblock") && !blockedCard.includes("Unignore"), JSON.stringify(blockedCard));
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => setHidden({ id: "9102", name: "SomeoneElse" }, true));
+  await cardOf("mu5");
+  await page.click('#sheet .card-actions button:has-text("Unignore")');
+  check("unignoring someone who is also blocked keeps them hidden and says why", await isOff("mu5") && /stay hidden because they're on your Twitch block list/.test(await page.evaluate(() => active.list.lastElementChild.textContent)));
+  await page.evaluate(() => { toolsReloadBlocks(); });
+  await settle(300);
+  // The chime's audio: blocked until a tap, or interrupted by a call.
+  const audio = await page.evaluate(() => {
+    const real = window.AudioContext, had = audioCtx, was = [settings.sound, settings.channels];
+    const out = { resumes: 0, chimes: 0 };
+    window.AudioContext = class { constructor() { this.state = "suspended"; this.currentTime = 0; } resume() { out.resumes++; return Promise.resolve(); }
+      createGain() { return { gain: { setValueAtTime() {}, exponentialRampToValueAtTime() {} }, connect() {} }; }
+      createOscillator() { return { frequency: {}, connect: (x) => x, start() { out.chimes++; }, stop() {} }; } };
+    const tap = () => document.body.dispatchEvent(new Event("pointerup", { bubbles: true }));
+    audioCtx = null; settings.sound = false; settings.channels = {};
+    tap(); out.madeWhenOff = !!audioCtx;
+    settings.channels = { somechannel: { sound: "on" } };
+    tap(); out.madeForChannel = !!audioCtx; out.afterTap = out.resumes;
+    if (audioCtx) audioCtx.state = "interrupted";
+    tap(); out.afterCall = out.resumes;
+    ping(); out.afterPing = out.resumes; out.once = out.chimes;
+    ping(); out.burst = out.chimes;
+    if (audioCtx) audioCtx.state = "running";
+    tap(); out.whenRunning = out.resumes;
+    window.AudioContext = real; audioCtx = had; [settings.sound, settings.channels] = was;
+    return out;
+  });
+  check("a tap or a chime wakes audio that is blocked or interrupted, only if a sound is on", !audio.madeWhenOff && audio.madeForChannel && audio.afterTap === 1 && audio.afterCall === 2 && audio.afterPing === 3 && audio.whenRunning === 3, JSON.stringify(audio));
+  check("a burst of alerts is one chime", audio.once === 2 && audio.burst === 2, JSON.stringify(audio)); // (a chime is two notes)
   await openSettingsUI();
   await page.waitForSelector("#sheet");
   check("Settings has the mute filters", /Mute filters/.test(await page.textContent("#sheet")) && /Hide known bots/.test(await page.textContent("#sheet")));
@@ -3527,11 +3718,27 @@ check("history marks messages deleted before they were loaded", await page.evalu
   cur().send(chat(secondId, "pc3", "Pinger", "9401", "third @testuser", { fragments: mentionFrags }));
   await page.waitForSelector('li[data-id="pc3"]', { state: "attached" });
   check("...or on when it's off globally", (await page.evaluate(() => window.__pings)) === 2);
+  // A message held by AutoMod in a tab you aren't looking at alerts too (it expires if nobody decides).
+  await page.evaluate(() => {
+    window.__shown = []; settings.notify = true;
+    window.__realNotify = [ServiceWorkerRegistration.prototype.showNotification, window.Notification];
+    ServiceWorkerRegistration.prototype.showNotification = async (title, o) => { __shown.push([title, o.body, o.tag]); };
+    window.Notification = class { static permission = "granted"; constructor(title, o) { __shown.push([title, o.body, o.tag]); } };
+  });
+  const hold = (id, message) => cur().send(msg("notification", { subscription: { type: "automod.message.hold" }, event: { broadcaster_user_id: secondId, user_id: "703", user_login: "edgy", user_name: "Edgy", message_id: id, message, automod: { category: "aggressive", level: 2 }, held_at: new Date().toISOString() } }));
+  hold("heldaway", { text: "something spicy", fragments: [{ type: "text", text: "something spicy" }] });
+  await page.waitForSelector('.automod[data-automod-id="heldaway"]', { state: "attached" });
+  await happens(() => __shown.length, null, 1000);
+  const heldAlert = await page.evaluate(() => ({ pings: __pings, shown: __shown[0] }));
+  check("a message held by AutoMod in another tab chimes and notifies", heldAlert.pings === 3 && /^Edgy in #/.test((heldAlert.shown || [])[0]) && heldAlert.shown[1] === "Held by AutoMod: something spicy" && heldAlert.shown[2] === "heldaway", JSON.stringify(heldAlert));
+  await page.evaluate(() => { [ServiceWorkerRegistration.prototype.showNotification, window.Notification] = __realNotify; settings.notify = false; document.querySelector('.automod[data-automod-id="heldaway"]').remove(); });
   await page.evaluate((n) => { delete settings.channels[n]; saveSettings(); }, second);
 
   await page.click("#profile-btn");
   await page.click('#account-menu button:has-text("Settings for #")');
   await page.waitForSelector("#sheet [data-chansettings]");
+  const chanSound = await page.evaluate(() => { const l = [...document.querySelectorAll("#sheet .row label")].find((x) => x.textContent.startsWith("Sound")); return !!l && l.control === document.querySelectorAll("#sheet select")[1]; });
+  check("its rows are labels of their controls", chanSound);
   await page.fill('#sheet input[placeholder="Word, phrase or /pattern/"]', "blahword");
   await page.click('#sheet button:has-text("Mute here")');
   const firstId = await idOf(first);
@@ -3819,6 +4026,21 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await page.click("#sheet-close");
   await openSettingsUI({ expand: false });
   check("Settings reopens on the section you were in", JSON.stringify(await page.$$eval("#sheet details.set-group[open]", (g) => g.map((d) => d.dataset.group))) === '["alerts"]');
+
+  // Tapping the words of a setting works its checkbox.
+  await page.click('#sheet summary:has-text("Appearance")');
+  const times0 = await page.evaluate(() => settings.showTime !== false);
+  await page.click('#sheet .row div:text-is("Show times")');
+  const times1 = await page.evaluate(() => settings.showTime !== false);
+  await page.click('#sheet .row div:text-is("Show times")');
+  check("tapping a setting's name toggles it", times1 === !times0 && (await page.evaluate(() => settings.showTime !== false)) === times0, times0 + " " + times1);
+  check("a setting is named by its title and described by its hint; text beside buttons is no label", await page.evaluate(() => {
+    const boxes = [...document.querySelectorAll("#sheet .row > input[type=checkbox], #sheet .row > select")];
+    const text = (n, a) => (document.getElementById(n.getAttribute(a)) || {}).textContent;
+    const compact = boxes.find((b) => text(b, "aria-labelledby") === "Compact");
+    return boxes.length > 10 && boxes.every((b) => b.labels.length === 1) && !!compact && text(compact, "aria-describedby") === "Tighter spacing between messages." && [...document.querySelectorAll("#sheet label")].every((l) => l.control);
+  }));
+  await page.click('#sheet summary:has-text("Alerts and highlights")');
 
   // Search.
   await page.fill("#sheet .set-find", "sound");
@@ -4504,6 +4726,26 @@ check("history marks messages deleted before they were loaded", await page.evalu
   check("mention and whisper notifications use the cached, versioned icon", icons.length === 2 && icons.every((i) => i === want), JSON.stringify(icons));
 }
 
+// =============== pinch zoom magnifies the app instead of squeezing it ===============
+{
+  const cdp = await ctx.newCDPSession(page);
+  const size = () => page.evaluate(() => ({ scale: Math.round(visualViewport.scale * 10) / 10, app: document.querySelector(".app").offsetHeight, list: active.list.offsetHeight, moved: document.querySelector(".app").style.transform }));
+  const flat = await size();
+  await cdp.send("Emulation.setPageScaleFactor", { pageScaleFactor: 2 });
+  await happens(() => visualViewport.scale > 1.9);
+  await settle(300);
+  const zoomed = await size();
+  check("zoomed in to 2x, the app and the chat keep their size", zoomed.scale === 2 && zoomed.app === flat.app && zoomed.list === flat.list && zoomed.moved === "", JSON.stringify([flat, zoomed]));
+  await cdp.send("Emulation.setPageScaleFactor", { pageScaleFactor: 1 });
+  await happens(() => visualViewport.scale < 1.1);
+  // A keyboard still shrinks it (a smaller window stands in for one).
+  await page.setViewportSize({ width: 390, height: 460 });
+  check("with a keyboard open the app shrinks to what's left", await happens(() => document.querySelector(".app").offsetHeight === 460), JSON.stringify(await size()));
+  await page.setViewportSize({ width: 390, height: 760 });
+  await settle(200);
+  check("text fields are 16px on a touch screen, so iOS doesn't zoom in on them", await page.evaluate(() => { openSettings(); const small = [...document.querySelectorAll("input:not([type=checkbox]):not([type=file]), select, textarea, .composer")].filter((n) => parseFloat(getComputedStyle(n).fontSize) < 16).map((n) => n.id || n.className || n.placeholder); closeSheet(); return small.length === 0; }));
+}
+
 // =============== log out (last: it closes every tab) ===============
 {
   await page.evaluate(() => { window.__homed = 0; nav.home = (code) => { window.__homed++; window.__homeCode = code; }; });
@@ -4766,7 +5008,7 @@ check("history marks messages deleted before they were loaded", await page.evalu
   // ---- lists on screen while a sync replaces them ----
   await p.evaluate(() => { settings.rules = [{ phrase: "a", user: "" }, { phrase: "b", user: "" }]; settings.mute.words = ["a", "b"]; settings.channels = { yappa: { muteWords: ["a", "b"] } }; openSettings("account"); document.querySelectorAll("#sheet details").forEach((d) => { d.open = true; }); });
   const removed = await p.evaluate(() => {
-    const removeIn = (box) => [...box.querySelectorAll(".row")].find((r) => /a/.test(r.querySelector("label").textContent.replace(/from anyone/, ""))).querySelector("button").click();
+    const removeIn = (box) => [...box.querySelectorAll(".row")].find((r) => /a/.test(r.querySelector(".row-text").textContent.replace(/from anyone/, ""))).querySelector("button").click();
     const boxes = [...document.querySelectorAll("#sheet .rules")].slice(0, 2);
     settings.rules = [{ phrase: "new", user: "" }, { phrase: "a", user: "" }, { phrase: "b", user: "" }];
     settings.mute = { ...settings.mute, words: ["new", "a", "b"] };

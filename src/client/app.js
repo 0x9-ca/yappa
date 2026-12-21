@@ -488,7 +488,7 @@ const qsError = new URLSearchParams(location.search).get("error");
 if (qsError) { setError(Object.hasOwn(SIGN_IN_ERRORS, qsError) ? SIGN_IN_ERRORS[qsError] : ""); history.replaceState(null, "", "/" + location.hash); }
 
 function normalizeChannel(v) {
-  return String(v || "").trim().replace(/^https?:\/\/(www\.)?twitch\.tv\//i, "").replace(/^[#@]/, "").split(/[/?#]/)[0].toLowerCase();
+  return String(v || "").trim().replace(/^(?:https?:\/\/)?(?:www\.|m\.)?twitch\.tv\//i, "").replace(/^[#@]/, "").split(/[/?#]/)[0].toLowerCase();
 }
 
 // ---------- status / color cycling ----------
@@ -875,7 +875,7 @@ function closeFollowList() {
 
 function renderFollowList() {
   const box = $("follow-list");
-  const q = $("channel").value.trim().replace(/^[#@]/, "").toLowerCase();
+  const q = normalizeChannel($("channel").value);
   const match = (c) => !q || c.login.includes(q) || c.name.toLowerCase().includes(q);
   box.replaceChildren();
   box.hidden = false;
@@ -1130,6 +1130,8 @@ function onResume() {
   hiddenUnread = 0;
   updateTitle();
   if (Date.now() - lastStatusAt > 10000) refreshStatus();
+  // The live status isn't looked up while hidden. (Several of these events fire at once; this waits a moment and asks once.)
+  if (Date.now() - streamsAt > 15000 && [...tabs.values()].some((t) => t.broadcaster)) refreshStreamsSoon();
   // Skip any pending back-off: the user is here now.
   if (!sock && tabs.size > 0 && me) {
     retries = 0;
@@ -1956,7 +1958,7 @@ function insertByTime(tab, node, ts) {
   for (let n = tab.list.lastElementChild; n && Number(n.dataset.ts || 0) > ts; n = n.previousElementSibling) ref = n;
   tab.list.insertBefore(node, ref);
   stripe(node);
-  if (tab === active && filterText) filterNode(node);
+  if (tab === active && filterText) { filterNode(node); updateSearchCount(); }
 }
 
 /** Drops the oldest items past MAX_MESSAGES; scrolling up can load them again from history. */
@@ -2012,7 +2014,7 @@ function append(tab, node, countsAsUnread) {
   if (!node.dataset.ts) node.dataset.ts = String(serverNow());
   list.appendChild(node);
   stripe(node);
-  if (tab === active && filterText) filterNode(node);
+  if (tab === active && filterText) { filterNode(node); updateSearchCount(); }
   // Only trim at the bottom, so history you've scrolled up to load stays put while you read it.
   if (stick) trimList(tab); else capList(tab);
   if (countsAsUnread && document.hidden) { hiddenUnread++; updateTitle(); }
@@ -2366,8 +2368,8 @@ function noteChatter(tab, ev) {
 function markHidden(node, ev, channel) {
   node.dataset.user = ev.chatter_user_id || "";
   if (me && ev.chatter_user_id === me.userId) return false;
-  if (isHidden(ev.chatter_user_id)) node.classList.add("ignored");
-  else if (isMuted(ev, channel)) { node.classList.add("ignored"); node.dataset.muted = "1"; }
+  if (isMuted(ev, channel)) node.dataset.muted = "1"; // (noted for ignored people too, so unignoring them doesn't reveal it)
+  if (node.dataset.muted || isHidden(ev.chatter_user_id)) node.classList.add("ignored");
   return node.classList.contains("ignored");
 }
 
@@ -2396,8 +2398,8 @@ function renderMessage(tab, ev, opts = {}) {
   li.dataset.id = ev.message_id;
   li.dataset.user = ev.chatter_user_id;
   li.dataset.login = ev.chatter_user_login || "";
-  if (isHidden(ev.chatter_user_id)) li.classList.add("ignored");
-  else if (isMuted(ev, tab.login)) { li.classList.add("ignored"); li.dataset.muted = "1"; }
+  if (isMuted(ev, tab.login)) li.dataset.muted = "1"; // (noted for ignored people too, so unignoring them doesn't reveal it)
+  if (li.dataset.muted || isHidden(ev.chatter_user_id)) li.classList.add("ignored");
   noteChatter(tab, ev);
 
   if (ev.reply) {
@@ -3721,6 +3723,7 @@ function since(iso) {
 }
 
 let streamsTimer = null;
+let streamsAt = 0; // when the last lookup that worked came back
 /** Many tabs join at once after a reconnect; look up their live status in one request. */
 function refreshStreamsSoon() {
   clearTimeout(streamsTimer);
@@ -3733,6 +3736,7 @@ async function refreshStreams() {
   if (!ids.length || document.hidden) return;
   const list = await api("/api/streams?ids=" + ids.join(","));
   if (!Array.isArray(list)) return; // a failed lookup says nothing about who's live: keep what we had
+  streamsAt = Date.now();
   const byId = new Map(list.map((st) => [st.user_id, st]));
   for (const t of tabs.values()) {
     if (!t.broadcaster) continue;
@@ -4486,7 +4490,12 @@ function renderFollowBtn() {
   const btn = $("follow-btn");
   const known = tab && tab.broadcaster && me && tab.broadcaster.id !== me.userId && following && following.ok;
   btn.hidden = !known;
-  if (!known) { if (tab && tab.broadcaster && me && !following) loadFollowing().then(renderFollowBtn); return; }
+  if (!known) {
+    // Try again after a failure, but not at once: this runs again when the answer is in. (The info bar redraws every minute.)
+    const retry = following && !following.ok && !following.needsScope && Date.now() - followingAt > 50000;
+    if (tab && tab.broadcaster && me && (!following || retry)) loadFollowing().then(renderFollowBtn);
+    return;
+  }
   const on = following.channels.some((c) => c.id === tab.broadcaster.id);
   const unsure = !on && !!following.more; // not in the part of a very long list that was fetched
   btn.classList.toggle("on", on);
@@ -4543,6 +4552,8 @@ function renderHeld(tab, ev) {
   li.appendChild(actions);
   append(tab, li, true);
   if (tab !== active) { tab.mentioned = true; updateTabEl(tab); }
+  // It expires if nobody decides, so say so when you're looking elsewhere.
+  alertFor(tab, { chatter_user_name: ev.user_name, message_id: ev.message_id, message: { text: "Held by AutoMod: " + ((ev.message && ev.message.text) || "") } });
 }
 
 function resolveHeld(tab, ev) {
@@ -4566,7 +4577,8 @@ const CLIP_SECONDS = [15, 30, 60];
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let clipPollMs = 3000;
 let clipping = false;
-let browse = null; // the open window: { tab, mode, period, sort, items, cursor, done, loading, error, req, player, scroll, clip }
+let clipProgress = null; // { tab, state, text }: the clip being created, or how the last one went (outlives the window)
+let browse = null; // the open window: { tab, mode, period, sort, items, cursor, done, loading, error, req, player, scroll, view }
 
 const hasScope = (scope) => !!(status && status.twitch && !(status.twitch.missingOptionalScopes || []).includes(scope));
 
@@ -4574,7 +4586,8 @@ const hasScope = (scope) => !!(status && status.twitch && !(status.twitch.missin
 function openBrowse(opts = {}) {
   const tab = opts.mine ? null : active;
   if (!opts.mine && (!tab || !tab.broadcaster)) return;
-  browse = { tab, mine: !!opts.mine, mode: "clips", period: "all", sort: "time", items: [], cursor: null, done: false, loading: false, error: null, req: 0, player: null, scroll: 0, clip: null };
+  browse = { tab, mine: !!opts.mine, mode: "clips", period: "all", sort: "time", items: [], cursor: null, done: false, loading: false, error: null, req: 0, player: null, scroll: 0, view: null };
+  if (!clipping) clipProgress = null; // an old "Clip created!" or error is no news any more
   show("browse-modal", true);
   renderBrowse();
   loadBrowse(true);
@@ -4595,6 +4608,8 @@ async function loadBrowse(reset) {
   b.error = null;
   b.loading = true;
   const req = ++b.req;
+  const had = b.items.length;
+  const fromButton = !!document.activeElement && !!document.activeElement.closest("#browse-body .browse-list > .browse-more, #browse-body .browse-list > .browse-note"); // Load more, Try again
   renderBrowse();
   const q = new URLSearchParams();
   let path;
@@ -4613,20 +4628,24 @@ async function loadBrowse(reset) {
     q.set("type", b.mode);
     q.set("sort", b.sort);
   }
-  if (b.cursor) q.set("after", b.cursor);
   const kind = b.mine || b.mode === "clips" ? "clip" : b.mode === "schedule" ? "segment" : "video";
-  const r = await api(path + "?" + q);
-  if (browse !== b || b.req !== req) return; // closed, or a newer filter owns the list now
-  b.loading = false;
-  const list = kind === "clip" ? r.clips : kind === "segment" ? r.segments : r.videos;
-  b.restart = !!r.restart;
-  if (!r.ok || !Array.isArray(list)) b.error = r.error || "Couldn't load them.";
-  else {
+  // A page can be empty with more behind it (clips deleted on Twitch drop out), so look a few pages further.
+  for (let page = 0; page < 5; page++) {
+    if (b.cursor) q.set("after", b.cursor);
+    const r = await api(path + "?" + q);
+    if (browse !== b || b.req !== req) return; // closed, or a newer filter owns the list now
+    const list = kind === "clip" ? r.clips : kind === "segment" ? r.segments : r.videos;
+    b.restart = !!r.restart;
+    if (!r.ok || !Array.isArray(list)) { b.error = r.error || "Couldn't load them."; break; }
     b.items.push(...list.map((x) => ({ ...x, kind })));
     b.cursor = r.cursor || null;
     b.done = !r.cursor;
+    if (list.length || b.done) break;
   }
+  b.loading = false;
   renderBrowse();
+  // The button that was pressed is gone: carry on from the first new item.
+  if (fromButton && !b.player && b.items[had] && document.activeElement === document.body) b.view.cards.get(b.items[had]).querySelector("button")?.focus({ preventScroll: true });
 }
 
 const embedParams = (extra) => new URLSearchParams({ ...extra, parent: location.hostname, autoplay: "true" });
@@ -4760,11 +4779,9 @@ function clipControls(b) {
   title.value = b.clipTitle || "";
   title.addEventListener("input", () => { b.clipTitle = title.value; });
   const lens = el("div", "lens");
-  const busy = b.clip && (b.clip.state === "creating" || b.clip.state === "waiting");
   for (const s of CLIP_SECONDS) {
     const bt = btn("Clip last " + s + "s", () => createClip(b.tab, s, title.value.trim()), "small");
     bt.dataset.seconds = String(s);
-    bt.disabled = !!busy;
     lens.appendChild(bt);
   }
   const post = document.createElement("input");
@@ -4774,11 +4791,27 @@ function clipControls(b) {
   post.addEventListener("change", () => { settings.postClips = post.checked; saveSettings(); });
   const postLabel = el("label", "clip-post");
   postLabel.append(post, " Post the link in chat when it's ready");
-  box.append(title, lens, postLabel);
-  if (b.clip) box.appendChild(el("div", "state " + (b.clip.state === "error" ? "err" : b.clip.state === "done" ? "ok" : ""), b.clip.text));
+  const state = el("div", "state");
+  box.append(title, lens, postLabel, state);
+  // One clip at a time, whichever channel it's of.
+  box.update = () => {
+    const p = clipProgress, here = p && p.tab === b.tab;
+    for (const bt of lens.children) bt.disabled = clipping;
+    state.className = "state " + (here && p.state === "error" ? "err" : here && p.state === "done" ? "ok" : "");
+    state.textContent = here ? p.text : p && clipping ? "A clip of #" + p.tab.broadcaster.name + " is being created. You can make another when it's done." : "";
+    state.hidden = !state.textContent;
+  };
   return box;
 }
 
+/** Makes `parent` hold exactly these nodes, leaving the ones already there in place: a node that is moved loses focus. */
+function setChildren(parent, nodes) {
+  const keep = new Set(nodes);
+  for (const n of [...parent.childNodes]) if (!keep.has(n)) n.remove();
+  nodes.forEach((n, i) => { if (parent.childNodes[i] !== n) parent.insertBefore(n, parent.childNodes[i] || null); });
+}
+
+/** Draws the window. It runs on every clip status change and loaded page, so whatever hasn't changed stays the same node. */
 function renderBrowse() {
   const b = browse;
   if (!b) return;
@@ -4786,38 +4819,60 @@ function renderBrowse() {
   const scroll = sheet.scrollTop;
   $("browse-title").textContent = b.mine ? "Your clips" : "Clips & VODs: " + b.tab.broadcaster.name;
   const body = $("browse-body");
-  if (b.player) { body.replaceChildren(...renderPlayer(b)); sheet.scrollTop = 0; return; }
+  const v = b.view = b.view || { playing: null, clipper: null, clipperFor: "", tabs: null, filter: null, filterFor: "", note: null, list: el("div", "browse-list"), cards: new Map() };
+  if (b.player) {
+    if (v.playing === b.player) return; // already on: a new player would start over
+    v.playing = b.player;
+    body.replaceChildren(...renderPlayer(b));
+    sheet.scrollTop = 0;
+    return;
+  }
+  v.playing = null;
 
-  const tabs = el("div", "browse-tabs seg");
-  for (const [mode, label] of BROWSE_MODES) {
-    const t = btn(label, () => { if (b.mode !== mode) { b.mode = mode; loadBrowse(true); } }, "ghost small");
-    if (b.mode === mode) t.classList.add("on");
-    tabs.appendChild(t);
-  }
-  const filter = el("div", "browse-filter");
-  if (b.mode === "schedule") {
-    filter.append("Upcoming streams, in your time zone");
-  } else if (b.mode === "clips") {
-    filter.append("Most viewed from", dropdown(CLIP_PERIODS, b.period, (v) => { b.period = v; loadBrowse(true); }));
+  if (b.mine) {
+    v.note = v.note || el("div", "browse-note", "Clips you made with Yappa, newest first. Twitch doesn't let apps list clips made elsewhere, so clips you made on Twitch itself aren't here.");
   } else {
-    filter.append("Sort", dropdown([["time", "Newest"], ["views", "Most viewed"]], b.sort, (v) => { b.sort = v; loadBrowse(true); }));
+    const clipperFor = (b.tab.stream ? "live" : "offline") + hasScope("clips:edit");
+    if (v.clipperFor !== clipperFor) { v.clipperFor = clipperFor; v.clipper = clipControls(b); }
+    v.clipper.update?.();
+    if (!v.tabs) {
+      v.tabs = el("div", "browse-tabs seg");
+      for (const [mode, label] of BROWSE_MODES) {
+        const t = btn(label, () => { if (b.mode !== mode) { b.mode = mode; loadBrowse(true); } }, "ghost small");
+        t.dataset.mode = mode;
+        v.tabs.appendChild(t);
+      }
+    }
+    for (const t of v.tabs.children) t.classList.toggle("on", t.dataset.mode === b.mode);
+    if (v.filterFor !== b.mode) {
+      v.filterFor = b.mode;
+      const filter = v.filter = el("div", "browse-filter");
+      if (b.mode === "schedule") {
+        filter.append("Upcoming streams, in your time zone");
+      } else if (b.mode === "clips") {
+        filter.append("Most viewed from", dropdown(CLIP_PERIODS, b.period, (p) => { b.period = p; loadBrowse(true); }));
+      } else {
+        filter.append("Sort", dropdown([["time", "Newest"], ["views", "Most viewed"]], b.sort, (o) => { b.sort = o; loadBrowse(true); }));
+      }
+    }
   }
-  const parts = b.mine
-    ? [el("div", "browse-note", "Clips you made with Yappa, newest first. Twitch doesn't let apps list clips made elsewhere, so clips you made on Twitch itself aren't here.")]
-    : [clipControls(b), tabs, filter];
-  for (const item of b.items) parts.push(browseCard(b, item));
+
+  const old = v.cards;
+  v.cards = new Map(b.items.map((item) => [item, old.get(item) || browseCard(b, item)]));
+  const parts = [...v.cards.values()];
   if (b.loading) parts.push(el("div", "browse-note", "Loading…"));
   else if (b.error) {
     const note = el("div", "browse-note", b.error + " ");
     note.appendChild(btn("Try again", () => loadBrowse(b.restart || !b.items.length), "small"));
     parts.push(note);
-  } else if (!b.items.length) parts.push(el("div", "browse-note", b.mine ? "You haven't made any clips with Yappa yet." : b.mode === "schedule" ? "No streams scheduled." : "Nothing here yet."));
-  else if (!b.done) {
+  } else if (!b.done) {
+    if (!b.items.length) parts.push(el("div", "browse-note", "Nothing on these pages, but there are more."));
     const more = btn("Load more", () => loadBrowse(false), "ghost small");
     more.classList.add("browse-more");
     parts.push(more);
-  }
-  body.replaceChildren(...parts);
+  } else if (!b.items.length) parts.push(el("div", "browse-note", b.mine ? "You haven't made any clips with Yappa yet." : b.mode === "schedule" ? "No streams scheduled." : "Nothing here yet."));
+  setChildren(v.list, parts);
+  setChildren(body, b.mine ? [v.note, v.list] : [v.clipper, v.tabs, v.filter, v.list]);
   sheet.scrollTop = scroll;
 }
 
@@ -4825,21 +4880,24 @@ function renderBrowse() {
 /** What a clip gets named when you give no title: the stream's current title (Twitch allows 100 characters). */
 function defaultClipTitle(tab) {
   const t = tab && tab.stream && tab.stream.title;
-  return t ? Array.from(t.replace(/\s+/g, " ").trim()).slice(0, 100).join("") : "";
+  // Counted the way the Worker counts it (an emoji is two), without cutting an emoji in half.
+  let out = "";
+  for (const c of (t || "").replace(/\s+/g, " ").trim()) { if (out.length + c.length > 100) break; out += c; }
+  return out.trimEnd();
 }
 
 async function createClip(tab, seconds, title) {
   if (clipping) return;
   title = title || defaultClipTitle(tab);
   clipping = true;
-  const state = (s, text) => { if (browse && browse.tab === tab) { browse.clip = { state: s, text }; renderBrowse(); } };
+  const state = (s, text) => { clipProgress = { tab, state: s, text }; renderBrowse(); };
   state("creating", "Creating a " + seconds + "-second clip…");
   const r = await api("/api/clips/create", { broadcaster_id: tab.broadcaster.id, duration: seconds, title: title || undefined });
   if (!r.ok) {
     clipping = false;
     const why = r.needsScope ? "Reconnect Twitch to allow clipping." : r.error;
     state("error", why);
-    if (!browse) sysLine(tab, "Couldn't create the clip: " + why, "err");
+    if (!browse || browse.tab !== tab) sysLine(tab, "Couldn't create the clip: " + why, "err");
     return;
   }
   state("waiting", "Twitch is publishing your clip…");
@@ -4850,13 +4908,13 @@ async function createClip(tab, seconds, title) {
     const g = await api("/api/chat/clip?id=" + encodeURIComponent(r.id));
     if (g.ok && g.clip) clip = g.clip;
   }
-  clipping = false;
   if (!clip) {
+    clipping = false;
     state("error", "Your clip didn't show up. Twitch may still be processing it, or it failed.");
     sysLine(tab, "The clip didn't show up on Twitch. It may still be processing, or it failed.", "err");
     return;
   }
-  clipCache.set(clip.id, Promise.resolve(clip));
+  clipCache.set(clip.id, { promise: Promise.resolve(clip), expires: Infinity });
   // Post the link to the channel's chat, if that's switched on. Only now, so the link works when it appears.
   let posted = null; // null = not asked to, true = sent, string = why it wasn't
   if (settings.postClips) {
@@ -4864,6 +4922,7 @@ async function createClip(tab, seconds, title) {
     posted = sent.ok ? true : sent.error || "unknown error";
     if (sent.ok && status && status.cycle && status.cycle.enabled) refreshStatus({ changed: true });
   }
+  clipping = false;
   state(posted === null || posted === true ? "done" : "error",
     posted === true ? "Clip created, and its link is posted in chat." : posted === null ? "Clip created!" : "Clip created, but its link wasn't posted: " + posted);
   announceClip(tab, clip, r.editUrl, posted);
@@ -4904,11 +4963,21 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("brow
 
 let filterText = "";
 
+/** What a search looks through: the line's text and its emotes' names, not the buttons every line carries. */
+function searchText(node) {
+  if (node.nodeType === Node.TEXT_NODE) return node.data;
+  if (node.nodeType !== Node.ELEMENT_NODE || node.matches(".actions, .raid-actions, .am-actions")) return "";
+  if (node.matches(".emote-wrap img")) return node.alt;
+  let text = "";
+  for (const n of node.childNodes) if (!(n.classList && n.classList.contains("ignored"))) text += searchText(n); // (a hidden person's quoted words)
+  return text;
+}
+
 function filterNode(node) {
   if (!filterText) { node.classList.remove("filtered"); return; }
   const from = /^from:@?(\S+)\s*(.*)$/i.exec(filterText);
   const login = (node.dataset && node.dataset.login) || "";
-  const text = node.textContent.toLowerCase();
+  const text = searchText(node).toLowerCase();
   let ok;
   if (from) ok = login.startsWith(from[1].toLowerCase()) && (!from[2] || text.includes(from[2].toLowerCase()));
   else ok = text.includes(filterText.toLowerCase());
@@ -4921,18 +4990,33 @@ function updateSearchOlder() {
   show("search-older", !!(filterText && t && settings.history === true && !t.historyDone && t.historyBefore && t.list.childElementCount < keepRows()));
 }
 
+/** Says how many lines you can see. */
+function countMatches() {
+  clearTimeout(searchCountTimer);
+  searchCountTimer = 0;
+  if (!active || !filterText) { $("search-count").textContent = ""; return; }
+  let shown = 0;
+  for (const n of active.list.children) if (!n.matches(".filtered, .ignored, .history-divider, .history-loading")) shown++;
+  $("search-count").textContent = shown + " match" + (shown === 1 ? "" : "es");
+}
+
+let searchCountTimer = 0;
+/** Lines came, went or were hidden while a search is open: count again shortly (at most a few times a second). */
+function updateSearchCount() {
+  if (filterText && !searchCountTimer) searchCountTimer = setTimeout(countMatches, 250);
+}
+
 function applyFilter() {
   // Only the visible list: another tab re-filters itself when it's activated.
   if (!active || !filterText) {
     if (active) for (const n of active.list.children) n.classList.remove("filtered");
-    $("search-count").textContent = "";
+    countMatches();
     updateSearchOlder();
     return;
   }
   updateSearchOlder();
-  let shown = 0;
-  for (const n of active.list.children) { filterNode(n); if (!n.classList.contains("filtered")) shown++; }
-  $("search-count").textContent = shown + " match" + (shown === 1 ? "" : "es");
+  for (const n of active.list.children) filterNode(n);
+  countMatches();
   scrollToBottom(active);
 }
 
@@ -4948,7 +5032,9 @@ $("search-older").addEventListener("click", async () => {
   $("search-older").disabled = true;
   await loadOlder(t);
   $("search-older").disabled = false;
-  applyFilter();
+  // The older lines were filtered as they were added; don't scroll away from them.
+  updateSearchOlder();
+  countMatches();
 });
 $("search").addEventListener("input", () => { filterText = $("search").value.trim(); applyFilter(); });
 $("search").addEventListener("keydown", (e) => { if (e.key === "Escape") $("search-close").click(); });
@@ -5097,8 +5183,9 @@ async function openUserCard(tab, u) {
 
   const actions = el("div", "card-actions");
   actions.appendChild(btn("@ Mention", () => { closeSheet(); insertEmote("@" + mentionName(u.login, u.name)); }));
-  const hidden = isHidden(u.id);
-  actions.appendChild(btn(hidden ? "Unignore" : "Ignore", () => { setHidden(u, !hidden); closeSheet(); }));
+  // Someone hidden only by your Twitch block list has the Unblock button instead: ignoring changes nothing for them.
+  const ignored = settings.hidden.some((h) => h.id === u.id);
+  if (ignored || !isHidden(u.id)) actions.appendChild(btn(ignored ? "Unignore" : "Ignore", () => { setHidden(u, !ignored); closeSheet(); }));
   const login = u.login || u.name;
   const hl = userRule(login);
   actions.appendChild(btn(hl ? "Stop highlighting" : "Highlight", () => {
@@ -5162,16 +5249,18 @@ const blockedIds = new Set();   // your Twitch block list (filled by tools.js)
 function isHidden(id) { return settings.hidden.some((h) => h.id === id) || (settings.syncBlocks !== false && blockedIds.has(id)); }
 
 /** Re-applies the ignore and block lists to what's on screen (what a mute filter hid stays hidden). */
-function applyHidden() {
+function refreshHidden() {
   document.querySelectorAll(".msg[data-user], .user-text[data-user], .quote[data-user]").forEach((n) => n.classList.toggle("ignored", isHidden(n.dataset.user) || !!n.dataset.muted));
+  if (active && filterText) for (const n of active.list.children) filterNode(n); // (a search only finds what you can see)
+  updateSearchCount();
 }
 
 function setHidden(u, hide) {
   settings.hidden = settings.hidden.filter((h) => h.id !== u.id);
   if (hide) settings.hidden.push({ id: u.id, name: u.name });
   saveSettings();
-  applyHidden();
-  if (active) sysLine(active, (hide ? "Ignoring " : "No longer ignoring ") + u.name + ".");
+  refreshHidden();
+  if (active) sysLine(active, (hide ? "Ignoring " : "No longer ignoring ") + u.name + (!hide && isHidden(u.id) ? ", but they stay hidden because they're on your Twitch block list." : "."));
 }
 
 // ---------- highlights, notifications, sound ----------
@@ -5260,10 +5349,16 @@ function matchesHighlight(ev) {
 function userRule(login) { return settings.rules.find((r) => !r.phrase && normLogin(r.user) === normLogin(login)); }
 
 let audioCtx = null;
+let pingedAt = 0, chimeAt = -1;
 function ping() {
+  if (Date.now() - pingedAt < 1000) return; // a burst (many AutoMod holds at once) is one chime
+  pingedAt = Date.now();
   try {
     audioCtx = audioCtx || new AudioContext();
+    wakeAudio();
     const t = audioCtx.currentTime;
+    if (t === chimeAt) return; // the clock stands still while sound is blocked: one chime is already waiting
+    chimeAt = t;
     for (const [f, at] of [[880, 0], [1320, 0.09]]) {
       const o = audioCtx.createOscillator(), g = audioCtx.createGain();
       o.frequency.value = f;
@@ -5276,8 +5371,16 @@ function ping() {
     }
   } catch {}
 }
-// Browsers only allow audio after a user gesture; unlock it on the first one.
-document.addEventListener("pointerdown", () => { if (settings.sound && !audioCtx) { try { audioCtx = new AudioContext(); } catch {} } }, { once: true });
+/** Audio starts suspended before the first tap, and a phone call can interrupt it later. (Not awaited: it may never settle.) */
+function wakeAudio() {
+  if (audioCtx && audioCtx.state !== "running") audioCtx.resume().catch(() => {});
+}
+// Browsers only allow audio after a user gesture, so every one is a chance to unlock it.
+function unlockAudio() {
+  if (!settings.sound && !Object.values(settings.channels || {}).some((c) => c && c.sound === "on")) return;
+  try { audioCtx = audioCtx || new AudioContext(); wakeAudio(); } catch {}
+}
+for (const type of ["pointerup", "click", "keydown"]) document.addEventListener(type, unlockAudio);
 
 // The page has the versioned address, which the browser keeps; without its ?v= the icon is downloaded for every notification.
 const NOTIFY_ICON = document.querySelector("header h1 img").src;
@@ -5462,19 +5565,31 @@ function dropFirst(list, match) {
 let settingsRowIds = 0;
 let settingsGroup = null; // the section that was open last time, so Settings reopens where you were
 
+/**
+ * One setting: its name and hint (text or a node) beside its control. For a checkbox or a list the text is a
+ * real label, so tapping it works too; its name is the title, with the hint as the description.
+ */
+function settingRow(title, control, hint) {
+  const r = el("div", "row");
+  const field = control.matches("input, select");
+  const text = el(field ? "label" : "div", "row-text");
+  const name = el("div", null, title);
+  text.append(name);
+  const about = hint ? el("div", "hint") : null;
+  if (about) { about.append(hint); text.append(about); }
+  if (field) {
+    const id = "set-" + (++settingsRowIds);
+    control.id = text.htmlFor = id;
+    name.id = id + "-name";
+    control.setAttribute("aria-labelledby", name.id);
+    if (about) { about.id = id + "-hint"; control.setAttribute("aria-describedby", about.id); }
+  }
+  r.append(text, control);
+  return r;
+}
+
 function openSettings(wantGroup) {
-  const row = (labelText, control, hint) => {
-    const r = el("div", "row");
-    const l = el("label");
-    const name = el("div", null, labelText);
-    name.id = "set-" + (++settingsRowIds);
-    l.append(name);
-    if (hint) l.appendChild(el("div", "hint", hint));
-    // The label sits beside the control rather than around it, so tie them together for screen readers.
-    if (control.matches && control.matches("input, select")) control.setAttribute("aria-labelledby", name.id);
-    r.append(l, control);
-    return r;
-  };
+  const row = settingRow;
   const checkbox = (checked, onChange) => {
     const c = document.createElement("input");
     c.type = "checkbox";
@@ -5505,8 +5620,8 @@ function openSettings(wantGroup) {
   const renderRules = () => {
     rulesList.replaceChildren();
     if (!settings.rules.length) { rulesList.appendChild(el("div", "hint", "No rules yet.")); return; }
-    settings.rules.forEach((r) => {
-      const desc = el("label");
+    settings.rules.forEach((r, i) => {
+      const desc = el("div", "row-text");
       desc.appendChild(el("div", null, r.phrase ? "“" + r.phrase + "”" : "Every message"));
       desc.appendChild(el("div", "hint", r.user ? "only from @" + normLogin(r.user) : "from anyone"));
       const line = el("div", "row");
@@ -5541,7 +5656,7 @@ function openSettings(wantGroup) {
     if (!words.length) { muteList.appendChild(el("div", "hint", "No muted words yet.")); return; }
     words.forEach((w) => {
       const line = el("div", "row");
-      const desc = el("label");
+      const desc = el("div", "row-text");
       desc.appendChild(el("div", null, w));
       line.append(desc, btn("Remove", () => { dropFirst(settings.mute.words, (x) => x === w); saveSettings(); renderMute(); }, "ghost small"));
       muteList.appendChild(line);
@@ -5633,7 +5748,7 @@ function openSettings(wantGroup) {
     const reasons = el("div", "rules");
     for (const [i, r] of p.reasons.entries()) {
       const line = el("div", "row");
-      line.append(el("label", null, r), btn("Remove", () => savePresets({ reasons: p.reasons.filter((_, j) => j !== i) }), "ghost small"));
+      line.append(el("div", "row-text", r), btn("Remove", () => savePresets({ reasons: p.reasons.filter((_, j) => j !== i) }), "ghost small"));
       reasons.appendChild(line);
     }
     const reasonIn = document.createElement("input");
@@ -5668,7 +5783,7 @@ function openSettings(wantGroup) {
   renderHidden();
 
   const account = el("div", "row");
-  const who = el("label");
+  const who = el("div", "row-text");
   who.append(el("div", null, "Signed in to Twitch as " + (me ? me.login : "—")));
   who.appendChild(el("div", "hint", "Reconnect to grant new permissions after an update."));
   const acctBtns = el("div", "seg");
@@ -5677,18 +5792,10 @@ function openSettings(wantGroup) {
   acctBtns.append(reconnect, btn("Disconnect", () => { if (confirm("Disconnect your Twitch account? This also signs you out on all your devices.")) { closeSheet(); logout(); } }, "stop"));
   account.append(who, acctBtns);
 
-  const historyRow = el("div", "row");
-  const historyLabel = el("label");
-  const historyName = el("div", null, "Load chat history");
-  historyName.id = "set-history";
-  historyLabel.append(historyName, el("div", "hint"));
-  historyLabel.lastChild.appendChild(historyInfo());
-  const historyBox = checkbox(settings.history === true, (c) => setHistory(c.checked));
-  historyBox.setAttribute("aria-labelledby", historyName.id);
-  historyRow.append(historyLabel, historyBox);
+  const historyRow = row("Load chat history", checkbox(settings.history === true, (c) => setHistory(c.checked)), historyInfo());
 
   const color = el("div", "row");
-  const colorLabel = el("label");
+  const colorLabel = el("div", "row-text");
   colorLabel.append(el("div", null, "Change my color every message"), el("div", "hint", "A new random color for each message you send. Shows your current color and how many times it has changed."));
   color.append(colorLabel);
 
@@ -5740,7 +5847,7 @@ function openSettings(wantGroup) {
   group("alerts", "Alerts and highlights", "Notifications, sound, go-live, highlight rules", [
     item("Alerts",
       row("Notifications", notify, notifyHint),
-      row("Sound", sound, "A short chime for mentions and highlights when you're looking elsewhere."),
+      row("Sound", sound, "A short chime for mentions, highlights and AutoMod holds when you're looking elsewhere."),
       row("Tell me when followed channels go live", checkbox(!!settings.liveAlerts, (c) => { settings.liveAlerts = c.checked; saveSettings(); window.toolsLiveSettingChanged?.(); }),
         "A notification and a line in chat while Yappa is open (it can't notify when the app is closed). Allow notifications when asked."),
       row("Note stream title and category changes", checkbox(settings.streamChanges !== false, (c) => { settings.streamChanges = c.checked; saveSettings(); }),
@@ -5841,10 +5948,16 @@ function openSettings(wantGroup) {
 const vv = window.visualViewport;
 if (vv) {
   const app = document.querySelector(".app");
+  let height = "", shift = "";
   const fit = () => {
+    // Pinch zoom shrinks the visual viewport too, but must magnify the app, not squeeze it into what's left:
+    // undo it in the height, and leave the offset alone (that's you panning around).
+    const h = Math.round(vv.height * vv.scale) + "px";
+    const t = vv.offsetTop && vv.scale < 1.01 ? "translateY(" + vv.offsetTop + "px)" : "";
+    if (h === height && t === shift) return;
     const stick = active && sticking(active);
-    app.style.setProperty("--app-height", vv.height + "px");
-    app.style.transform = vv.offsetTop ? "translateY(" + vv.offsetTop + "px)" : "";
+    app.style.setProperty("--app-height", (height = h));
+    app.style.transform = shift = t;
     if (stick) scrollToBottom(active);
   };
   vv.addEventListener("resize", fit);

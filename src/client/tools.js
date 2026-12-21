@@ -515,7 +515,7 @@ window.toolsOnSession = (sid) => {
 
 // ---------- your Twitch block list ----------
 
-const applyBlocked = () => applyHidden();
+const applyBlocked = () => refreshHidden();
 
 async function loadBlocks() {
   if (!hasScope("user:read:blocked_users") || settings.syncBlocks === false) return;
@@ -693,7 +693,7 @@ window.toolsFollowExtra = (q, box) => {
   if (q.length < 2) return;
   findTimer = setTimeout(async () => {
     const r = await api("/api/discover/search?q=" + encodeURIComponent(q));
-    if (!r.ok || !r.channels.length || $("follow-list").hidden || $("channel").value.trim().replace(/^[#@]/, "").toLowerCase() !== q) return;
+    if (!r.ok || !r.channels.length || $("follow-list").hidden || normalizeChannel($("channel").value) !== q) return;
     box.appendChild(el("div", "fl-head", "On Twitch"));
     for (const c of r.channels.slice(0, 6)) {
       const b = el("button", "fl-row" + (c.live ? " live" : ""));
@@ -1032,21 +1032,11 @@ function setChan(login, patch) {
   saveSettings();
 }
 
-let chanRowIds = 0;
 function openChannelSettings(tab) {
   if (!tab) return;
   const login = tab.login;
   const name = tab.broadcaster ? tab.broadcaster.name : login;
-  const row = (label, hint, control) => {
-    const r = el("div", "row");
-    const l = el("label");
-    const name = el("div", null, label);
-    name.id = "chan-set-" + (++chanRowIds);
-    l.append(name, el("div", "hint", hint));
-    if (control.matches && control.matches("input, select")) control.setAttribute("aria-labelledby", name.id);
-    r.append(l, control);
-    return r;
-  };
+  const row = (label, hint, control) => settingRow(label, control, hint);
   const cs = settings.channels[login] || {};
   const words = el("div", "rules");
   const renderWords = () => {
@@ -1055,7 +1045,7 @@ function openChannelSettings(tab) {
     if (!list.length) words.appendChild(el("div", "hint", "None."));
     list.forEach((w) => {
       const line = el("div", "row");
-      line.append(el("label", null, w), btn("Remove", () => { setChan(login, { muteWords: (chanSetting(login).muteWords || []).filter((x) => x !== w) }); renderWords(); }, "ghost small"));
+      line.append(el("div", "row-text", w), btn("Remove", () => { setChan(login, { muteWords: (chanSetting(login).muteWords || []).filter((x) => x !== w) }); renderWords(); }, "ghost small"));
       words.appendChild(line);
     });
   };
@@ -1079,8 +1069,8 @@ function openChannelSettings(tab) {
   root.append(
     el("h2", null, "Settings for #" + name),
     el("p", "hint", "Overrides for this channel only. They sync with your other settings."),
-    row("Notifications", "Mentions and highlights while you're elsewhere.", dropdown(CHAN_CHOICES, cs.notify || "default", (v) => setChan(login, { notify: v }))),
-    row("Sound", "The chime for mentions and highlights.", dropdown(CHAN_CHOICES, cs.sound || "default", (v) => setChan(login, { sound: v }))),
+    row("Notifications", "Mentions, highlights and AutoMod holds while you're elsewhere.", dropdown(CHAN_CHOICES, cs.notify || "default", (v) => setChan(login, { notify: v }))),
+    row("Sound", "The chime for mentions, highlights and AutoMod holds.", dropdown(CHAN_CHOICES, cs.sound || "default", (v) => setChan(login, { sound: v }))),
     row("Go-live alert", "When this channel starts streaming (it must be one you follow).", dropdown(CHAN_CHOICES, cs.live || "default", (v) => { setChan(login, { live: v }); pollLive(); })),
     row("Translate foreign messages",
       hasTranslator()

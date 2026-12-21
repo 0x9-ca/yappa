@@ -19,6 +19,11 @@ function json(data: unknown, status = 200): Response {
   return Response.json(data, { status, headers: { "Cache-Control": "no-store" } });
 }
 
+/** The page still holds another account's data (someone signed in from another browser tab): it must not mix the two. */
+function otherAccount(): Response {
+  return json({ ok: false, error: "You're signed in with a different account now. Reload the page.", otherAccount: true }, 409);
+}
+
 /** A lookup's result, or a 502 the client can tell apart from a genuinely empty answer. */
 function orFail(data: unknown): Response {
   return data === null ? json({ ok: false, error: "Couldn't reach Twitch." }, 502) : json(data);
@@ -200,11 +205,13 @@ async function handle(request: Request, env: Env): Promise<Response> {
       return json(await stub.followed(url.searchParams.has("fresh")));
 
     case "GET /api/sync":
+      if ((url.searchParams.get("user") ?? session.uid) !== session.uid) return otherAccount();
       return json({ ok: true, sync: await stub.getSync() });
 
     case "POST /api/sync": {
       const blob = parseSync(await request.json().catch(() => null));
       if (typeof blob === "string") return json({ ok: false, error: blob }, 400);
+      if ((blob.user ?? session.uid) !== session.uid) return otherAccount();
       return json(await stub.putSync(blob));
     }
 

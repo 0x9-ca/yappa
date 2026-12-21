@@ -329,12 +329,20 @@ const MASTER = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6890302,RESOLUTION=1920x108
   check("sync: a valid copy is saved", r.status === 200 && syncSaved && syncSaved.tabs[0] === "yappa");
   r = await syncReq("GET");
   check("sync: ...and read back", (await r.json()).sync.at === good.at);
-  for (const [label, bad] of [["a bad time", { ...good, at: "now" }], ["settings that aren't an object", { ...good, settings: [] }], ["tabs that aren't channel names", { ...good, tabs: ["<script>"] }], ["too many tabs", { ...good, tabs: Array(101).fill("a") }], ["a bad pinned name", { ...good, pinned: "x y" }], ["oversized settings", { ...good, settings: { big: "x".repeat(70000) } }]]) {
+  for (const [label, bad] of [["a bad time", { ...good, at: "now" }], ["settings that aren't an object", { ...good, settings: [] }], ["tabs that aren't channel names", { ...good, tabs: ["<script>"] }], ["too many tabs", { ...good, tabs: Array(101).fill("a") }], ["a bad pinned name", { ...good, pinned: "x y" }], ["oversized settings", { ...good, settings: { big: "é".repeat(130000) } }]]) {
     r = await syncReq("POST", bad);
     check("sync refuses " + label, r.status === 400);
   }
   r = await worker.default.fetch(req("/api/sync", { method: "POST", headers: { Cookie: sess, Origin: "https://evil.test", "Content-Type": "application/json" }, body: JSON.stringify(good) }), env);
   check("sync from another origin is refused", r.status === 403);
+
+  syncSaved = null;
+  r = await syncReq("POST", { ...good, user: "777" });
+  j = await r.json();
+  check("sync: data of another account (signed in since from another browser tab) is refused", r.status === 409 && j.otherAccount === true && syncSaved === null, JSON.stringify(j));
+  r = await syncReq("POST", { ...good, user: "4242" });
+  check("sync: ...the signed-in account's own is stored", r.status === 200 && syncSaved && syncSaved.at === good.at);
+  check("sync: ...and the copy isn't handed to a page showing another account", (await get("/api/sync?user=777", sess)).status === 409 && (await get("/api/sync?user=4242", sess)).status === 200);
 
   // Logging out.
   r = await post("/auth/logout", sess);
@@ -342,6 +350,51 @@ const MASTER = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6890302,RESOLUTION=1920x108
   r = await post("/auth/logout", sess, "https://evil.test");
   check("logging out from another origin is refused", r.status === 403);
   globalThis.fetch = realFetch;
+}
+
+// =============== sync: whose change wins (the real Durable Object code, with its storage faked) ===============
+{
+  const { parseSync, MAX_SYNC_BYTES } = lib;
+  const device = () => {
+    const data = new Map();
+    const o = Object.create(worker.ColorLoop.prototype);
+    o.ctx = { storage: { get: async (k) => data.get(k), put: async (k, v) => { data.set(k, structuredClone(v)); } } };
+    return { data, get: () => o.getSync(), put: (b) => o.putSync(parseSync({ settings: {}, tabs: [], pinned: null, ...b })) };
+  };
+  const DAY = 86400e3;
+  let d = device(), now = Date.now();
+  let r = await d.put({ at: now + DAY, settings: { from: "fast clock" } });
+  check("sync: a time in the future is stored as the server's now, and reported back", r.stored && Math.abs(r.current.at - now) < 5000 && d.data.get("sync").at === r.current.at, JSON.stringify(r));
+  await new Promise((done) => setTimeout(done, 5));
+  r = await d.put({ at: Date.now(), settings: { from: "right clock" } });
+  check("sync: ...so the next change from a device with the right time is stored", r.stored && d.data.get("sync").settings.from === "right clock");
+  d = device();
+  d.data.set("sync", { at: now + 365 * DAY, settings: { from: "old version" }, tabs: [], pinned: null });
+  r = await d.put({ at: Date.now(), settings: { from: "new" } });
+  check("sync: a future copy stored by an older version loses to the next change", r.stored && r.current.at < now + DAY && d.data.get("sync").settings.from === "new");
+  d = device();
+  d.data.set("sync", { at: now - 1000, settings: { from: "account" }, tabs: [], pinned: null });
+  r = await d.put({ at: now - DAY, base: now - 1000, age: DAY, settings: { from: "slow clock" } });
+  check("sync: a change made on top of the current copy is always stored, as a newer version", r.stored && r.current.at === now - 999 && !("base" in d.data.get("sync")) && !("age" in d.data.get("sync")), JSON.stringify(r.current));
+  d.data.set("sync", { at: now - 60000, settings: { from: "account" }, tabs: [], pinned: null });
+  r = await d.put({ at: now + DAY, base: 5, age: 3600e3, settings: { from: "an hour ago" } });
+  check("sync: an older change on top of an older copy is refused, whatever its clock says, with the current copy", !r.stored && r.current.settings.from === "account");
+  r = await d.put({ at: 5, base: 5, age: 1000, settings: { from: "a second ago" } });
+  check("sync: ...a newer one is stored, even from a slow clock", r.stored && Math.abs(r.current.at - (Date.now() - 1000)) < 5000);
+  r = await d.put({ at: 5, settings: { from: "older app version" } });
+  check("sync: an older copy from an older version of the app is still refused", !r.stored);
+  const got = await d.get();
+  check("sync: reading it says what time it is on the server", got.settings.from === "a second ago" && Math.abs(got.now - Date.now()) < 5000 && (await device().get()) === null);
+
+  const many = (n, f) => Array.from({ length: n }, (_, i) => f(i));
+  const full = {
+    notes: Object.fromEntries(many(300, (i) => [String(1e9 + i), { login: "l".repeat(25), label: "x".repeat(16), color: "#3aa0ff", note: "n".repeat(200) }])),
+    bookmarks: many(100, (i) => ({ id: "0b1e4bb6-7f8c-4d6e-9f63-" + i, login: "l".repeat(25), channel: "l".repeat(25), user: "u".repeat(25), color: "#1E90FF", text: "é".repeat(100) + "e".repeat(400), ts: now })),
+    snippets: many(30, () => ({ label: "x".repeat(20), text: "é".repeat(100) + "e".repeat(400) })),
+    favEmotes: many(60, () => ({ name: "e".repeat(30), url: "https://static-cdn.jtvnw.net/emoticons/v2/emotesv2_" + "0".repeat(32) + "/animated/dark/2.0" })),
+  };
+  check("sync: every list at the app's own limit fits", typeof parseSync({ at: 1, settings: full, tabs: [], pinned: null }) === "object");
+  check("sync: the limit is in bytes, not characters", typeof parseSync({ at: 1, settings: { a: "\u20ac".repeat(MAX_SYNC_BYTES / 2) }, tabs: [], pinned: null }) === "string");
 }
 
 

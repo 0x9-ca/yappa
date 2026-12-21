@@ -19,6 +19,7 @@ export async function loadBundles() {
         'export { relayMaster } from "./src/usher.ts";',
         'export { parseClipsQuery, parseVideosQuery, parseCreateClip, parseDuration, videoThumb, slimClip, slimVideo, clipFailure } from "./src/browse.ts";',
         'export { staticFiles } from "./src/static.ts";',
+        'export { parseSync, resolvePush, MAX_SYNC_BYTES } from "./src/sync.ts";',
         'export { slimPost, parseXId, twimgUrl, mbedfxMediaUrl } from "./src/previews.ts";',
       ].join("\n"),
       resolveDir: root, sourcefile: "entry.ts", loader: "ts",
@@ -28,7 +29,7 @@ export async function loadBundles() {
   });
   // The Worker itself (sign-in, sessions, allowlist), with the Durable Object runtime faked so it runs in Node.
   await build({
-    stdin: { contents: 'export { default } from "./src/index.ts"; export { signSession, isAllowed } from "./src/session.ts";', resolveDir: root, loader: "ts" },
+    stdin: { contents: 'export { default } from "./src/index.ts"; export { ColorLoop } from "./src/color-loop.ts"; export { signSession, isAllowed } from "./src/session.ts";', resolveDir: root, loader: "ts" },
     bundle: true, format: "esm", outfile: outDir + "/worker.bundle.mjs", logLevel: "warning",
     loader: { ".css": "text", ".js": "text", ".png": "base64" },
     plugins: [{ name: "fake-cloudflare-workers", setup(b) {

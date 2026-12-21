@@ -46,7 +46,8 @@ import {
 import { clipFailure } from "./browse";
 import { slimBan, slimTerm, slimUnban, toolFailure } from "./tools";
 import type { Ban, SubStatus, Term, UnbanRequest } from "./tools";
-import type { SyncBlob } from "./sync";
+import { resolvePush } from "./sync";
+import type { SyncBlob, SyncPush } from "./sync";
 
 // Twitch requires apps to re-validate held tokens at least hourly.
 const VALIDATE_EVERY_MS = 55 * 60_000;
@@ -706,16 +707,18 @@ export class ColorLoop extends DurableObject<Env> {
   }
 
   /** Settings, open tabs and the pinned stream, as last saved from any of the user's devices. */
-  async getSync(): Promise<SyncBlob | null> {
-    return (await this.ctx.storage.get<SyncBlob>("sync")) ?? null;
+  async getSync(): Promise<(SyncBlob & { now: number }) | null> {
+    const sync = await this.ctx.storage.get<SyncBlob>("sync");
+    return sync ? { ...sync, now: Date.now() } : null; // (`now` tells the device how old the copy is)
   }
 
-  /** Newest write wins: an older blob (a device that's been offline) doesn't overwrite a newer one. */
-  async putSync(blob: SyncBlob): Promise<{ ok: true; stored: boolean; current: SyncBlob }> {
-    const current = await this.getSync();
-    if (current && current.at > blob.at) return { ok: true, stored: false, current };
-    await this.ctx.storage.put("sync", blob);
-    return { ok: true, stored: true, current: blob };
+  /** Newest change wins: an older one (a device that's been offline) doesn't overwrite a newer one. */
+  async putSync(push: SyncPush): Promise<{ ok: true; stored: boolean; current: SyncBlob }> {
+    const current = (await this.ctx.storage.get<SyncBlob>("sync")) ?? null;
+    const next = resolvePush(current, push, Date.now());
+    if (!next) return { ok: true, stored: false, current: current as SyncBlob };
+    await this.ctx.storage.put("sync", next);
+    return { ok: true, stored: true, current: next };
   }
 
   async disconnectTwitch(): Promise<void> {

@@ -3727,6 +3727,20 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await say("tr7", "Pierre", "9901", "Bonjour encore à tout le monde");
   const offers = await page.$$eval(".translate-offer", (l) => l.map((x) => x.textContent));
   check("a language the browser must fetch first is offered once, with a button", offers.length === 1 && /Some messages here are in French/.test(offers[0]), JSON.stringify(offers));
+  // The line scrolls off and is trimmed in a busy chat: the next foreign message brings it back.
+  await page.evaluate(() => document.querySelector(".translate-offer").remove());
+  await say("tr6b", "Pierre", "9901", "Bonjour de nouveau à tout le monde");
+  check("an offer that was trimmed from the chat is made again", (await page.$$(".translate-offer button")).length === 1);
+  // Switching the option off and on starts over: the old line goes, a fresh one comes with the next message.
+  await page.click("#profile-btn");
+  await page.click('#account-menu button:has-text("Settings for #")');
+  await page.waitForSelector("#sheet [data-chansettings]");
+  await page.uncheck('#sheet [data-chansettings] input[type=checkbox]');
+  await page.check('#sheet [data-chansettings] input[type=checkbox]');
+  await page.keyboard.press("Escape");
+  const cleared = (await page.$$(".translate-offer")).length;
+  await say("tr6c", "Pierre", "9901", "Bonjour à toutes et à tous");
+  check("switching the option on again replaces an unanswered offer with a fresh one", cleared === 0 && (await page.$$eval("li", (l) => l.filter((x) => x.dataset.id === "tr6c" || x.classList.contains("translate-offer")).map((x) => x.dataset.id || "offer"))).join() === "tr6c,offer", String(cleared));
   await page.evaluate(() => { window.__tapped = true; });
   await page.click(".translate-offer button");
   await page.waitForFunction(() => /ready for new messages/.test(document.querySelector(".translate-offer").textContent));

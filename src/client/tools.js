@@ -1282,7 +1282,11 @@ function openChannelSettings(tab) {
         c.checked = !!cs.autoTranslate && hasTranslator();
         c.disabled = !hasTranslator();
         c.addEventListener("change", () => {
-          if (c.checked) getDetector().catch(() => {}); // (now, while there's a tap to allow it)
+          if (c.checked) {
+            getDetector().catch(() => {}); // (now, while there's a tap to allow it)
+            for (const li of (tab.translateOffers || new Map()).values()) li.remove(); // (the next foreign message brings a fresh offer)
+            tab.translateOffers = null;
+          }
           setChan(login, { autoTranslate: c.checked ? true : undefined });
         });
         return c;
@@ -1469,9 +1473,8 @@ function getTranslator(from, target) {
 /** Automatic translation needs a tap first (messages arrive without one): one line per channel and language offers it. */
 function offerTranslation(tab, from) {
   const key = from || "any";
-  tab.translateOffers = tab.translateOffers || new Set();
-  if (tab.translateOffers.has(key)) return;
-  tab.translateOffers.add(key);
+  const offers = tab.translateOffers = tab.translateOffers || new Map(); // language -> its line
+  if (offers.has(key) && offers.get(key).isConnected) return; // (a line that was trimmed from a busy chat is offered again)
   const li = el("li", "sys translate-offer"), text = el("span", null, from ? "Some messages here are in " + languageName(from) + ". " : "Your browser needs a tap before it can translate messages here. ");
   const start = btn(from ? "Translate " + languageName(from) : "Turn on translation", async () => {
     const made = from ? getTranslator(from, translateLang()) : getDetector(); // (first thing, while the tap counts)
@@ -1479,8 +1482,9 @@ function offerTranslation(tab, from) {
     text.textContent = "Getting translation ready…";
     try { await made; text.textContent = (from ? languageName(from) + " translation" : "Translation") + " is ready for new messages."; }
     catch { text.textContent = "Your browser couldn't set up " + (from ? languageName(from) + " translation" : "translation") + "."; }
-    tab.translateOffers.delete(key); // (offered again if it's still needed)
+    if (offers.get(key) === li) offers.delete(key); // (offered again if it's still needed)
   }, "small");
+  offers.set(key, li);
   li.append(text, start);
   append(tab, li, false);
 }

@@ -5,6 +5,8 @@
  * the playback token from Twitch and plays the video directly, so no video ever goes through here.
  * Unofficial and opt-in like the rest of the native player: any failure just means no quality menu.
  */
+import { readLimited } from "./limits";
+
 const USHER = "https://usher.ttvnw.net/api/channel/hls/";
 const MAX_PLAYLIST = 200_000;
 
@@ -38,11 +40,13 @@ export async function relayMaster(input: { login?: unknown; sig?: unknown; token
     supported_codecs: "avc1",
   });
   let res: Response;
+  let playlist: string | null = null;
   try {
     res = await fetch(`${USHER}${login}.m3u8?${params}`, {
       headers: { Accept: "application/vnd.apple.mpegurl, */*" },
       signal: AbortSignal.timeout(8000),
     });
+    if (res.ok) playlist = await readLimited(res.body, MAX_PLAYLIST);
   } catch (err) {
     console.error("usher unreachable", (err as Error).message);
     return { ok: false, status: 502, error: "Couldn't reach Twitch's playlist server." };
@@ -51,8 +55,7 @@ export async function relayMaster(input: { login?: unknown; sig?: unknown; token
     console.error("usher answered", res.status);
     return { ok: false, status: 502, error: `Twitch's playlist server answered ${res.status}.` };
   }
-  const playlist = await res.text();
-  if (playlist.length > MAX_PLAYLIST || !playlist.startsWith("#EXTM3U")) {
+  if (playlist === null || !playlist.startsWith("#EXTM3U")) {
     return { ok: false, status: 502, error: "Twitch sent an unexpected playlist." };
   }
   return { ok: true, playlist };

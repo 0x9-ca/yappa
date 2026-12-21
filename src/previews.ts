@@ -8,6 +8,8 @@
  * function except `fetchX`.
  */
 
+import { readJson } from "./limits";
+
 export interface XCard {
   id: string;
   url: string;
@@ -144,7 +146,7 @@ export async function fetchX(id: string, now = Date.now()): Promise<XAnswer> {
       // The post's own handle isn't needed: X resolves any /i/status/<id> link.
       const res = await fetch(`${API}?url=${encodeURIComponent(`https://x.com/i/status/${id}`)}`, { headers: UA, signal: AbortSignal.timeout(12000) });
       if (!res.ok) return { ok: false, error: `The preview service answered ${res.status}.`, status: 502 };
-      const body = (await res.json().catch(() => null)) as { ok?: boolean; error?: { code?: string } } | null;
+      const body = (await readJson(res)) as { ok?: boolean; error?: { code?: string } } | null;
       if (body && body.ok === false) return { ok: false, error: WHY[body.error?.code ?? ""] ?? "That post isn't available.", status: 404 };
       const raw = slimPost(body);
       if (!raw) return { ok: false, error: "The preview service sent nothing usable.", status: 502 };

@@ -48,7 +48,8 @@ const SLOW_OPTIONS = [0, 3, 5, 10, 20, 30, 60, 120];
 const FOLLOW_OPTIONS = [[-1, "Off"], [0, "Any follower"], [10, "10 min"], [30, "30 min"], [60, "1 hour"], [1440, "1 day"], [10080, "1 week"], [43200, "1 month"], [129600, "3 months"]];
 
 const mt = {
-  channel: null, tab: "modes", err: "", note: "", busy: false, needs: {}, filter: "",
+  channel: null, tab: "modes", err: "", note: "", busy: null, needs: {}, filter: "",
+  open: 0, loading: {}, failed: {}, // which opening of the sheet this is; per tab: the request it waits for, and why its last load failed
   terms: null, shield: null, unbans: null, chatters: null, banned: null,
   form: { announce: "", color: "primary", shout: "", term: "", unbanNote: "" },
 };
@@ -58,7 +59,9 @@ function openMod() {
   if (!tab || !tab.isMod || !tab.broadcaster) return;
   mt.channel = tab;
   mt.err = mt.note = "";
-  mt.needs = {};
+  mt.open++; // answers meant for an earlier opening (maybe another channel) are ignored from here on
+  mt.busy = null;
+  mt.needs = {}; mt.loading = {}; mt.failed = {};
   mt.terms = mt.shield = mt.unbans = mt.chatters = mt.banned = null;
   renderMod();
   loadMod(mt.tab);
@@ -67,30 +70,65 @@ function openMod() {
 async function loadMod(which, after) {
   const path = { terms: "/api/mod/terms", shield: "/api/mod/shield", unbans: "/api/mod/unbans", chatters: "/api/mod/chatters", banned: "/api/mod/banned" }[which];
   if (!path || !mt.channel) return;
-  const r = await api(path + "?broadcaster_id=" + encodeURIComponent(mt.channel.broadcaster.id) + (after ? "&after=" + encodeURIComponent(after) : ""));
-  if (r.needsScope) mt.needs[which === "unbans" || which === "terms" || which === "shield" || which === "chatters" || which === "banned" ? mt.tab : which] = true;
-  else if (!r.ok) mt.err = r.error;
-  else if (which === "banned") mt.banned = { list: [...(after && mt.banned ? mt.banned.list : []), ...r.bans], cursor: r.cursor, q: (mt.banned && mt.banned.q) || "" };
-  else if (which === "terms") mt.terms = r.terms;
+  const ch = mt.channel, req = {};
+  mt.loading[which] = req; // (a newer request for the same tab, or a new opening, replaces this one)
+  if (mt.failed[which]) { delete mt.failed[which]; if (which === mt.tab) renderMod(); }
+  const r = await api(path + "?broadcaster_id=" + encodeURIComponent(ch.broadcaster.id) + (after ? "&after=" + encodeURIComponent(after) : ""));
+  if (mt.loading[which] !== req) return;
+  delete mt.loading[which];
+  if (r.needsScope) mt.needs[which] = true;
+  else if (!r.ok) mt.failed[which] = r.error;
+  else if (which === "banned") {
+    const had = after && mt.banned ? mt.banned.list : [], known = new Set(had.map((x) => x.userId));
+    mt.banned = { list: [...had, ...r.bans.filter((x) => !known.has(x.userId))], cursor: r.cursor, q: (mt.banned && mt.banned.q) || "" };
+  } else if (which === "terms") mt.terms = r.terms;
   else if (which === "shield") mt.shield = r.active;
-  else if (which === "unbans") { mt.unbans = r.requests; mt.channel.unbanCount = r.requests.length; window.toolsRenderInfo(active); }
+  else if (which === "unbans") { mt.unbans = r.requests; setUnbanIds(ch, r.requests.map((x) => x.id)); }
   else mt.chatters = { total: r.total, names: r.names };
-  if (sheetShows("modtools")) renderMod();
+  if (!sheetShows("modtools")) return;
+  if (which === "unbans" && r.ok) refreshUnbans();
+  else if (which === mt.tab) renderMod(); // (another tab may have text being typed in it)
 }
 
-/** Runs one request, then shows what came of it. */
-async function modDo(path, body, after) {
+/** Runs one request, then shows what came of it. `always` runs on success even if the sheet has moved on to another channel. */
+async function modDo(path, body, after, always) {
   if (mt.busy) return;
-  mt.busy = true;
+  const run = mt.busy = {}, open = mt.open, tab = mt.tab;
   mt.err = mt.note = "";
   renderMod();
   const r = await api(path, body);
-  mt.busy = false;
-  if (r.needsScope) mt.needs[mt.tab] = true;
+  if (mt.busy === run) mt.busy = null;
+  if (r.ok && always) always();
+  if (open !== mt.open) return;
+  if (r.needsScope) mt.needs[tab] = true;
   else if (!r.ok) mt.err = r.error;
   else after(r);
   if (sheetShows("modtools")) renderMod();
 }
+
+/** Which unban requests a channel is waiting on. Ids rather than a count: an answer given here also comes back as an event. */
+function setUnbanIds(tab, ids) {
+  tab.unbanIds = new Set(ids);
+  tab.unbanCount = tab.unbanIds.size;
+  if (tab === active) window.toolsRenderInfo(tab);
+}
+
+/** Redraws the unban requests in place, so the note being typed (and a phone's keyboard) stays put. */
+function refreshUnbans() {
+  const n = mt.channel.unbanCount || 0, tabBtn = $("mod-unbans-tab"), list = $("unban-list");
+  if (tabBtn) tabBtn.textContent = "Unbans" + (n ? " (" + n + ")" : "");
+  if (mt.tab !== "unbans") return;
+  if (list && mt.unbans && mt.unbans.length) renderUnbanList(list); else renderMod();
+}
+
+const modPending = (body) => {
+  if (mt.failed[mt.tab]) body.appendChild(btn("Try again", () => loadMod(mt.tab), "small"));
+  else body.appendChild(el("div", "hint", "Loading…"));
+};
+
+/** A dropdown's choices, plus the value in use when it isn't one of them (set with a Twitch command, say). */
+const withCurrent = (options, value, label) => (options.some(([v]) => v === value) ? options : [...options, [value, label]].sort((a, b) => a[0] - b[0]));
+const fmtFollowMins = (n) => { const [k, unit] = n % 1440 === 0 ? [n / 1440, "day"] : n % 60 === 0 ? [n / 60, "hour"] : [n, "min"]; return k + " " + unit + (unit !== "min" && k !== 1 ? "s" : ""); };
 
 /** Chat modes: the same switches as Twitch's own chat settings. */
 function modesPanel(body) {
@@ -103,19 +141,22 @@ function modesPanel(body) {
     c.addEventListener("change", () => onChange(c.checked));
     return c;
   };
+  const open = mt.open;
   const update = async (patch) => {
     const r = await api("/api/chat/settings", { broadcaster_id: tab.broadcaster.id, ...patch });
-    if (r.ok) { if (r.settings) tab.settings = r.settings; mt.err = ""; }
-    else mt.err = "Couldn't change chat modes: " + r.error;
+    if (r.ok && r.settings) tab.settings = r.settings;
     if (tab === active) renderInfo();
+    if (open !== mt.open) return;
+    mt.err = r.ok ? "" : "Couldn't change chat modes: " + r.error;
     if (sheetShows("modtools")) renderMod();
   };
+  const slow = st.slow_mode ? st.slow_mode_wait_time || 30 : 0, follow = st.follower_mode ? st.follower_mode_duration || 0 : -1;
   const grid = el("div", "modes-grid");
   grid.append(
     el("span", null, "Slow mode"),
-    select(SLOW_OPTIONS.map((v) => [v, v ? v + "s" : "Off"]), st.slow_mode ? st.slow_mode_wait_time || 30 : 0, (v) => update(v ? { slow_mode: true, slow_mode_wait_time: v } : { slow_mode: false })),
+    select(withCurrent(SLOW_OPTIONS.map((v) => [v, v ? v + "s" : "Off"]), slow, slow + "s"), slow, (v) => update(v ? { slow_mode: true, slow_mode_wait_time: v } : { slow_mode: false })),
     el("span", null, "Followers-only"),
-    select(FOLLOW_OPTIONS, st.follower_mode ? st.follower_mode_duration || 0 : -1, (v) => update(v < 0 ? { follower_mode: false } : { follower_mode: true, follower_mode_duration: v })),
+    select(withCurrent(FOLLOW_OPTIONS, follow, fmtFollowMins(follow)), follow, (v) => update(v < 0 ? { follower_mode: false } : { follower_mode: true, follower_mode_duration: v })),
     el("span", null, "Subscribers-only"), toggle(st.subscriber_mode, (on) => update({ subscriber_mode: on })),
     el("span", null, "Emote-only"), toggle(st.emote_mode, (on) => update({ emote_mode: on })),
     el("span", null, "Unique chat (no repeats)"), toggle(st.unique_chat_mode, (on) => update({ unique_chat_mode: on })),
@@ -144,7 +185,7 @@ function modPanel(body) {
       btn("Send shoutout", () => modDo("/api/mod/shoutout", { broadcaster_id: id, to_login: f.shout }, (r) => { f.shout = ""; mt.note = "Shouted out " + r.target + "."; }), "small"),
     );
   } else if (mt.tab === "terms") {
-    if (mt.terms === null) { body.appendChild(el("div", "hint", "Loading…")); return; }
+    if (mt.terms === null) return modPending(body);
     body.append(
       el("p", "hint", "Messages containing these words or phrases are held back. " + mt.terms.length + " blocked."),
       textBox(f.term, 500, "Add a word or phrase", (t) => { f.term = t; }),
@@ -158,7 +199,7 @@ function modPanel(body) {
     }
     body.appendChild(list);
   } else if (mt.tab === "banned") {
-    if (mt.banned === null) { body.appendChild(el("div", "hint", "Loading…")); return; }
+    if (mt.banned === null) return modPending(body);
     const b = mt.banned;
     body.appendChild(el("p", "hint", b.list.length + " banned or timed out" + (b.cursor ? " so far (more to load)" : "") + ". Timeouts drop off by themselves when they run out."));
     const find = textBox(b.q, 50, "Find someone in the list", (v) => { b.q = v; renderBanList(); });
@@ -177,40 +218,33 @@ function modPanel(body) {
         const until = x.expiresAt ? "Timed out until " + new Date(x.expiresAt).toLocaleString() : "Banned";
         info.appendChild(el("div", "hint", until + (x.by ? " by " + x.by : "") + " · " + new Date(x.bannedAt).toLocaleDateString()));
         if (x.reason) info.appendChild(el("div", "hint", "“" + x.reason + "”"));
-        row.append(info, btn("Unban", () => modDo("/api/chat/mod", { broadcaster_id: id, action: "unban", user_id: x.userId, login: x.login }, () => { b.list = b.list.filter((y) => y.userId !== x.userId); mt.note = "Unbanned " + x.name + "."; }), "small"));
+        row.append(info, btn("Unban", () => modDo("/api/chat/mod", { broadcaster_id: id, action: "unban", user_id: x.userId, login: x.login }, () => { mt.banned.list = mt.banned.list.filter((y) => y.userId !== x.userId); mt.note = "Unbanned " + x.name + "."; }), "small"));
         return row;
       }) : [el("div", "hint", b.list.length ? "Nobody in the list matches." : "Nobody is banned.")]));
     };
     renderBanList();
-    if (b.cursor) body.appendChild(btn("Load more", () => loadMod("banned", b.cursor), "small ghost"));
+    if (b.cursor) {
+      const more = btn("Load more", () => { more.disabled = true; loadMod("banned", b.cursor); }, "small ghost"); // (drawn anew when the answer, or a failure, arrives)
+      more.disabled = !!mt.loading.banned;
+      body.appendChild(more);
+    }
   } else if (mt.tab === "shield") {
-    if (mt.shield === null) { body.appendChild(el("div", "hint", "Loading…")); return; }
+    if (mt.shield === null) return modPending(body);
     body.append(
       el("p", "hint", "Shield Mode applies the channel's pre-set restrictions at once (for raids of trolls and the like)."),
       el("p", null, "Shield Mode is " + (mt.shield ? "ON" : "off") + "."),
       btn(mt.shield ? "Turn Shield Mode off" : "Turn Shield Mode on", () => modDo("/api/mod/shield", { broadcaster_id: id, active: !mt.shield }, (r) => { mt.shield = r.active; mt.note = r.active ? "Shield Mode is on." : "Shield Mode is off."; }), mt.shield ? "small" : "small stop"),
     );
   } else if (mt.tab === "unbans") {
-    if (mt.unbans === null) { body.appendChild(el("div", "hint", "Loading…")); return; }
+    if (mt.unbans === null) return modPending(body);
     if (!mt.unbans.length) { body.appendChild(el("div", "hint", "No pending unban requests.")); return; }
     body.append(textBox(f.unbanNote, 500, "Note to send with your answer (optional)", (t) => { f.unbanNote = t; }));
-    for (const r of mt.unbans) {
-      const card = el("div", "tool-card");
-      card.append(el("b", null, r.name), el("span", "hint", " · " + since(r.createdAt) + " ago"), el("div", null, r.text || "(no message)"));
-      const row = el("div", "tool-actions");
-      for (const [status, label] of [["approved", "Unban"], ["denied", "Deny"]]) {
-        row.appendChild(btn(label, () => modDo("/api/mod/unbans", { broadcaster_id: id, id: r.id, status, text: f.unbanNote }, () => {
-          mt.unbans = mt.unbans.filter((x) => x.id !== r.id);
-          mt.channel.unbanCount = mt.unbans.length;
-          mt.note = status === "approved" ? r.name + " was unbanned." : "Request denied.";
-          window.toolsRenderInfo(active);
-        }), status === "denied" ? "small stop" : "small"));
-      }
-      card.appendChild(row);
-      body.appendChild(card);
-    }
+    const list = el("div");
+    list.id = "unban-list";
+    body.appendChild(list);
+    renderUnbanList(list);
   } else if (mt.tab === "chatters") {
-    if (mt.chatters === null) { body.appendChild(el("div", "hint", "Loading…")); return; }
+    if (mt.chatters === null) return modPending(body);
     const q = mt.filter.toLowerCase();
     const names = mt.chatters.names.filter((n) => !q || n.toLowerCase().includes(q));
     body.append(
@@ -222,6 +256,31 @@ function modPanel(body) {
     body.appendChild(list);
     renderChatterList(body);
   }
+}
+
+/** The unban request cards. */
+function renderUnbanList(list) {
+  const ch = mt.channel, id = ch.broadcaster.id, f = mt.form;
+  list.replaceChildren(...mt.unbans.map((r) => {
+    const card = el("div", "tool-card");
+    card.append(el("b", null, r.name), el("span", "hint", " · " + since(r.createdAt) + " ago"), el("div", null, r.text || "(no message)"));
+    const row = el("div", "tool-actions");
+    for (const [status, label] of [["approved", "Unban"], ["denied", "Deny"]]) {
+      const b = btn(label, () => modDo("/api/mod/unbans", { broadcaster_id: id, id: r.id, status, text: f.unbanNote }, () => {
+        mt.note = status === "approved" ? r.name + " was unbanned." : "Request denied.";
+      }, () => unbanAnswered(ch, r.id)), status === "denied" ? "small stop" : "small");
+      b.disabled = !!mt.busy;
+      row.appendChild(b);
+    }
+    card.appendChild(row);
+    return card;
+  }));
+}
+
+/** A request was answered, here or by someone else. */
+function unbanAnswered(tab, id) {
+  if (tab.unbanIds && tab.unbanIds.delete(id)) setUnbanIds(tab, tab.unbanIds);
+  if (tab === mt.channel && mt.unbans) mt.unbans = mt.unbans.filter((x) => x.id !== id);
 }
 
 function renderChatterList(scope) {
@@ -239,10 +298,12 @@ function renderMod() {
   const tabs = el("div", "browse-tabs");
   const unbanN = mt.channel.unbanCount || 0;
   for (const [id, label] of [["modes", "Chat modes"], ["announce", "Announce"], ["shout", "Shoutout"], ["terms", "Blocked terms"], ["banned", "Banned"], ["shield", "Shield Mode"], ["unbans", "Unbans" + (unbanN ? " (" + unbanN + ")" : "")], ["chatters", "Chatters"]]) {
-    tabs.appendChild(btn(label, () => { mt.tab = id; mt.err = mt.note = ""; renderMod(); loadMod(id); }, mt.tab === id ? "on" : ""));
+    const b = btn(label, () => { mt.tab = id; mt.err = mt.note = ""; renderMod(); loadMod(id); }, mt.tab === id ? "on" : "");
+    if (id === "unbans") b.id = "mod-unbans-tab";
+    tabs.appendChild(b);
   }
   root.appendChild(tabs);
-  if (mt.err) root.appendChild(el("div", "tool-msg err", mt.err));
+  if (mt.err || mt.failed[mt.tab]) root.appendChild(el("div", "tool-msg err", mt.err || mt.failed[mt.tab]));
   else if (mt.note) root.appendChild(el("div", "tool-msg", mt.note));
   const body = el("div", "tool-body");
   if (mt.needs[mt.tab]) body.appendChild(reconnectNote("this moderator tool"));
@@ -311,18 +372,24 @@ window.toolsUserCardActions = (tab, u) => {
 
 // ---------- feeds from EventSub ----------
 
-const fmtSecs = (n) => (n >= 86400 ? Math.round(n / 86400) + "d" : n >= 3600 ? Math.round(n / 3600) + "h" : n >= 60 ? Math.round(n / 60) + "m" : n + "s");
+/** "45s", "1h 30m", "14d": a length worked out from an end time, so it's rounded to the minute. */
+function fmtSecs(n) {
+  if (n < 60) return n + "s";
+  const m = Math.round(n / 60);
+  return [[Math.floor(m / 1440), "d"], [Math.floor(m / 60) % 24, "h"], [m % 60, "m"]].filter(([v]) => v).map(([v, unit]) => v + unit).join(" ");
+}
 
 function describeMod(ev) {
   const who = ev.moderator_user_name || ev.moderator_user_login || "A moderator";
-  const a = ev.action;
-  const o = ev[a] || {};
-  const target = o.user_name || o.user_login || "someone";
-  switch (a) {
+  const a = String(ev.action || "");
+  const shared = a.startsWith("shared_chat_"); // done in another channel of a shared chat
+  const o = ev[a] || (/_unban_request$/.test(a) ? ev.unban_request : null) || {};
+  const target = (o.user_name || o.user_login || "someone") + (shared && a !== "shared_chat_untimeout" ? " in shared chat" : "");
+  switch (shared ? a.slice(12) : a) {
     case "ban": return who + " banned " + target + (o.reason ? ": " + o.reason : "");
-    case "timeout": return who + " timed out " + target + (o.expires_at ? " for " + fmtSecs(Math.max(1, Math.round((Date.parse(o.expires_at) - Date.now()) / 1000))) : "") + (o.reason ? ": " + o.reason : "");
+    case "timeout": return who + " timed out " + target + (o.expires_at ? " for " + fmtSecs(Math.max(1, Math.round((Date.parse(o.expires_at) - (ev.ts || Date.now())) / 1000))) : "") + (o.reason ? ": " + o.reason : "");
     case "unban": return who + " unbanned " + target;
-    case "untimeout": return who + " ended " + target + "'s timeout";
+    case "untimeout": return who + " ended " + target + "'s timeout" + (shared ? " in shared chat" : "");
     case "delete": return who + " deleted a message from " + target + (o.message_body ? ": “" + o.message_body.slice(0, 100) + "”" : "");
     case "clear": return who + " cleared the chat";
     case "warn": return who + " warned " + target + (o.reason ? ": " + o.reason : "");
@@ -344,20 +411,63 @@ function describeMod(ev) {
     case "uniquechatoff": return who + " turned off unique chat";
     case "approve_unban_request": return who + " approved an unban request" + (o.user_name ? " from " + o.user_name : "");
     case "deny_unban_request": return who + " denied an unban request" + (o.user_name ? " from " + o.user_name : "");
-    case "add_blocked_term": case "add_permitted_term": case "remove_blocked_term": case "remove_permitted_term": return who + ": " + String(a).replace(/_/g, " ");
-    default: return a ? who + ": " + String(a).replace(/_/g, " ") : "";
+    case "add_blocked_term": case "add_permitted_term": case "remove_blocked_term": case "remove_permitted_term": {
+      const terms = (ev.automod_terms && ev.automod_terms.terms) || [];
+      const names = terms.slice(0, 5).map((t) => "“" + String(t).slice(0, 60) + "”").join(", ") + (terms.length > 5 ? " and " + (terms.length - 5) + " more" : "");
+      return who + (a.startsWith("add") ? " added a " : " removed a ") + (a.includes("blocked") ? "blocked" : "permitted") + " term" + (names ? ": " + names : "");
+    }
+    default: return a ? who + ": " + a.replace(/_/g, " ") : "";
   }
 }
 
 const SUSPICIOUS_WORDS = { active_monitoring: "monitored", restricted: "restricted" };
 
-function suspiciousLabel(ev) {
+function suspiciousReasons(ev) {
   const bits = [];
-  if (SUSPICIOUS_WORDS[ev.low_trust_status]) bits.push(SUSPICIOUS_WORDS[ev.low_trust_status]);
   if (ev.ban_evasion_evaluation === "likely") bits.push("likely ban evader");
   else if (ev.ban_evasion_evaluation === "possible") bits.push("possible ban evader");
   if ((ev.types || []).includes("banned_in_shared_channel")) bits.push("banned in a shared channel");
+  return bits;
+}
+
+function suspiciousLabel(ev) {
+  const bits = [...(SUSPICIOUS_WORDS[ev.low_trust_status] ? [SUSPICIOUS_WORDS[ev.low_trust_status]] : []), ...suspiciousReasons(ev)];
   return "Suspicious user" + (bits.length ? " (" + bits.join(", ") + ")" : "");
+}
+
+/**
+ * A restricted person's message never reaches chat; Twitch only sends it to moderators, as a suspicious-user
+ * event. So it gets a line of its own, without the buttons that need a real chat message. If the message does
+ * turn up in chat later, renderMessage puts it in this line's place.
+ */
+function showWithheld(tab, ev) {
+  const m = ev.message, id = m.message_id;
+  if (tabs.get(tab.login) !== tab || tab.seen.has(id) || tab.list.querySelector('.msg[data-id="' + CSS.escape(id) + '"]')) return;
+  const line = {
+    message_id: id, chatter_user_id: ev.user_id, chatter_user_login: ev.user_login, chatter_user_name: ev.user_name || ev.user_login, color: "",
+    message: { text: m.text || "", fragments: m.fragments && m.fragments.length ? m.fragments : [{ type: "text", text: m.text || "" }] }, ts: ev.ts || Date.now(),
+  };
+  const li = el("li", "msg withheld");
+  li.dataset.id = id;
+  li.dataset.user = ev.user_id;
+  li.dataset.login = ev.user_login || "";
+  li.dataset.ts = String(line.ts);
+  if (isHidden(ev.user_id)) li.classList.add("ignored");
+  else if (isMuted(line, tab.login)) { li.classList.add("ignored"); li.dataset.muted = "1"; }
+  const name = nameNode(line);
+  name.addEventListener("click", (e) => { e.stopPropagation(); openUserCard(tab, { id: ev.user_id, login: ev.user_login, name: line.chatter_user_name, color: name.style.color, badges: [] }); });
+  const tag = userTag(ev.user_id), body = el("span", "body");
+  renderFragments(tab, body, line.message.fragments, false);
+  li.append(el("span", "time", timeLabel(line.ts)), name, ...(tag ? [tag] : []), document.createTextNode(": "), body);
+  const why = suspiciousReasons(ev);
+  addFlag(li, "suspicious", "Restricted: only moderators see this" + (why.length ? " (" + why.join(", ") + ")" : ""));
+  const counts = !li.classList.contains("ignored"), last = tab.list.lastElementChild;
+  if (last && Number(last.dataset.ts || 0) > line.ts) { // (chat has moved on since: put it where it belongs)
+    if (tab === active && sticking(tab)) { insertByTime(tab, li, line.ts); scrollToBottom(tab); }
+    else keepScroll(tab, () => insertByTime(tab, li, line.ts));
+    if (counts && tab !== active) { tab.unread++; updateTabEl(tab); }
+  } else append(tab, li, counts);
+  if (counts) window.toolsMirror(tab, li, null);
 }
 
 window.toolsHandleEvent = (type, ev, tab, ts) => {
@@ -370,13 +480,21 @@ window.toolsHandleEvent = (type, ev, tab, ts) => {
     if (tab.suspicious.size > 200) tab.suspicious.delete(tab.suspicious.keys().next().value);
     const li = tab.list.querySelector('.msg[data-id="' + CSS.escape(id) + '"]');
     if (li) addFlag(li, "suspicious", label);
+    else if (ev.low_trust_status === "restricted") setTimeout(() => showWithheld(tab, ev), TEST_TIMING.withheld || 1500); // (the chat message may still be on its way)
   } else if (type === "channel.moderate") {
     if (settings.modLog) { const text = describeMod(ev); if (text) sysLine(tab, text, "modlog"); }
   } else if (type === "channel.unban_request.create") {
-    tab.unbanCount = (tab.unbanCount || 0) + 1;
+    setUnbanIds(tab, [...(tab.unbanIds || []), ev.id]);
+    if (tab === mt.channel && mt.unbans && !mt.unbans.some((x) => x.id === ev.id)) {
+      mt.unbans = [...mt.unbans, { id: ev.id, userId: ev.user_id, login: ev.user_login, name: ev.user_name || ev.user_login, text: ev.text || "", createdAt: ev.created_at || new Date().toISOString(), status: "pending" }];
+    }
+    if (tab === mt.channel && sheetShows("modtools")) refreshUnbans();
     sysLine(tab, (ev.user_name || ev.user_login) + " asked to be unbanned" + (ev.text ? ": “" + ev.text.slice(0, 200) + "”" : "."), "modlog");
-    if (document.hidden || tab !== active) systemNotify("Unban request in #" + (tab.broadcaster ? tab.broadcaster.name : tab.login), (ev.user_name || ev.user_login) + (ev.text ? ": " + ev.text : ""), "unban-" + ev.id, tab.login);
-    if (tab === active) window.toolsRenderInfo(tab);
+    const notify = chanSetting(tab.login).notify;
+    if ((document.hidden || tab !== active) && (notify === "on" || (notify !== "off" && settings.notify))) systemNotify("Unban request in #" + (tab.broadcaster ? tab.broadcaster.name : tab.login), (ev.user_name || ev.user_login) + (ev.text ? ": " + ev.text : ""), "unban-" + ev.id, tab.login);
+  } else if (type === "channel.unban_request.resolve") {
+    unbanAnswered(tab, ev.id);
+    if (tab === mt.channel && sheetShows("modtools")) refreshUnbans();
   } else if (type === "user.whisper.message") {
     incomingWhisper(ev, ts);
   }

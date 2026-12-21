@@ -1855,7 +1855,10 @@ function renderMessage(tab, ev, opts = {}) {
   const points = pointsLabel(ev);
   if (points) addFlag(li, "points", points);
   const sus = tab.suspicious && tab.suspicious.get(ev.message_id);
-  if (sus) addFlag(li, "suspicious", sus);
+  if (sus) {
+    addFlag(li, "suspicious", sus);
+    tab.list.querySelector('.withheld[data-id="' + CSS.escape(ev.message_id) + '"]')?.remove(); // (shown to moderators only until now)
+  }
 
   if (opts.merge) {
     insertByTime(tab, li, ev.ts);
@@ -1918,7 +1921,8 @@ function handleEvent(type, ev, ts) {
     case "channel.chat.notification": return renderNotification(tab, ev);
     case "channel.suspicious_user.message":
     case "channel.moderate":
-    case "channel.unban_request.create": return window.toolsHandleEvent?.(type, ev, tab, ts);
+    case "channel.unban_request.create":
+    case "channel.unban_request.resolve": return window.toolsHandleEvent?.(type, ev, tab, ts);
     case "channel.chat.message_delete": {
       const li = list.querySelector('.msg[data-id="' + CSS.escape(ev.message_id) + '"]');
       if (li) addFlag(li, "deleted", "Deleted by a moderator");

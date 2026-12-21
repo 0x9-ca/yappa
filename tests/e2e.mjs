@@ -15,7 +15,7 @@ const browser = await chromium.launch({
 });
 const ctx = await browser.newContext({ viewport: { width: 390, height: 760 }, isMobile: true, hasTouch: true, deviceScaleFactor: process.env.SHOTS ? 2 : 1 }); // 2x only for the README gallery
 // Shorten the app's own waits (color-bump grace, raid countdown, sync delay) so tests don't sit through them.
-await ctx.addInitScript(() => { window.__timing = { bump: 100, raidTick: 60, sync: 60, clipRetry: 150, sayMs: 300, watchdog: 250, find: 60, holdMs: 150, repeatMs: 200, repeatFastMs: 60 }; });
+await ctx.addInitScript(() => { window.__timing = { bump: 100, raidTick: 60, sync: 60, clipRetry: 150, sayMs: 300, watchdog: 250, find: 60, holdMs: 150, repeatMs: 200, repeatFastMs: 60, withheld: 60 }; });
 // Lets the tests wait for "the page has stopped reacting" instead of sleeping a fixed time (see settle()).
 // Anything that can still change the page counts as activity: requests, socket traffic, DOM changes,
 // scrolling and resizing, and short timers that haven't fired yet.
@@ -101,6 +101,8 @@ const ids = { yappa: "999", otherchan: "888", targetchan: "777", alphachan: "666
 let followingMode = "ok";
 let followedExtra = false;
 let toolsScope = true;
+let toolHook = null; // (url, method, body) => what to answer a moderator or personal tool request with instead, if anything
+let previewDelay = 0, previewsNow = 0, previewsPeak = 0;
 const yappaStartedAt = new Date(Date.now() - 3 * 3600e3).toISOString();
 let syncStore = null, syncMockOff = false;
 const tools = { terms: [{ id: "t1", text: "spoiler", createdAt: "2024-01-01T00:00:00Z" }], shield: false, unbans: [{ id: "r1", userId: "501", login: "oldtimer", name: "OldTimer", text: "sorry about before!", createdAt: new Date(Date.now() - 3600e3).toISOString(), status: "pending" }] };
@@ -237,6 +239,8 @@ await ctx.route("**/*", async (route) => {
       const b = m === "POST" ? body() : {};
       log.tools = [...(log.tools || []), m + " " + u.pathname + (m === "POST" ? " " + JSON.stringify(b) : "")];
       if (!toolsScope) return route.fulfill({ status: 403, json: { ok: false, error: "Reconnect Twitch to allow this.", needsScope: true } });
+      const special = toolHook && await toolHook(u, m, b);
+      if (special) return route.fulfill(special);
       switch (u.pathname) {
         case "/api/mod/announce": return j({ ok: true });
         case "/api/mod/shoutout": return j({ ok: true, target: "OtherChan" });
@@ -768,6 +772,23 @@ await page.evaluate(() => composer.setText(""));
   sockets[0].send(chat("999", "susp2", "Early", "7003", "first"));
   await page.waitForSelector('li[data-id="susp2"] .flag.suspicious');
   check("the flag also lands when the flagged event arrives before the message", /monitored, possible ban evader/.test(await page.textContent('li[data-id="susp2"] .flag.suspicious')));
+  const restricted = (id, uid, login, text) => msg("notification", { subscription: { type: "channel.suspicious_user.message" }, event: { broadcaster_user_id: "999", user_id: uid, user_login: login, user_name: login[0].toUpperCase() + login.slice(1), low_trust_status: "restricted", ban_evasion_evaluation: "possible", types: [], message: { message_id: id, text, fragments: [{ type: "text", text }] } } });
+  sockets[0].send(restricted("held1", "7020", "muzzled", "nobody hears me"));
+  await page.waitForSelector('li[data-id="held1"]');
+  const held = await page.$eval('li[data-id="held1"]', (l) => ({ text: l.textContent, buttons: l.querySelectorAll("button").length }));
+  check("a restricted person's message, which never reaches chat, is shown to moderators and says so", /Restricted: only moderators see this \(possible ban evader\)/.test(held.text) && /Muzzled: nobody hears me/.test(held.text) && held.buttons === 0, JSON.stringify(held));
+  await page.evaluate(() => {
+    const ev = (id, uid) => ({ broadcaster_user_id: "999", user_id: uid, user_login: "x", user_name: "X", low_trust_status: "restricted", message: { message_id: id, text: "older", fragments: [] } });
+    handleEvent("channel.suspicious_user.message", ev("held2", "7021"), Number(document.querySelector('li[data-id="held1"]').dataset.ts) - 1);
+    handleEvent("channel.suspicious_user.message", ev("held3", "7022"), Date.now());
+    settings.hidden.push({ id: "7022", name: "X" });
+  });
+  await page.waitForSelector('li[data-id="held3"]', { state: "attached" });
+  check("...in time order, and hidden if you ignore them", await page.evaluate(() => { const h2 = document.querySelector('li[data-id="held2"]'), h3 = document.querySelector('li[data-id="held3"]'); return !!(h2.compareDocumentPosition(document.querySelector('li[data-id="held1"]')) & Node.DOCUMENT_POSITION_FOLLOWING) && h3.classList.contains("ignored"); }));
+  await page.evaluate(() => { settings.hidden = settings.hidden.filter((h) => h.id !== "7022"); });
+  sockets[0].send(chat("999", "held1", "Muzzled", "7020", "nobody hears me"));
+  await page.waitForSelector('li[data-id="held1"] .actions', { state: "attached" });
+  check("...and if it turns up in chat after all, that replaces the line", await page.$$eval('li[data-id="held1"]', (l) => l.length === 1 && !l[0].classList.contains("withheld")));
   const ev2 = (extra) => msg("notification", { subscription: { type: "channel.moderate" }, event: { broadcaster_user_id: "999", moderator_user_id: "50", moderator_user_login: "modbot", moderator_user_name: "ModBot", ...extra } });
   sockets[0].send(ev2({ action: "ban", ban: { user_name: "Troll", reason: "spam" } }));
   await settle(200);
@@ -780,6 +801,13 @@ await page.evaluate(() => composer.setText(""));
   await settle(300);
   const logLines = await page.$$eval("li.modlog", (l) => l.map((x) => x.textContent));
   check("with the log on, bans, timeouts, deletions and chat modes appear as lines", ["ModBot banned Troll: spam", "ModBot timed out Mouthy for 10m: rude", "ModBot deleted a message from Mouthy: \u201cbad words\u201d", "ModBot turned on slow mode (30s)"].every((t) => logLines.includes(t)), JSON.stringify(logLines.slice(-5)));
+  sockets[0].send(ev2({ action: "approve_unban_request", unban_request: { is_approved: true, user_name: "Sorry", user_login: "sorry", moderator_message: "" } }));
+  sockets[0].send(ev2({ action: "add_blocked_term", automod_terms: { action: "add", list: "blocked", terms: ["one", "two", "three", "four", "five", "six"], from_automod: false } }));
+  sockets[0].send(ev2({ action: "shared_chat_ban", shared_chat_ban: { user_name: "Visitor", reason: "spam" } }));
+  sockets[0].send(ev2({ action: "timeout", timeout: { user_name: "Longer", reason: "", expires_at: new Date(Date.now() + 90 * 60e3).toISOString() } }));
+  await page.waitForFunction(() => [...document.querySelectorAll("li.modlog")].some((l) => /Longer/.test(l.textContent)));
+  const more = await page.$$eval("li.modlog", (l) => l.map((x) => x.textContent));
+  check("the log names who an unban request was from, which terms, shared-chat actions, and exact timeout lengths", ["ModBot approved an unban request from Sorry", "ModBot added a blocked term: \u201cone\u201d, \u201ctwo\u201d, \u201cthree\u201d, \u201cfour\u201d, \u201cfive\u201d and 1 more", "ModBot banned Visitor in shared chat: spam", "ModBot timed out Longer for 1h 30m"].every((t) => more.includes(t)), JSON.stringify(more.slice(-4)));
   await page.evaluate(() => { settings.modLog = false; saveSettings(); });
   sockets[0].send(msg("notification", { subscription: { type: "channel.unban_request.create" }, event: { id: "r2", broadcaster_user_id: "999", user_id: "7004", user_login: "banned1", user_name: "Banned1", text: "I'm sorry", created_at: new Date().toISOString() } }));
   await page.waitForFunction(() => document.getElementById("modtools-count").textContent === "1" && !document.getElementById("modtools-count").hidden);
@@ -3132,6 +3160,91 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await settle(300);
   check("Unban sends the unban for that user and drops the row", log.mods.length === modsBefore + 1 && /unban/.test(JSON.stringify(log.mods.at(-1))) && /6001/.test(JSON.stringify(log.mods.at(-1))) && (await page.$$eval("#ban-list .ban-row", (r) => r.length)) === 2, JSON.stringify(log.mods.at(-1)));
   await page.click("#sheet-close");
+}
+
+// =============== Mod tools: slow and failed answers, unusual chat modes, unban requests as they happen ===============
+{
+  const modTab = (name) => page.click(`#sheet .browse-tabs button:has-text("${name}")`);
+  const modText = () => page.textContent("#sheet .modtools");
+  const gate = () => { let open; const p = new Promise((ok) => { open = ok; }); return [p, open]; };
+  // One channel's late answer, with another channel's panel open by then.
+  await page.evaluate(() => { tabs.get("otherchan").isMod = true; activate(tabs.get("yappa")); });
+  const [shieldWait, shieldGo] = gate();
+  toolHook = async (u) => { if (u.pathname !== "/api/mod/shield") return null; const mine = u.searchParams.get("broadcaster_id") === "999"; if (mine) await shieldWait; return { json: { ok: true, active: mine } }; };
+  await page.click("#modtools-btn");
+  await modTab("Shield Mode");
+  await page.click("#sheet-close");
+  await page.evaluate(() => activate(tabs.get("otherchan")));
+  await page.click("#modtools-btn");
+  await page.waitForFunction(() => /Shield Mode is off/.test(document.getElementById("sheet").textContent));
+  shieldGo();
+  await settle(200);
+  check("a late answer about one channel never shows in another channel's Mod tools", /#OtherChan/.test(await modText()) && /Shield Mode is off/.test(await modText()), await modText());
+  await page.click("#sheet-close");
+  await page.evaluate(() => { tabs.get("otherchan").isMod = false; activate(tabs.get("yappa")); });
+  // A missing permission belongs to the tab that asked.
+  const [banWait, banGo] = gate();
+  toolHook = async (u) => { if (u.pathname !== "/api/mod/banned") return null; await banWait; return { status: 403, json: { ok: false, error: "Reconnect Twitch to allow this.", needsScope: true } }; };
+  await page.click("#modtools-btn");
+  await modTab("Banned");
+  await modTab("Chat modes");
+  banGo();
+  await settle(200);
+  check("a missing permission is reported on its own tab only", !!(await page.$(".modtools .modes-grid")) && !(await page.$('.modtools a[href="/auth/login"]')));
+  await page.click("#sheet-close");
+  // A failed load.
+  toolHook = async (u) => (u.pathname === "/api/mod/terms" ? { status: 502, json: { ok: false, error: "Couldn't load blocked terms." } } : null);
+  await page.click("#modtools-btn");
+  await modTab("Blocked terms");
+  await page.waitForSelector('.modtools button:has-text("Try again")');
+  const failedText = await modText();
+  toolHook = null;
+  await page.click('.modtools button:has-text("Try again")');
+  await page.waitForSelector(".modtools .tool-row");
+  check("a list that fails to load says why and can be tried again", /Couldn't load blocked terms/.test(failedText) && !/Loading/.test(failedText) && !/Couldn't load/.test(await modText()), failedText);
+  // Load more, tapped twice.
+  await modTab("Banned");
+  await page.waitForSelector("#ban-list .ban-row");
+  await page.evaluate(() => { const more = [...document.querySelectorAll("#sheet button")].find((b) => b.textContent === "Load more"); more.click(); more.click(); });
+  await page.waitForFunction(() => document.querySelectorAll("#ban-list .ban-row").length >= 3);
+  await settle(200);
+  check("tapping Load more twice adds the page once", (await page.$$("#ban-list .ban-row")).length === 3);
+  await page.click("#sheet-close");
+  // Lengths that aren't among the choices.
+  const oldModes = { ...chatSettings };
+  await page.evaluate(() => { const t = tabs.get("yappa"); window.__modes = t.settings; t.settings = { slow_mode: true, slow_mode_wait_time: 45, follower_mode: true, follower_mode_duration: 5 }; });
+  await page.click("#modtools-btn");
+  await modTab("Chat modes");
+  const picked = await page.$$eval(".modes-grid select", (l) => l.map((x) => x.selectedOptions[0].textContent));
+  check("a slow mode or followers-only length that isn't in the list is shown as it is", picked.join() === "45s,5 min", picked.join());
+  await page.selectOption(".modes-grid select >> nth=0", { label: "Off" });
+  await settle(200);
+  check("...so it can be turned off", log.settings.at(-1).slow_mode === false, JSON.stringify(log.settings.at(-1)));
+  Object.assign(chatSettings, oldModes);
+  await page.evaluate(() => { tabs.get("yappa").settings = window.__modes; renderInfo(); });
+  // Unban requests, with their tab open.
+  const unbanEvent = (type, id) => cur().send(msg("notification", { subscription: { type: "channel.unban_request." + type }, event: { id, broadcaster_user_id: "999", user_id: "71" + id.slice(1), user_login: "asker" + id, user_name: "Asker" + id, text: "let me back", created_at: new Date().toISOString(), status: "approved" } }));
+  const unbanState = () => page.evaluate(() => ({ cards: [...document.querySelectorAll(".modtools .tool-card b")].map((b) => b.textContent).join(), badge: document.getElementById("modtools-count").hidden ? "" : document.getElementById("modtools-count").textContent, tab: document.querySelector(".modtools .browse-tabs button.on")?.textContent }));
+  tools.unbans = [{ id: "u5", userId: "715", login: "askeru5", name: "Askeru5", text: "sorry", createdAt: new Date().toISOString(), status: "pending" }];
+  await modTab("Unbans");
+  await page.waitForSelector(".modtools .tool-card");
+  await page.focus(".modtools .tool-body input");
+  await page.keyboard.type("wel");
+  unbanEvent("create", "u6");
+  await page.waitForFunction(() => document.querySelectorAll(".modtools .tool-card").length === 2);
+  await page.keyboard.type("come");
+  const u1 = await unbanState();
+  check("a new unban request joins the open list, leaving the note you're typing alone", u1.cards === "Askeru5,Askeru6" && u1.badge === "2" && u1.tab === "Unbans (2)" && (await page.inputValue(".modtools .tool-body input")) === "welcome", JSON.stringify(u1));
+  unbanEvent("resolve", "u5");
+  unbanEvent("resolve", "u5");
+  await page.waitForFunction(() => document.querySelectorAll(".modtools .tool-card").length === 1);
+  const u2 = await unbanState();
+  check("one answered by someone else leaves the list and the count (once)", u2.cards === "Askeru6" && u2.badge === "1", JSON.stringify(u2));
+  await page.click("#sheet-close");
+  unbanEvent("resolve", "u6");
+  await settle(200);
+  check("...also with the sheet closed", (await unbanState()).badge === "");
+  tools.unbans = [];
 }
 
 

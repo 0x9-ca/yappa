@@ -175,6 +175,7 @@ await ctx.route("**/*", async (route) => {
       log.following = (log.following || 0) + 1;
       if (u.searchParams.has("fresh")) log.followingFresh = (log.followingFresh || 0) + 1;
       if (followingMode === "scope") return j({ ok: false, error: "Missing user:read:follows", needsScope: true });
+      if (followingMode === "down") return route.fulfill({ status: 502, json: { ok: false, error: "Couldn't reach Twitch." } });
       if (followingMode === "newlive") return j({ ok: true, live: [{ id: "4040", login: "newstreamer", name: "NewStreamer", title: "just started", game: "Chess", viewers: 5, startedAt: new Date().toISOString() }], channels: [{ id: "4040", login: "newstreamer", name: "NewStreamer" }] });
       return j({ ok: true,
         live: [{ id: "777", login: "targetchan", name: "TargetChan", title: "speedrun attempts", game: "Celeste", viewers: 4321, startedAt: new Date().toISOString() },
@@ -269,6 +270,7 @@ await ctx.route("**/*", async (route) => {
       return j({ ok: true, streams: [{ id: "1", login: "topstreamer", name: "TopStreamer", title: gid ? "Minecraft run" : "Huge stream", game: gid ? "Minecraft" : "Fortnite", viewers: 45000, startedAt: new Date().toISOString(), thumbnail: "https://img.test/thumb-top.jpg", language: "en" }], cursor: null });
     }
     if (u.pathname === "/api/chat/subscribe") { const b = body(); log.subs.push(b.channel + "@" + b.session_id); return j({ ok: true, broadcaster: { id: ids[b.channel], login: b.channel, name: { yappa: "Yappa", otherchan: "OtherChan", targetchan: "TargetChan", alphachan: "AlphaChan" }[b.channel] || b.channel }, isMod: b.channel === "yappa", subscriptionIds: [b.channel + "-s1", b.channel + "-s2"], automod: b.channel === "yappa", settings: b.channel === "yappa" ? chatSettings : null }); }
+    if (u.pathname === "/api/streams") log.streams = (log.streams || 0) + 1;
     if (u.pathname === "/api/streams") return j([{ user_id: "999", title: "Building a chat app", game_name: "Software and Game Development", viewer_count: 1234, started_at: yappaStartedAt }]);
     if (u.pathname === "/api/chat/settings") { const b = body(); log.settings.push(b); Object.assign(chatSettings, b); delete chatSettings.broadcaster_id; return j({ ok: true, settings: chatSettings }); }
     if (u.pathname === "/api/chat/user") return j({ ok: true, user: { id: u.searchParams.get("user_id"), login: "spammer", display_name: "Spammer", description: "I sell followers", profile_image_url: "https://img.test/a.png", broadcaster_type: "", created_at: "2020-01-02T00:00:00Z" }, followedAt: "2024-05-06T00:00:00Z" });
@@ -1876,6 +1878,13 @@ check("without the follows permission: reconnect prompt", (await page.textConten
 await page.keyboard.press("Escape");
 check("Escape closes the list", await page.$eval("#follow-list", (b) => b.hidden));
 followingMode = "ok";
+await page.evaluate(() => { following = null; return loadFollowing(); });
+
+check("a channel can be given as any kind of Twitch link", await page.evaluate(() => ["https://m.twitch.tv/Foo", "twitch.tv/foo", "www.twitch.tv/foo?sr=a", "https://www.twitch.tv/foo/videos", "http://twitch.tv/foo", "m.twitch.tv/foo#x", "#foo", "@foo", "foo"].every((x) => normalizeChannel(x) === "foo")));
+await page.fill("#channel", "https://m.twitch.tv/zetachan");
+check("...and the followed list matches a pasted link", (await page.$$eval("#follow-list .fl-name", (n) => n.map((x) => x.textContent))).join() === "ZetaChan", (await page.textContent("#follow-list")).slice(0, 80));
+await page.fill("#channel", "");
+await page.keyboard.press("Escape");
 
 // =============== follow button ===============
 {
@@ -1898,6 +1907,29 @@ followingMode = "ok";
   await page.evaluate(() => { Object.defineProperty(document, "hidden", { configurable: true, get: () => false }); document.dispatchEvent(new Event("visibilitychange")); });
   await page.waitForFunction(() => document.getElementById("follow-btn").classList.contains("on"));
   check("coming back refreshes it (fresh fetch)", log.following === fb + 1 && log.followingFresh === 1, String(log.followingFresh));
+  // One failed request doesn't hide it for good.
+  followingMode = "down";
+  const fd = log.following;
+  await page.evaluate(() => { following = null; renderInfo(); });
+  await settle(200);
+  await page.evaluate(() => { renderInfo(); renderInfo(); });
+  await settle(200);
+  check("a failed lookup hides the follow button and isn't repeated at once", log.following === fd + 1 && !(await page.isVisible("#follow-btn")), String(log.following - fd));
+  followingMode = "ok";
+  await page.evaluate(() => { followingAt -= 61000; renderInfo(); });
+  check("...but it's tried again after a minute", await happens(() => !document.getElementById("follow-btn").hidden));
+  await page.evaluate(() => loadFollowing());
+  // Coming back after a while looks up who's live, once; a quick switch away and back doesn't.
+  await page.evaluate(() => refreshStreams());
+  const streams0 = log.streams;
+  const comeBack = () => page.evaluate(() => { document.dispatchEvent(new Event("visibilitychange")); window.dispatchEvent(new Event("focus")); });
+  await comeBack();
+  await sleep(450);
+  const quick = log.streams - streams0;
+  await page.evaluate(() => { streamsAt = Date.now() - 20000; });
+  await comeBack();
+  await sleep(450);
+  check("coming back refreshes the live status if it's old, with one request", quick === 0 && log.streams - streams0 === 1, quick + " " + (log.streams - streams0));
   await page.evaluate(() => openTab("yappa"));
   followedExtra = false;
 }
@@ -2719,6 +2751,48 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await page.evaluate(() => toolsReloadBlocks());
   await settle(300);
   check("reloading the block list doesn't bring muted messages back", await page.$eval('li[data-id="mu3"]', (l) => l.classList.contains("ignored")));
+  const isOff = (id) => page.$eval('li[data-id="' + id + '"]', (l) => l.classList.contains("ignored"));
+  await page.evaluate(() => setHidden({ id: "9102", name: "SomeoneElse" }, true));
+  cur().send(chat(bid, "mu7", "SomeoneElse", "9102", "a SpoilerWord while ignored"));
+  await page.waitForSelector('li[data-id="mu7"]', { state: "attached" });
+  const whileIgnored = await isOff("mu5");
+  await page.evaluate(() => setHidden({ id: "9102", name: "SomeoneElse" }, false));
+  check("unignoring someone brings their messages back, but not the muted ones", whileIgnored && !(await isOff("mu5")) && await isOff("mu3") && await isOff("mu7"), JSON.stringify([whileIgnored, await isOff("mu5"), await isOff("mu3"), await isOff("mu7")]));
+  // Hidden only by the Twitch block list: Unignore would do nothing, so it isn't offered.
+  const cardOf = async (id) => { await page.evaluate((x) => document.querySelector('li[data-id="' + x + '"] .name').click(), id); await page.waitForSelector("#sheet .card-actions"); return page.$$eval("#sheet .card-actions button", (b) => b.map((x) => x.textContent)); };
+  await page.evaluate(() => { blockedIds.add("9102"); });
+  const blockedCard = await cardOf("mu5");
+  check("someone you only blocked on Twitch gets Unblock, not Unignore", blockedCard.includes("Unblock") && !blockedCard.includes("Unignore"), JSON.stringify(blockedCard));
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => setHidden({ id: "9102", name: "SomeoneElse" }, true));
+  await cardOf("mu5");
+  await page.click('#sheet .card-actions button:has-text("Unignore")');
+  check("unignoring someone who is also blocked keeps them hidden and says why", await isOff("mu5") && /stay hidden because they're on your Twitch block list/.test(await page.evaluate(() => active.list.lastElementChild.textContent)));
+  await page.evaluate(() => { toolsReloadBlocks(); });
+  await settle(300);
+  // The chime's audio: blocked until a tap, or interrupted by a call.
+  const audio = await page.evaluate(() => {
+    const real = window.AudioContext, had = audioCtx, was = [settings.sound, settings.channels];
+    const out = { resumes: 0, chimes: 0 };
+    window.AudioContext = class { constructor() { this.state = "suspended"; this.currentTime = 0; } resume() { out.resumes++; return Promise.resolve(); }
+      createGain() { return { gain: { setValueAtTime() {}, exponentialRampToValueAtTime() {} }, connect() {} }; }
+      createOscillator() { return { frequency: {}, connect: (x) => x, start() { out.chimes++; }, stop() {} }; } };
+    const tap = () => document.body.dispatchEvent(new Event("pointerup", { bubbles: true }));
+    audioCtx = null; settings.sound = false; settings.channels = {};
+    tap(); out.madeWhenOff = !!audioCtx;
+    settings.channels = { somechannel: { sound: "on" } };
+    tap(); out.madeForChannel = !!audioCtx; out.afterTap = out.resumes;
+    if (audioCtx) audioCtx.state = "interrupted";
+    tap(); out.afterCall = out.resumes;
+    ping(); out.afterPing = out.resumes; out.once = out.chimes;
+    ping(); out.burst = out.chimes;
+    if (audioCtx) audioCtx.state = "running";
+    tap(); out.whenRunning = out.resumes;
+    window.AudioContext = real; audioCtx = had; [settings.sound, settings.channels] = was;
+    return out;
+  });
+  check("a tap or a chime wakes audio that is blocked or interrupted, only if a sound is on", !audio.madeWhenOff && audio.madeForChannel && audio.afterTap === 1 && audio.afterCall === 2 && audio.afterPing === 3 && audio.whenRunning === 3, JSON.stringify(audio));
+  check("a burst of alerts is one chime", audio.once === 2 && audio.burst === 2, JSON.stringify(audio)); // (a chime is two notes)
   await openSettingsUI();
   await page.waitForSelector("#sheet");
   check("Settings has the mute filters", /Mute filters/.test(await page.textContent("#sheet")) && /Hide known bots/.test(await page.textContent("#sheet")));
@@ -2859,6 +2933,20 @@ check("history marks messages deleted before they were loaded", await page.evalu
   cur().send(chat(secondId, "pc3", "Pinger", "9401", "third @testuser", { fragments: mentionFrags }));
   await page.waitForSelector('li[data-id="pc3"]', { state: "attached" });
   check("...or on when it's off globally", (await page.evaluate(() => window.__pings)) === 2);
+  // A message held by AutoMod in a tab you aren't looking at alerts too (it expires if nobody decides).
+  await page.evaluate(() => {
+    window.__shown = []; settings.notify = true;
+    window.__realNotify = [ServiceWorkerRegistration.prototype.showNotification, window.Notification];
+    ServiceWorkerRegistration.prototype.showNotification = async (title, o) => { __shown.push([title, o.body, o.tag]); };
+    window.Notification = class { static permission = "granted"; constructor(title, o) { __shown.push([title, o.body, o.tag]); } };
+  });
+  const hold = (id, message) => cur().send(msg("notification", { subscription: { type: "automod.message.hold" }, event: { broadcaster_user_id: secondId, user_id: "703", user_login: "edgy", user_name: "Edgy", message_id: id, message, automod: { category: "aggressive", level: 2 }, held_at: new Date().toISOString() } }));
+  hold("heldaway", { text: "something spicy", fragments: [{ type: "text", text: "something spicy" }] });
+  await page.waitForSelector('.automod[data-automod-id="heldaway"]', { state: "attached" });
+  await happens(() => __shown.length, null, 1000);
+  const heldAlert = await page.evaluate(() => ({ pings: __pings, shown: __shown[0] }));
+  check("a message held by AutoMod in another tab chimes and notifies", heldAlert.pings === 3 && /^Edgy in #/.test((heldAlert.shown || [])[0]) && heldAlert.shown[1] === "Held by AutoMod: something spicy" && heldAlert.shown[2] === "heldaway", JSON.stringify(heldAlert));
+  await page.evaluate(() => { [ServiceWorkerRegistration.prototype.showNotification, window.Notification] = __realNotify; settings.notify = false; document.querySelector('.automod[data-automod-id="heldaway"]').remove(); });
   await page.evaluate((n) => { delete settings.channels[n]; saveSettings(); }, second);
 
   await page.click("#profile-btn");

@@ -88,7 +88,7 @@ WebSocket and Helix API, and it runs as a web app you can install on your phone 
 
 - **Mentions** (account menu or Alt+M) collects @mentions and highlights from every open channel; **All chats**
   (Alt+A) shows them all in one feed.
-- Highlight rules, notifications and sound; go-live alerts for followed channels and a line in chat when a
+- Highlight rules, notifications and sound (for mentions, highlights and AutoMod holds); go-live alerts for followed channels and a line in chat when a
   channel changes its title or category (only while Yappa is open).
 - Mute filters: hide known bots, `!commands`, and words, phrases or `/patterns/`.
 - Tap the live chip for uptime and a viewer graph; a countdown shows when slow mode lets you chat again.

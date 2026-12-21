@@ -673,7 +673,7 @@ window.toolsFollowExtra = (q, box) => {
   if (q.length < 2) return;
   findTimer = setTimeout(async () => {
     const r = await api("/api/discover/search?q=" + encodeURIComponent(q));
-    if (!r.ok || !r.channels.length || $("follow-list").hidden || $("channel").value.trim().replace(/^[#@]/, "").toLowerCase() !== q) return;
+    if (!r.ok || !r.channels.length || $("follow-list").hidden || normalizeChannel($("channel").value) !== q) return;
     box.appendChild(el("div", "fl-head", "On Twitch"));
     for (const c of r.channels.slice(0, 6)) {
       const b = el("button", "fl-row" + (c.live ? " live" : ""));
@@ -1054,8 +1054,8 @@ function openChannelSettings(tab) {
   root.append(
     el("h2", null, "Settings for #" + name),
     el("p", "hint", "Overrides for this channel only. They sync with your other settings."),
-    row("Notifications", "Mentions and highlights while you're elsewhere.", dropdown(CHAN_CHOICES, cs.notify || "default", (v) => setChan(login, { notify: v }))),
-    row("Sound", "The chime for mentions and highlights.", dropdown(CHAN_CHOICES, cs.sound || "default", (v) => setChan(login, { sound: v }))),
+    row("Notifications", "Mentions, highlights and AutoMod holds while you're elsewhere.", dropdown(CHAN_CHOICES, cs.notify || "default", (v) => setChan(login, { notify: v }))),
+    row("Sound", "The chime for mentions, highlights and AutoMod holds.", dropdown(CHAN_CHOICES, cs.sound || "default", (v) => setChan(login, { sound: v }))),
     row("Go-live alert", "When this channel starts streaming (it must be one you follow).", dropdown(CHAN_CHOICES, cs.live || "default", (v) => { setChan(login, { live: v }); pollLive(); })),
     row("Translate foreign messages",
       hasTranslator()

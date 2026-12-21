@@ -236,7 +236,7 @@ const qsError = new URLSearchParams(location.search).get("error");
 if (qsError) { setError(SIGN_IN_ERRORS[qsError] || ""); history.replaceState(null, "", "/" + location.hash); }
 
 function normalizeChannel(v) {
-  return String(v || "").trim().replace(/^https?:\/\/(www\.)?twitch\.tv\//i, "").replace(/^[#@]/, "").split(/[/?#]/)[0].toLowerCase();
+  return String(v || "").trim().replace(/^(?:https?:\/\/)?(?:www\.|m\.)?twitch\.tv\//i, "").replace(/^[#@]/, "").split(/[/?#]/)[0].toLowerCase();
 }
 
 // ---------- status / color cycling ----------
@@ -557,7 +557,7 @@ function closeFollowList() {
 
 function renderFollowList() {
   const box = $("follow-list");
-  const q = $("channel").value.trim().replace(/^[#@]/, "").toLowerCase();
+  const q = normalizeChannel($("channel").value);
   const match = (c) => !q || c.login.includes(q) || c.name.toLowerCase().includes(q);
   box.replaceChildren();
   box.hidden = false;
@@ -778,6 +778,8 @@ function onResume() {
   hiddenUnread = 0;
   updateTitle();
   if (Date.now() - lastStatusAt > 10000) refreshStatus();
+  // The live status isn't looked up while hidden. (Several of these events fire at once; this waits a moment and asks once.)
+  if (Date.now() - streamsAt > 15000 && [...tabs.values()].some((t) => t.broadcaster)) refreshStreamsSoon();
   // Skip any pending back-off: the user is here now.
   if (!sock && tabs.size > 0 && me) {
     retries = 0;
@@ -2919,6 +2921,7 @@ function since(iso) {
 }
 
 let streamsTimer = null;
+let streamsAt = 0; // when the last lookup that worked came back
 /** Many tabs join at once after a reconnect; look up their live status in one request. */
 function refreshStreamsSoon() {
   clearTimeout(streamsTimer);
@@ -2931,6 +2934,7 @@ async function refreshStreams() {
   if (!ids.length || document.hidden) return;
   const list = await api("/api/streams?ids=" + ids.join(","));
   if (!Array.isArray(list)) return; // a failed lookup says nothing about who's live: keep what we had
+  streamsAt = Date.now();
   const byId = new Map(list.map((st) => [st.user_id, st]));
   for (const t of tabs.values()) {
     if (!t.broadcaster) continue;
@@ -3657,7 +3661,12 @@ function renderFollowBtn() {
   const btn = $("follow-btn");
   const known = tab && tab.broadcaster && me && tab.broadcaster.id !== me.userId && following && following.ok;
   btn.hidden = !known;
-  if (!known) { if (tab && tab.broadcaster && me && !following) loadFollowing().then(renderFollowBtn); return; }
+  if (!known) {
+    // Try again after a failure, but not at once: this runs again when the answer is in. (The info bar redraws every minute.)
+    const retry = following && !following.ok && !following.needsScope && Date.now() - followingAt > 50000;
+    if (tab && tab.broadcaster && me && (!following || retry)) loadFollowing().then(renderFollowBtn);
+    return;
+  }
   const on = following.channels.some((c) => c.id === tab.broadcaster.id);
   btn.classList.toggle("on", on);
   btn.setAttribute("aria-pressed", String(on));
@@ -3713,6 +3722,8 @@ function renderHeld(tab, ev) {
   li.appendChild(actions);
   append(tab, li, true);
   if (tab !== active) { tab.mentioned = true; updateTabEl(tab); }
+  // It expires if nobody decides, so say so when you're looking elsewhere.
+  alertFor(tab, { chatter_user_name: ev.user_name, message_id: ev.message_id, message: { text: "Held by AutoMod: " + ((ev.message && ev.message.text) || "") } });
 }
 
 function resolveHeld(tab, ev) {
@@ -4506,10 +4517,16 @@ function matchesHighlight(ev) {
 function userRule(login) { return settings.rules.find((r) => !r.phrase && normLogin(r.user) === normLogin(login)); }
 
 let audioCtx = null;
+let pingedAt = 0, chimeAt = -1;
 function ping() {
+  if (Date.now() - pingedAt < 1000) return; // a burst (many AutoMod holds at once) is one chime
+  pingedAt = Date.now();
   try {
     audioCtx = audioCtx || new AudioContext();
+    wakeAudio();
     const t = audioCtx.currentTime;
+    if (t === chimeAt) return; // the clock stands still while sound is blocked: one chime is already waiting
+    chimeAt = t;
     for (const [f, at] of [[880, 0], [1320, 0.09]]) {
       const o = audioCtx.createOscillator(), g = audioCtx.createGain();
       o.frequency.value = f;
@@ -4522,8 +4539,16 @@ function ping() {
     }
   } catch {}
 }
-// Browsers only allow audio after a user gesture; unlock it on the first one.
-document.addEventListener("pointerdown", () => { if (settings.sound && !audioCtx) { try { audioCtx = new AudioContext(); } catch {} } }, { once: true });
+/** Audio starts suspended before the first tap, and a phone call can interrupt it later. (Not awaited: it may never settle.) */
+function wakeAudio() {
+  if (audioCtx && audioCtx.state !== "running") audioCtx.resume().catch(() => {});
+}
+// Browsers only allow audio after a user gesture, so every one is a chance to unlock it.
+function unlockAudio() {
+  if (!settings.sound && !Object.values(settings.channels || {}).some((c) => c && c.sound === "on")) return;
+  try { audioCtx = audioCtx || new AudioContext(); wakeAudio(); } catch {}
+}
+for (const type of ["pointerup", "click", "keydown"]) document.addEventListener(type, unlockAudio);
 
 function alertFor(tab, ev) {
   const away = document.hidden || tab !== active;
@@ -4976,7 +5001,7 @@ function openSettings(wantGroup) {
   group("alerts", "Alerts and highlights", "Notifications, sound, go-live, highlight rules", [
     item("Alerts",
       row("Notifications", notify, notifyHint),
-      row("Sound", sound, "A short chime for mentions and highlights when you're looking elsewhere."),
+      row("Sound", sound, "A short chime for mentions, highlights and AutoMod holds when you're looking elsewhere."),
       row("Tell me when followed channels go live", checkbox(!!settings.liveAlerts, (c) => { settings.liveAlerts = c.checked; saveSettings(); window.toolsLiveSettingChanged?.(); }),
         "A notification and a line in chat while Yappa is open (it can't notify when the app is closed). Allow notifications when asked."),
       row("Note stream title and category changes", checkbox(settings.streamChanges !== false, (c) => { settings.streamChanges = c.checked; saveSettings(); }),

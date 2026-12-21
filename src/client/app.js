@@ -4496,6 +4496,9 @@ function ping() {
 // Browsers only allow audio after a user gesture; unlock it on the first one.
 document.addEventListener("pointerdown", () => { if (settings.sound && !audioCtx) { try { audioCtx = new AudioContext(); } catch {} } }, { once: true });
 
+// The page has the versioned address, which the browser keeps; without its ?v= the icon is downloaded for every notification.
+const NOTIFY_ICON = document.querySelector("header h1 img").src;
+
 function alertFor(tab, ev) {
   const away = document.hidden || tab !== active;
   if (!away) return;
@@ -4503,7 +4506,7 @@ function alertFor(tab, ev) {
   if (cs.sound === "on" || (cs.sound !== "off" && settings.sound)) ping();
   if (!(cs.notify === "on" || (cs.notify !== "off" && settings.notify)) || typeof Notification === "undefined" || Notification.permission !== "granted") return;
   const title = ev.chatter_user_name + " in #" + (tab.broadcaster ? tab.broadcaster.name : tab.login);
-  const opts = { body: ev.message.text, tag: ev.message_id, icon: "/icons/icon-192.png", data: { tab: tab.login } };
+  const opts = { body: ev.message.text, tag: ev.message_id, icon: NOTIFY_ICON, data: { tab: tab.login } };
   // Android requires notifications to come from the service worker.
   if (navigator.serviceWorker && navigator.serviceWorker.controller) {
     navigator.serviceWorker.ready.then((reg) => reg.showNotification(title, opts)).catch(() => {});

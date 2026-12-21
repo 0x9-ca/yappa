@@ -3630,6 +3630,26 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await page.evaluate((t) => localStorage.setItem("tabs", JSON.stringify(t)), saved);
 }
 
+// Notifications use the icon's versioned address: without its ?v= the browser downloads it again for each one.
+{
+  const icons = await page.evaluate(async () => {
+    const real = Object.getOwnPropertyDescriptor(window, "Notification"), show = ServiceWorkerRegistration.prototype.showNotification, seen = [], was = settings.notify;
+    class Fake { static permission = "granted"; constructor(title, o) { seen.push(o.icon); } }
+    Object.defineProperty(window, "Notification", { value: Fake, configurable: true, writable: true });
+    ServiceWorkerRegistration.prototype.showNotification = async (title, o) => { seen.push(o.icon); };
+    settings.notify = true;
+    alertFor({ login: "elsewhere" }, { chatter_user_name: "X", message: { text: "hi" }, message_id: "n1" });
+    window.toolsHandleEvent("user.whisper.message", { from_user_id: "7010", from_user_login: "whisperer", from_user_name: "Whisperer", whisper_id: "w9", whisper: { text: "hi" } }, null, Date.now());
+    for (let i = 0; i < 50 && seen.length < 2; i++) await new Promise((r) => setTimeout(r, 20));
+    settings.notify = was;
+    ServiceWorkerRegistration.prototype.showNotification = show;
+    Object.defineProperty(window, "Notification", real);
+    return seen;
+  });
+  const want = "https://yappa.test" + html.match(/\/icons\/icon-192\.png\?v=\w+/)[0];
+  check("mention and whisper notifications use the cached, versioned icon", icons.length === 2 && icons.every((i) => i === want), JSON.stringify(icons));
+}
+
 // =============== log out (last: it closes every tab) ===============
 {
   await page.evaluate(() => { window.__homed = 0; nav.home = (code) => { window.__homed++; window.__homeCode = code; }; });

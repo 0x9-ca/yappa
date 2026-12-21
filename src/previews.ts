@@ -124,6 +124,7 @@ export type XAnswer = { ok: true; card: XCard } | { ok: false; error: string; st
 // A chat can link many posts at once; the service asks callers to space distinct requests out.
 let running = 0;
 const waiting: (() => void)[] = [];
+const MAX_WAITING = 20;
 async function slot<T>(fn: () => Promise<T>): Promise<T> {
   if (running >= 3) await new Promise<void>((r) => waiting.push(r));
   running++;
@@ -139,6 +140,8 @@ const WHY: Record<string, string> = {
 export async function fetchX(id: string, now = Date.now()): Promise<XAnswer> {
   const hit = cache.get(id);
   if (hit && now - hit.at < (hit.value.ok ? TTL_OK : TTL_FAIL)) return hit.value;
+  // Link spam: say so at once rather than queue for minutes (not remembered, so the post can be asked for again).
+  if (running >= 3 && waiting.length >= MAX_WAITING) return { ok: false, error: "Too many previews at once; try again in a moment.", status: 503 };
   const value = await slot(async (): Promise<XAnswer> => {
     try {
       // The post's own handle isn't needed: X resolves any /i/status/<id> link.

@@ -275,6 +275,18 @@ const MASTER = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6890302,RESOLUTION=1920x108
   check("a failing service is a 502 saying what it answered", r.status === 502 && /503/.test((await r.json()).error));
   r = await get("/api/preview/x?id=7004", sess);
   check("an unreachable service is a 502 with a plain message", r.status === 502 && /reach/.test((await r.json()).error));
+  // A flood of different posts: 3 lookups at a time, 20 waiting, the rest told to come back.
+  let letGo;
+  const held = new Promise((ok) => { letGo = ok; });
+  const quickFetch = globalThis.fetch;
+  globalThis.fetch = async (u, init) => { if (String(u).startsWith("https://mbedfx.app/_api/v1")) await held; return quickFetch(u, init); };
+  const flood = Array.from({ length: 25 }, (_, i) => get("/api/preview/x?id=" + (7100 + i), sess));
+  await new Promise((ok) => setTimeout(ok, 50));
+  letGo();
+  const codes = (await Promise.all(flood)).map((x) => x.status);
+  check("when too many previews are waiting, further ones are refused at once", codes.filter((c) => c === 200).length === 23 && codes.filter((c) => c === 503).length === 2, codes.join());
+  r = await get("/api/preview/x?id=" + (7100 + codes.indexOf(503)), sess);
+  check("...which isn't remembered: the same post works a moment later", r.status === 200);
   globalThis.fetch = realFetch2;
 
   // Imgur album preview route.
@@ -341,6 +353,31 @@ const MASTER = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6890302,RESOLUTION=1920x108
   check("logging out disconnects Twitch for that account and clears the cookie", calls.disconnected.at(-1) === "4242" && /__Host-yappa_session=;[^]*Max-Age=0/.test(r.headers.get("Set-Cookie") || ""));
   r = await post("/auth/logout", sess, "https://evil.test");
   check("logging out from another origin is refused", r.status === 403);
+  globalThis.fetch = realFetch;
+}
+
+// =============== Durable Object: what joining a moderated channel subscribes to ===============
+{
+  const realFetch = globalThis.fetch;
+  const types = [];
+  globalThis.fetch = async (u, init) => {
+    const url = String(u);
+    if (url.includes("/eventsub/subscriptions")) { types.push(JSON.parse(init.body).type); return Response.json({ data: [{ id: "s" + types.length }] }); }
+    if (url.includes("/users")) return Response.json({ data: [{ id: "4242", login: "testuser", display_name: "TestUser" }] });
+    return Response.json({ data: [{}] });
+  };
+  const join = async (scopes) => {
+    types.length = 0;
+    const o = new worker.ColorLoop();
+    const tokens = { accessToken: "a", refreshToken: "r", expiresAt: Date.now() + 3600e3, validatedAt: Date.now(), userId: "4242", login: "testuser", scopes };
+    o.env = { TWITCH_CLIENT_ID: "test" };
+    o.ctx = { storage: { get: async (k) => (k === "tokens" ? tokens : undefined), put: async () => {} } };
+    return o.chatSubscribe("testuser", "sess");
+  };
+  const r = await join(["moderator:manage:unban_requests"]);
+  check("a moderator hears about unban requests being made and being answered", r.ok && r.feeds.unbans && types.includes("channel.unban_request.create") && types.includes("channel.unban_request.resolve"), JSON.stringify([r, types]));
+  await join([]);
+  check("...but neither is asked for without the permission", !types.some((t) => t.includes("unban")), types.join());
   globalThis.fetch = realFetch;
 }
 

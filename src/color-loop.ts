@@ -259,6 +259,7 @@ export class ColorLoop extends DurableObject<Env> {
             })(),
             feed("suspicious", "channel.suspicious_user.message", ["moderator:read:suspicious_users", "moderator:manage:suspicious_users"]),
             feed("unbans", "channel.unban_request.create", ["moderator:manage:unban_requests"]),
+            t.scopes?.includes("moderator:manage:unban_requests") ? best("channel.unban_request.resolve", "1") : null, // so the count drops when someone else answers
             ...(opts.modLog ? [feed("modLog", "channel.moderate", ["moderator:manage:banned_users", "moderator:manage:chat_messages", "moderator:manage:chat_settings"])] : []),
           ]);
           return ids;

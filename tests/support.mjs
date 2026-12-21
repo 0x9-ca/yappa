@@ -28,7 +28,7 @@ export async function loadBundles() {
   });
   // The Worker itself (sign-in, sessions, allowlist), with the Durable Object runtime faked so it runs in Node.
   await build({
-    stdin: { contents: 'export { default } from "./src/index.ts"; export { signSession, isAllowed } from "./src/session.ts";', resolveDir: root, loader: "ts" },
+    stdin: { contents: 'export { default, ColorLoop } from "./src/index.ts"; export { signSession, isAllowed } from "./src/session.ts";', resolveDir: root, loader: "ts" },
     bundle: true, format: "esm", outfile: outDir + "/worker.bundle.mjs", logLevel: "warning",
     loader: { ".css": "text", ".js": "text", ".png": "base64" },
     plugins: [{ name: "fake-cloudflare-workers", setup(b) {

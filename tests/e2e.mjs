@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { loadBundles, outDir as dir } from "./support.mjs";
 
 const { lib } = await loadBundles();
-const { renderPage, PAGE_HEADERS, renderMoved, staticFiles } = lib;
+const { renderPage, PAGE_HEADERS, renderMoved, staticFiles, parseSync, resolvePush } = lib;
 const html = renderPage();
 const browser = await chromium.launch({
   executablePath: process.env.CHROMIUM_PATH || process.env.HOME + "/.cache/ms-playwright/chromium_headless_shell-1234/chrome-headless-shell-linux64/chrome-headless-shell",
@@ -85,7 +85,7 @@ await page.addInitScript(() => {
 // The CSP one is allowed once, so a real violation by the app still fails the run.
 // (A 404 is only fine for the URLs listed in intended404; the console line for it is always accepted.)
 const intended404 = [/\/api\/preview\/x\?id=8003/, /\/api\/preview\/imgur\?id=Gone404/, /pics\.example\.com\/missing/];
-const expectedErrors = [/status of 404/, /status of 403/, /status of 401/, /status of 503/, /status of 502/, /net::ERR_FAILED/];
+const expectedErrors = [/status of 404/, /status of 400/, /status of 403/, /status of 401/, /status of 503/, /status of 502/, /net::ERR_FAILED/];
 let allowedCspErrors = 1;
 const expected = (t) => expectedErrors.some((re) => re.test(t)) || (/Content Security Policy/.test(t) && allowedCspErrors-- > 0);
 const errors = []; page.on("pageerror", (e) => errors.push(e.message)); page.on("console", (m) => m.type() === "error" && !expected(m.text()) && errors.push(m.text()));
@@ -102,7 +102,8 @@ let followingMode = "ok";
 let followedExtra = false;
 let toolsScope = true;
 const yappaStartedAt = new Date(Date.now() - 3 * 3600e3).toISOString();
-let syncStore = null, syncMockOff = false;
+let syncStore = null, syncMockOff = false, syncDown = false;
+let statusMock = null; // (url) => what the next /api/status calls answer instead (a falsy value: the usual answer)
 const tools = { terms: [{ id: "t1", text: "spoiler", createdAt: "2024-01-01T00:00:00Z" }], shield: false, unbans: [{ id: "r1", userId: "501", login: "oldtimer", name: "OldTimer", text: "sorry about before!", createdAt: new Date(Date.now() - 3600e3).toISOString(), status: "pending" }] };
 let flakyClip = 0;
 let embedScriptFails = false;
@@ -183,9 +184,12 @@ await ctx.route("**/*", async (route) => {
       if (route.request().method() === "POST") {
         const b = body();
         log.sync = [...(log.sync || []), b];
-        if (syncStore && syncStore.at > b.at) return j({ ok: true, stored: false, current: syncStore });
-        syncStore = b;
-        return j({ ok: true, stored: true, current: b });
+        if (syncDown) return route.fulfill({ status: 503, json: { ok: false, error: "The server is updating; try again in a minute.", retry: true } });
+        const push = parseSync(b); // the Worker's own rules
+        if (typeof push === "string") return route.fulfill({ status: 400, json: { ok: false, error: push } });
+        const next = resolvePush(syncStore, push, Date.now());
+        if (next) syncStore = next;
+        return j({ ok: true, stored: !!next, current: syncStore });
       }
       return j({ ok: true, sync: syncMockOff ? null : syncStore });
     }
@@ -221,6 +225,10 @@ await ctx.route("**/*", async (route) => {
       if (id === "8003") return route.fulfill({ status: 404, json: { ok: false, error: "That post isn't available." } });
       if (id === "8004") return j({ ok: true, card: { ...base, media: { kind: "video", url: "https://pbs.twimg.com/ext_tw_video_thumb/v.jpg", width: 600, height: 340 } } });
       return j({ ok: true, card: base });
+    }
+    if (u.pathname === "/api/status" && statusMock) {
+      const r = await statusMock(u);
+      if (r) return route.fulfill({ status: r.httpStatus || 200, json: r }).catch(() => {});
     }
     if (u.pathname === "/api/status" && statusDown) return route.fulfill({ status: 503, json: { ok: false, error: "The server is updating; try again in a minute.", retry: true } });
     if (u.pathname === "/api/status") { statusCalls++; return j({ ...(u.searchParams.has("sync") ? { sync: syncMockOff ? null : syncStore } : {}), twitch: { login: "testuser", userId: "111", displayName: "TestUser", avatar: noAvatar ? null : "https://img.test/avatar.png", missingScopes: [], missingOptionalScopes: noClipsScope ? ["clips:edit"] : [] }, cycle }); }
@@ -3529,8 +3537,310 @@ check("history marks messages deleted before they were loaded", await page.evalu
 {
   await page.evaluate(() => { window.__homed = 0; nav.home = () => { window.__homed++; }; });
   const before = log.logouts || 0;
+  await page.evaluate(() => { openTab("alphachan", false); openTab("yappa"); saveTabs(); });
+  const keptBefore = await page.evaluate(() => [localStorage.getItem("tabs"), localStorage.getItem("lastChannel")]);
   await page.evaluate(() => logout());
+  const keptAfter = await page.evaluate(() => [localStorage.getItem("tabs"), localStorage.getItem("lastChannel")]);
+  check("logging out keeps the saved tabs and the last channel for when you're back", JSON.parse(keptBefore[0]).length > 1 && JSON.stringify(keptAfter) === JSON.stringify(keptBefore) && (await page.evaluate(() => tabs.size === 0 && active === null && document.getElementById("video").hidden)), JSON.stringify([keptBefore, keptAfter]));
   check("logging out signs out on the server, then returns to the front page", (log.logouts || 0) === before + 1 && (await page.evaluate(() => window.__homed)) === 1);
+}
+
+// =============== sync, accounts and startup, each on a fresh page (the main page is done) ===============
+{
+  await page.goto("about:blank");
+  syncMockOff = false;
+  const user = (id, extra = {}) => ({ login: "user" + id, userId: id, displayName: "User" + id, avatar: null, missingScopes: [], missingOptionalScopes: [], ...extra });
+  const answer = (u, id, extra) => ({ ...(u.searchParams.has("sync") ? { sync: syncStore && { ...syncStore, now: Date.now() } } : {}), twitch: id ? user(id, extra) : null, cycle });
+  /** Opens the app in a browser holding `stored` (null: as the last page left it). */
+  const start = async (stored, { wait = true, hash = "", timing = {} } = {}) => {
+    const p = await ctx.newPage();
+    p.on("pageerror", (e) => errors.push("fresh page: " + e.message));
+    p.on("dialog", (d) => d.accept());
+    await p.routeWebSocket(/irc-ws\.chat\.twitch\.tv/, () => {});
+    await p.routeWebSocket(/eventsub\.wss\.twitch\.tv/, (ws) => { p.sock = ws; ws.send(msg("session_welcome", { session: { id: "fresh", keepalive_timeout_seconds: 30 } })); });
+    await p.addInitScript((t) => { Object.assign(window.__timing, t); }, timing);
+    await p.goto("https://yappa.test/app.css");
+    if (stored) await p.evaluate((o) => { localStorage.clear(); for (const [k, v] of Object.entries(o)) localStorage.setItem(k, typeof v === "string" ? v : JSON.stringify(v)); }, stored);
+    await p.goto("https://yappa.test/" + hash);
+    if (wait) await p.waitForFunction(() => restored);
+    return p;
+  };
+  const read = (p) => p.evaluate(() => ({ open: [...tabs.keys()], active: active && active.login, saved: localStorage.getItem("tabs"), last: localStorage.getItem("lastChannel"), notes: settings.notes, snippets: settings.snippets.map((x) => x.text), sync: settings.sync, history: settings.history, fontSize: settings.fontSize, syncAt: Number(localStorage.getItem("syncAt")), unsent: localStorage.getItem("syncChangedAt"), all: JSON.stringify(localStorage) }));
+  const posts = () => (log.sync || []).length;
+  const until = async (fn, ms = 3000) => { for (const end = Date.now() + ms; Date.now() < end; await sleep(20)) if (await fn()) return true; return false; };
+  const snip = (text) => ({ label: text.slice(0, 20), text });
+  const ago = (ms) => Date.now() - ms;
+  const MIN = 60000;
+  let p, s, n;
+
+  // ---- two people, one browser ----
+  statusMock = (u) => answer(u, "222");
+  syncStore = { at: ago(60 * MIN), settings: { notes: { 7: { login: "x", label: "Bs own", color: "", note: "" } } }, tabs: ["alphachan"], pinned: null };
+  n = posts();
+  const dataOfA = { dataOwner: "111", syncAt: String(ago(MIN)), settings: { history: true, fontSize: 18, notes: { 9: { login: "y", label: "private to A", color: "", note: "" } } }, tabs: ["otherchan"], lastChannel: "otherchan", pinnedVideo: "otherchan", recentEmotes: "[]" };
+  p = await start(dataOfA, { hash: "#otherchan" });
+  await sleep(300);
+  s = await read(p);
+  check("another account in the same browser gets its own data, not the last person's", JSON.stringify(s.notes) === JSON.stringify(syncStore.settings.notes) && JSON.stringify(s.open) === '["alphachan"]' && !s.all.includes("private to A"), JSON.stringify(s));
+  check("...nothing of theirs is sent to it", !JSON.stringify((log.sync || []).slice(n)).includes("private to A") && syncStore.tabs[0] === "alphachan" && syncStore.settings.notes[7]);
+  check("...the device's text size stays, but agreeing to the history service was the other person's", s.fontSize === 18 && s.history === null);
+  await p.evaluate(() => { window.__reloads = 0; nav.reload = () => { window.__reloads++; }; settings.snippets = [{ label: "b", text: "from B" }]; });
+  statusMock = (u) => answer(u, "333");
+  n = posts();
+  await p.evaluate(() => refreshStatus());
+  await p.evaluate(() => saveTabs());
+  await sleep(200);
+  check("someone else signing in from another browser tab reloads the page instead of mixing the two", (await p.evaluate(() => window.__reloads)) === 1 && posts() === n && (await p.evaluate(() => me.userId)) === "222");
+  await p.close();
+
+  statusMock = (u) => answer(u, "222");
+  syncStore = null;
+  p = await start({ ...dataOfA, settings: { ...dataOfA.settings, sync: false } });
+  s = await read(p);
+  check("...also with syncing off and no copy in the account: it starts clean", Object.keys(s.notes).length === 0 && s.open.length === 0 && s.sync === false, JSON.stringify(s));
+  await p.close();
+  statusMock = (u) => answer(u, "111");
+  p = await start(null);
+  s = await read(p);
+  check("...and data that was never synced is there again when its owner comes back", s.notes[9] && s.notes[9].label === "private to A" && s.open[0] === "otherchan" && s.history === true, JSON.stringify(s));
+  await p.close();
+
+  const { dataOwner, ...noOwner } = dataOfA;
+  syncStore = null;
+  p = await start(noOwner);
+  s = await read(p);
+  check("a browser from before owners were recorded keeps its data", s.notes[9] && s.open[0] === "otherchan" && (await p.evaluate(() => localStorage.getItem("dataOwner"))) === "111", JSON.stringify(s));
+  await p.close();
+
+  // ---- unsent changes ----
+  const mine = { dataOwner: "111", settings: { history: false }, tabs: ["yappa"], lastChannel: "yappa" };
+  const v1 = ago(10 * MIN);
+  syncStore = { at: v1, settings: {}, tabs: ["yappa"], pinned: null };
+  syncDown = true;
+  p = await start({ ...mine, syncAt: String(v1) }, { timing: { sync: 60000 } });
+  n = posts();
+  await sleep(150);
+  check("opening the app sends nothing and marks nothing as changed", posts() === n && (await read(p)).unsent === null);
+  await p.evaluate(() => { settings.snippets = [{ label: "q", text: "quick change" }]; saveSettings(); });
+  await p.goto("https://yappa.test/app.css"); // gone before the change was sent (and the last try fails)
+  syncDown = false;
+  n = posts();
+  await p.goto("https://yappa.test/");
+  await p.evaluate(() => { syncDelayMs = 60; });
+  await p.waitForFunction(() => restored);
+  await p.evaluate(() => { if (changedAt) scheduleSync(); });
+  check("a change made just before closing the app is sent at the next start", await until(() => syncStore.settings.snippets && syncStore.settings.snippets[0].text === "quick change") && posts() === n + 1 && await until(async () => (await read(p)).unsent === null), JSON.stringify(syncStore));
+  check("...and the device remembers the time the server gave it", (await read(p)).syncAt === syncStore.at);
+
+  // offline edit, an older change from elsewhere, then back
+  syncDown = true;
+  await p.evaluate(() => { settings.snippets = [{ label: "n", text: "newer, unsent" }]; saveSettings(); });
+  await until(async () => (await read(p)).unsent);
+  await sleep(150);
+  syncDown = false;
+  syncStore = { at: Date.now() - 30000, settings: { snippets: [snip("older, elsewhere")] }, tabs: ["yappa"], pinned: null };
+  await p.evaluate(() => syncPull(false));
+  check("a newer change that couldn't be sent survives a pull and is sent", await until(() => syncStore.settings.snippets[0].text === "newer, unsent") && (await read(p)).snippets[0] === "newer, unsent", JSON.stringify(syncStore));
+  syncDown = true;
+  await p.evaluate(() => { settings.snippets = [{ label: "n", text: "back online" }]; saveSettings(); });
+  await sleep(250);
+  syncDown = false;
+  await p.evaluate(() => window.dispatchEvent(new Event("online")));
+  check("...and one is tried again when the connection comes back", await until(() => syncStore.settings.snippets[0].text === "back online"));
+
+  // an unsent change that is older than the account's copy gives way
+  await p.close();
+  syncStore = { at: ago(1000), settings: { snippets: [snip("newest")] }, tabs: ["yappa", "alphachan"], pinned: null };
+  p = await start({ ...mine, syncAt: String(v1), syncChangedAt: String(ago(5 * MIN)), settings: { history: false, snippets: [snip("stale")] } });
+  s = await read(p);
+  check("an unsent change older than the account's copy gives way to it", s.snippets[0] === "newest" && s.open.length === 2 && s.unsent === null, JSON.stringify(s));
+
+  // ---- clocks ----
+  syncStore = { at: Date.now() + 5 * MIN, settings: { snippets: [snip("fast clock")] }, tabs: ["yappa"], pinned: null };
+  await p.evaluate(() => syncPull(false));
+  await p.evaluate(() => { settings.snippets = [{ label: "m", text: "my new one" }]; saveSettings(); });
+  await until(() => syncStore.settings.snippets[0].text === "my new one");
+  await sleep(100);
+  check("an edit isn't undone because another device's clock runs ahead", (await read(p)).snippets[0] === "my new one" && syncStore.settings.snippets[0].text === "my new one", JSON.stringify(syncStore));
+  await p.close();
+  syncStore = { at: ago(MIN), settings: { snippets: [snip("current")] }, tabs: ["yappa"], pinned: null };
+  n = posts();
+  p = await start({ ...mine, syncAt: String(Date.now() + 1440 * MIN), settings: { history: false, snippets: [snip("old")] } });
+  await sleep(200);
+  check("a device that saved a future time adopts the account's copy instead of pushing its old one", (await read(p)).snippets[0] === "current" && posts() === n);
+
+  // ---- tabs from another device ----
+  syncStore = { at: Date.now(), settings: {}, tabs: ["yappa", "alphachan"], pinned: "alphachan" };
+  await p.evaluate(() => syncPull(false));
+  n = posts();
+  await p.evaluate(() => { saveTabs(); });
+  await sleep(150);
+  check("another device's tabs wait while the app is open, and nothing is sent back for that", JSON.stringify((await read(p)).open) === '["yappa"]' && posts() === n);
+  await p.evaluate(() => { settings.snippets = [{ label: "u", text: "unrelated" }]; saveSettings(); });
+  await until(() => posts() > n);
+  check("an unrelated change doesn't erase them from the account", JSON.stringify(syncStore.tabs) === '["yappa","alphachan"]' && syncStore.pinned === "alphachan", JSON.stringify(syncStore));
+  await p.evaluate(() => { openTab("otherchan"); closeTab(tabs.get("yappa")); });
+  await until(() => syncStore.tabs.length === 2 && syncStore.tabs[1] === "otherchan");
+  check("tabs opened and closed here are added to and taken from that list", JSON.stringify(syncStore.tabs) === '["alphachan","otherchan"]', JSON.stringify(syncStore.tabs));
+  await until(async () => (await read(p)).unsent === null);
+  await p.close();
+  p = await start(null);
+  s = await read(p);
+  check("...and it opens at the next start", JSON.stringify(s.open) === '["alphachan","otherchan"]' && (await p.evaluate(() => pinnedLogin)) === "alphachan", JSON.stringify(s));
+
+  // ---- closing the only tab ----
+  await p.evaluate(() => { for (const t of [...tabs.values()]) closeTab(t); });
+  await until(() => syncStore.tabs.length === 0);
+  await p.close();
+  p = await start(null);
+  s = await read(p);
+  check("closing your last tab sticks", s.open.length === 0 && s.saved === "[]" && s.last === null && !(await p.$eval("#empty-chat", (e) => e.hidden)), JSON.stringify(s));
+  await p.close();
+  p = await start({ dataOwner: "111", settings: { history: false, sync: false }, lastChannel: "yappa" });
+  check("...while data from before tabs existed still opens its channel", (await read(p)).open[0] === "yappa");
+  await p.close();
+
+  // ---- restoring a backup ----
+  const fileOf = (settings, tabs = ["yappa"]) => ({ name: "b.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify({ app: "yappa-settings", version: 1, settings, tabs, pinned: null })) });
+  const restore = async (q, file) => {
+    await q.evaluate(() => { window.__reloads = 0; nav.reload = () => { window.__reloads++; }; openSettings("account"); });
+    await q.setInputFiles("#sheet input[type=file]", file);
+    await q.waitForFunction(() => window.__reloads === 1);
+    await q.evaluate(() => closeSheet());
+  };
+  syncStore = { at: v1, settings: {}, tabs: ["yappa"], pinned: null };
+  p = await start({ ...mine, syncAt: String(v1) }, { timing: { sync: 60000 } });
+  syncStore = { at: Date.now() + 5000, settings: { snippets: [snip("meanwhile")] }, tabs: ["yappa"], pinned: null };
+  await restore(p, fileOf({ snippets: [snip("restored")] }, ["otherchan"]));
+  s = await read(p);
+  check("a restored backup reaches the account before the page reloads", syncStore.settings.snippets[0].text === "restored" && syncStore.tabs[0] === "otherchan" && s.snippets[0] === "restored" && s.saved === '["otherchan"]' && s.unsent === null, JSON.stringify([syncStore, s]));
+  await p.close();
+  syncStore = { at: Date.now(), settings: { snippets: [snip("account")] }, tabs: ["yappa"], pinned: null };
+  n = posts();
+  p = await start({ ...mine, settings: { history: false, sync: false } });
+  await restore(p, fileOf({ snippets: [snip("local only")] }));
+  s = await read(p);
+  check("restoring doesn't switch syncing back on, and sends nothing", s.sync === false && s.snippets[0] === "local only" && posts() === n, JSON.stringify(s));
+  await restore(p, fileOf({ snippets: [], sync: true }));
+  check("...unless the file says so", (await read(p)).sync === true);
+  await p.close();
+
+  // ---- damaged data ----
+  const damaged = { rules: [null, 5, { phrase: 3 }, { phrase: "good", user: "" }], hidden: [null, { id: 4 }, { id: "88", name: "Hid" }], mute: {}, previews: null, modPresets: [], channels: { yappa: null, alphachan: { muteWords: [null, "w"], notify: 7 } }, notes: { 1: null, 501: { label: 5, note: "n", color: "url(https://evil.test/x)" } }, snippets: [null, { text: 4 }, snip("ok")], bookmarks: [null, { id: "b1", login: "yappa", user: null, text: "kept", color: "red" }], favEmotes: [null, { name: "Kappa", url: "https://evil.test/static-cdn.jtvnw.net/x" }], fontSize: -5, liveAlerts: "yes", fromTheFuture: { a: 1 } };
+  const usable = async (q, id) => {
+    await q.waitForFunction(() => active && active.joined);
+    q.sock.send(chat("999", id, "OldTimer", "501", "a good message"));
+    await q.waitForSelector(`li[data-id="${id}"]`, { state: "attached" });
+    return q.evaluate(() => { openSettings("account"); closeSheet(); openPicker(); closePicker(); return { rules: settings.rules.length, hidden: settings.hidden.length, words: settings.mute.words.length, chan: settings.channels, note: settings.notes[501], snippets: settings.snippets.length, bm: settings.bookmarks, fav: settings.favEmotes, live: settings.liveAlerts, size: settings.fontSize, future: settings.fromTheFuture, recent: recentEmotes().length }; });
+  };
+  const okay = (x) => x.rules === 1 && x.hidden === 1 && x.words === 0 && JSON.stringify(x.chan) === '{"alphachan":{"muteWords":["w"]}}' && x.note.note === "n" && x.note.color === "" && x.note.label === "" && x.snippets === 1 && x.bm.length === 1 && x.bm[0].text === "kept" && x.bm[0].color === "" && x.fav.length === 1 && x.fav[0].url === "" && x.live === false && x.recent === 0;
+  syncStore = null;
+  p = await start({ ...mine, settings: { history: false, ...damaged }, recentEmotes: "{}" });
+  s = await usable(p, "dm1");
+  check("damaged saved settings: bad entries are dropped, the rest works", okay(s) && s.size === 8, JSON.stringify(s));
+  check("...and settings from a newer version are kept", s.future && s.future.a === 1);
+  await until(() => syncStore);
+  syncStore = { at: Date.now() + 1000, settings: damaged, tabs: ["yappa"], pinned: null };
+  await p.evaluate(() => { settings.rules = settings.hidden = []; });
+  await p.evaluate(() => syncPull(false));
+  s = await usable(p, "dm2");
+  check("...the same for damaged settings from the account", okay(s) && s.future.a === 1, JSON.stringify(s));
+  await restore(p, fileOf(damaged));
+  s = await usable(p, "dm3");
+  check("...and from a backup", okay(s), JSON.stringify(s));
+
+  // ---- lists on screen while a sync replaces them ----
+  await p.evaluate(() => { settings.rules = [{ phrase: "a", user: "" }, { phrase: "b", user: "" }]; settings.mute.words = ["a", "b"]; settings.channels = { yappa: { muteWords: ["a", "b"] } }; openSettings("account"); document.querySelectorAll("#sheet details").forEach((d) => { d.open = true; }); });
+  const removed = await p.evaluate(() => {
+    const removeIn = (box) => [...box.querySelectorAll(".row")].find((r) => /a/.test(r.querySelector("label").textContent.replace(/from anyone/, ""))).querySelector("button").click();
+    const boxes = [...document.querySelectorAll("#sheet .rules")].slice(0, 2);
+    settings.rules = [{ phrase: "new", user: "" }, { phrase: "a", user: "" }, { phrase: "b", user: "" }];
+    settings.mute = { ...settings.mute, words: ["new", "a", "b"] };
+    boxes.forEach(removeIn);
+    document.getElementById("profile-btn").click();
+    [...document.querySelectorAll("#account-menu button")].find((b) => /^Settings for #/.test(b.textContent)).click();
+    settings.channels = { yappa: { muteWords: ["new", "a", "b"] } };
+    removeIn(document.querySelector("#sheet .rules"));
+    closeSheet();
+    return [settings.rules.map((r) => r.phrase).join(), settings.mute.words.join(), settings.channels.yappa.muteWords.join()];
+  }).catch((e) => [e.message]);
+  check("Remove takes out the entry it's next to, even after a sync changed the list", JSON.stringify(removed) === '["new,b","new,b","new,b"]', JSON.stringify(removed));
+
+  // ---- limits ----
+  const limits = await p.evaluate(() => {
+    const last = () => active.list.lastElementChild.textContent;
+    settings.bookmarks = Array.from({ length: 100 }, (_, i) => ({ id: "x" + i, login: "yappa", channel: "yappa", user: "u", color: "", text: "t", ts: 1 }));
+    const ev = (id) => ({ message_id: id, chatter_user_name: "Bob", message: { text: "hi" } });
+    toolsBookmark(active, ev("x100"));
+    const full = settings.bookmarks.length === 100 && settings.bookmarks[99].id === "x99" && /You have 100 bookmarks/.test(last());
+    toolsBookmark(active, ev("x5"));
+    const canRemove = settings.bookmarks.length === 99;
+    settings.favEmotes = Array.from({ length: 60 }, (_, i) => ({ name: "e" + i, url: "" }));
+    const fav = toggleFavorite("another", "") === false && settings.favEmotes[0].name === "e0" && /60 favorite emotes/.test(last());
+    toggleFavorite("e3", "");
+    return { full, canRemove, fav, favRemove: settings.favEmotes.length === 59 };
+  });
+  check("at the limit, a new bookmark or favorite is refused with a message instead of dropping the oldest", Object.values(limits).every(Boolean), JSON.stringify(limits));
+
+  // ---- too much to sync ----
+  await p.evaluate(() => { settings.bookmarks = []; settings.favEmotes = []; settings.snippets = [{ label: "big", text: "x".repeat(260000) }]; saveSettings(); });
+  await p.waitForFunction(() => /Couldn't sync/.test(active.list.textContent));
+  await p.evaluate(() => { settings.snippets[0].text += "y"; saveSettings(); });
+  await sleep(250);
+  const said = await p.evaluate(() => { openSettings("account"); const t = document.getElementById("sheet").textContent; closeSheet(); return { times: active.list.textContent.split("Couldn't sync").length - 1, inSettings: /Couldn't sync: Settings are too large/.test(t), diag: apiErrors.some((e) => e.path === "/api/sync" && e.status === 400), unsent: !!localStorage.getItem("syncChangedAt") }; });
+  check("a refused sync is said once in chat, shown in Settings and Diagnostics, and stays marked as unsent", said.times === 1 && said.inSettings && said.diag && said.unsent, JSON.stringify(said));
+  await p.evaluate(() => { settings.snippets = []; saveSettings(); });
+  await until(async () => (await read(p)).unsent === null);
+  check("...until it goes through", !(await p.evaluate(() => { openSettings("account"); const t = document.getElementById("sheet").textContent; closeSheet(); return /Couldn't sync/.test(t); })));
+
+  // ---- color cycling toggled while a status answer is on its way ----
+  cycle.enabled = false;
+  let release; const hold = new Promise((r) => { release = r; });
+  let asked = 0;
+  statusMock = async (u) => { if (++asked === 1) { const old = structuredClone(answer(u, "111")); old.cycle.enabled = false; await hold; return old; } return answer(u, "111"); };
+  await p.evaluate(() => { refreshStatus(); });
+  await until(() => asked === 1);
+  await p.evaluate(() => { cycleBtn.click(); });
+  await p.waitForFunction(() => !cycleBtn.disabled);
+  const atOnce = await p.evaluate(() => cycleBtn.textContent);
+  release();
+  await until(() => asked === 2);
+  await sleep(150);
+  check("the color button shows the new state at once, and an older status answer doesn't undo it", atOnce === "Stop cycling" && (await p.evaluate(() => cycleBtn.textContent)) === "Stop cycling" && asked === 2, atOnce + " " + asked);
+  cycle.enabled = false;
+  await p.close();
+
+  // ---- the first status request fails ----
+  let fails = 3;
+  statusMock = (u) => (fails-- > 0 ? { httpStatus: 503, ok: false, error: "The server is updating; try again in a minute.", retry: true } : answer(u, "111"));
+  p = await start({ ...mine, settings: { history: false, sync: false } }, { wait: false, timing: { statusRetry: 200 } });
+  await p.waitForFunction(() => /Can't reach Yappa/.test(document.getElementById("error").textContent) && !document.getElementById("error").hidden);
+  const came = await p.waitForFunction(() => active && active.joined && document.getElementById("error").hidden, null, { timeout: 5000 }).then(() => true, () => false);
+  check("a failed first status request is retried by itself, saying so meanwhile", came);
+  await p.close();
+  let asks = 0;
+  statusMock = () => { asks++; return { httpStatus: 401, ok: false, signedOut: true }; };
+  p = await start(mine, { wait: false, timing: { statusRetry: 30 } });
+  await p.waitForSelector("#expired:not([hidden])");
+  await sleep(200);
+  check("...but not when you're signed out", asks <= 2 && (await p.$eval("#error", (e) => e.hidden)), String(asks));
+  await p.close();
+
+  // ---- Twitch gets connected after the first answer ----
+  let connected = false;
+  statusMock = (u) => answer(u, connected ? "111" : null);
+  syncStore = null;
+  p = await start({ ...mine, tabs: ["yappa", "otherchan", "alphachan"] }, { wait: false });
+  await p.waitForSelector("#connect:not([hidden])");
+  await p.evaluate(() => openTab("targetchan"));
+  check("a channel opened before the saved tabs doesn't replace them", (await read(p)).saved === '["yappa","otherchan","alphachan"]');
+  connected = true;
+  await p.evaluate(() => refreshStatus());
+  await p.waitForFunction(() => restored);
+  s = await read(p);
+  check("tabs are restored when Twitch is connected later", JSON.stringify(s.open) === '["yappa","otherchan","alphachan","targetchan"]' && s.saved === JSON.stringify(s.open), JSON.stringify(s));
+  await p.close();
+  statusMock = null;
 }
 
 await browser.close();

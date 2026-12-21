@@ -49,21 +49,68 @@ let sending = false;
 })();
 
 // history: null until the user answers the opt-in prompt (the service's guidelines ask for consent).
-const DEFAULT_SETTINGS = { notify: false, sound: false, rules: [], fontSize: 14, hidden: [], video: true, followRaids: true, history: null, theme: "dark", player: "embed", bitsButton: "twitch", gifs: true, nativeQuality: "auto", postClips: true, modLog: false, liveAlerts: false, streamChanges: true, syncBlocks: true, mute: { words: [], bots: false, commands: false }, channels: {}, notes: {}, snippets: [], favEmotes: [], bookmarks: [],
+const DEFAULT_SETTINGS = { notify: false, sound: false, rules: [], fontSize: 14, hidden: [], video: true, followRaids: true, history: null, theme: "dark", player: "embed", bitsButton: "twitch", gifs: true, nativeQuality: "auto", postClips: true, modLog: false, liveAlerts: false, streamChanges: true, syncBlocks: true, sync: true, mute: { words: [], bots: false, commands: false }, channels: {}, notes: {}, snippets: [], favEmotes: [], bookmarks: [],
   showTime: true, showBadges: true, compact: false, zebra: false, chatFont: "default",
   previews: { x: true, media: true, images: false }, announce: true,
   modPresets: { timeouts: [60, 600, 3600, 86400], messageTimeout: 600, reasons: [] } };
-let settings = loadSettings();
-function loadSettings() {
-  let s;
+
+const isObj = (v) => !!v && typeof v === "object" && !Array.isArray(v);
+const CHANNEL_NAME = /^[a-z0-9_]{1,25}$/;
+/** An emote image's address, or "" unless it's on one of the hosts emotes come from. */
+function emoteUrl(u) {
+  try {
+    const x = new URL(u, "https://invalid.test");
+    return x.protocol === "https:" && /(^|\.)(jtvnw\.net|7tv\.app|betterttv\.net|frankerfacez\.com)$/.test(x.hostname) ? x.href : "";
+  } catch { return ""; }
+}
+const cleanEmotes = (v) => (Array.isArray(v) ? v : []).filter((e) => isObj(e) && typeof e.name === "string" && e.name).map((e) => ({ ...e, url: emoteUrl(e.url) }));
+
+/**
+ * Turns whatever was saved, synced or restored into settings the app can use: missing or
+ * wrong-typed values become the defaults and unusable list entries are dropped, because one bad
+ * entry would otherwise break every message. Keys this version doesn't know are kept: a newer
+ * version on another device may have written them, and this device would sync them away.
+ */
+function cleanSettings(raw) {
   // structuredClone: the defaults' arrays must not be shared with (and mutated through) settings.
-  try { s = { ...structuredClone(DEFAULT_SETTINGS), ...JSON.parse(safeGet("settings") || "{}") }; } catch { s = structuredClone(DEFAULT_SETTINGS); }
+  const base = structuredClone(DEFAULT_SETTINGS);
+  const s = { ...base, ...(isObj(raw) ? raw : {}) };
+  for (const [k, def] of Object.entries(base)) {
+    const ok = Array.isArray(def) ? Array.isArray(s[k]) : def === null ? typeof s[k] === "boolean" : isObj(def) ? isObj(s[k]) : typeof s[k] === typeof def;
+    if (!ok) s[k] = def;
+  }
+  const str = (v) => (typeof v === "string" ? v : "");
+  const color = (v) => (/^#[0-9a-f]{6}$/i.test(str(v)) ? v : "");
+  const words = (v) => (Array.isArray(v) ? v.filter((w) => typeof w === "string" && w.trim()) : []);
+  const entries = (o, fn) => Object.fromEntries(Object.entries(o).filter(([, v]) => isObj(v)).map(([k, v]) => [k, fn(v)]));
   // Older versions stored comma-separated highlight words; turn them into rules.
   if (typeof s.highlights === "string") {
     if (!s.rules.length) s.rules = s.highlights.split(",").map((w) => w.trim()).filter(Boolean).map((phrase) => ({ phrase, user: "" }));
     delete s.highlights;
   }
+  s.fontSize = Math.min(40, Math.max(8, s.fontSize || base.fontSize));
+  s.rules = s.rules.filter(isObj).map((r) => ({ ...r, phrase: str(r.phrase), user: str(r.user) })).filter((r) => r.phrase.trim() || r.user.trim());
+  s.hidden = s.hidden.filter((h) => isObj(h) && str(h.id)).map((h) => ({ ...h, name: str(h.name) }));
+  s.mute = { ...base.mute, ...s.mute, words: words(s.mute.words) };
+  s.previews = { ...base.previews, ...s.previews };
+  s.modPresets = { ...base.modPresets, ...s.modPresets };
+  s.channels = entries(s.channels, (c) => {
+    const out = { ...c };
+    for (const k of ["notify", "sound", "live"]) if (k in out && out[k] !== "on" && out[k] !== "off") delete out[k];
+    if ("muteWords" in out) out.muteWords = words(out.muteWords);
+    return out;
+  });
+  s.notes = entries(s.notes, (n) => ({ ...n, login: str(n.login), label: str(n.label), color: color(n.color), note: str(n.note) }));
+  s.snippets = s.snippets.filter((x) => isObj(x) && str(x.text).trim()).map((x) => ({ ...x, label: str(x.label) }));
+  s.favEmotes = cleanEmotes(s.favEmotes);
+  s.bookmarks = s.bookmarks.filter((b) => isObj(b) && str(b.id) && CHANNEL_NAME.test(str(b.login)))
+    .map((b) => ({ ...b, channel: str(b.channel) || b.login, user: str(b.user), color: color(b.color), text: str(b.text), ts: Number.isFinite(b.ts) ? b.ts : 0 }));
   return s;
+}
+
+let settings = loadSettings();
+function loadSettings() {
+  try { return cleanSettings(JSON.parse(safeGet("settings") || "{}")); } catch { return cleanSettings({}); }
 }
 function saveSettings() { safeSet("settings", JSON.stringify(settings)); applySettings(); syncChanged(); }
 function applySettings() {
@@ -84,75 +131,242 @@ function applySettings() {
 // Settings, open tabs and the pinned stream follow the account (the Durable Object keeps one copy;
 // the newest change wins). What belongs to the device stays here: how video plays, the theme,
 // text size, notification permission, and whether the history service was agreed to.
+//
+// How it holds together:
+// - `syncedAt` names the account's copy this page's data is based on and `syncedJson` is that copy's
+//   content (null: not compared with the account yet). They are only ever set from the server's
+//   answers. `at` is on the server's clock, so it is compared for being the same, never with ours.
+// - `changedAt` is set while this device holds a change the account hasn't stored. It's saved, so a
+//   change survives closing the app, being offline or a refused push. Only a stored push of that same
+//   content, or adopting a newer copy, clears it. The server decides whose change is newer.
+// - `pendingTabs` is another device's tab list and pin, waiting for the next start (tabs aren't
+//   reshuffled while you chat). Until then it is what this device sends, with your changes applied.
+// - `dataOwner` is the account the data in this browser belongs to: see claimData.
 const DEVICE_SETTINGS = ["notify", "sound", "fontSize", "theme", "player", "nativeQuality", "bitsButton", "history", "sync", "showTime", "showBadges", "compact", "zebra", "chatFont", "announce"];
-let syncTimer = null, syncedJson = "", lastPullAt = 0;
+let syncTimer = null, syncedJson = null, localJson = null, lastPullAt = 0;
+let syncedAt = 0, changedAt = 0, pendingTabs = null;
+let syncPushing = null;  // the push in progress
+let syncGen = 0;         // bumps whenever we learn of a newer copy, to drop pull answers that are older
+let syncProblem = "", syncProblemSaid = false;
 const TEST_TIMING = window.__timing || {}; // set only by the tests, which can't sit through the real waits
 let syncDelayMs = TEST_TIMING.sync || 2000;
-const syncTime = () => Number(safeGet("syncAt")) || 0;
+
+const sharedSettings = (all) => Object.fromEntries(Object.entries(all).filter(([k]) => !DEVICE_SETTINGS.includes(k)));
+const cleanTabs = (list) => (Array.isArray(list) ? list.filter((t) => typeof t === "string" && CHANNEL_NAME.test(t)).slice(0, 100) : []);
+const cleanPin = (p) => (typeof p === "string" && CHANNEL_NAME.test(p) ? p : null);
+function savedJson(key) { try { return JSON.parse(safeGet(key)); } catch { return null; } }
+
+function readSyncState() {
+  syncedAt = Number(safeGet("syncAt")) || 0;
+  changedAt = Number(safeGet("syncChangedAt")) || 0;
+  const p = savedJson("syncPending");
+  pendingTabs = isObj(p) ? { tabs: cleanTabs(p.tabs), pinned: cleanPin(p.pinned) } : null;
+}
+readSyncState();
+
+function setSyncedAt(at) { syncedAt = at; syncGen++; safeSet("syncAt", String(at)); }
+function setChangedAt(at) { if (at === changedAt) return; changedAt = at; if (at) safeSet("syncChangedAt", String(at)); else safeRemove("syncChangedAt"); }
+function setPendingTabs(p) { pendingTabs = p; if (p) safeSet("syncPending", JSON.stringify(p)); else safeRemove("syncPending"); }
 
 function syncBlob() {
-  const shared = {};
-  for (const [k, v] of Object.entries(settings)) if (!DEVICE_SETTINGS.includes(k)) shared[k] = v;
-  let list = [];
-  try { list = JSON.parse(safeGet("tabs") || "[]"); } catch {}
-  return { settings: shared, tabs: Array.isArray(list) ? list.filter((t) => typeof t === "string").slice(0, 100) : [], pinned: safeGet("pinnedVideo") || null };
+  const here = pendingTabs || { tabs: cleanTabs(savedJson("tabs")), pinned: cleanPin(safeGet("pinnedVideo")) };
+  return { settings: sharedSettings(settings), tabs: here.tabs, pinned: here.pinned };
+}
+
+/** The account's copy as syncBlob() would give it once adopted, to compare the two. */
+function remoteJson(remote) {
+  return JSON.stringify({ settings: sharedSettings(cleanSettings(remote.settings)), tabs: cleanTabs(remote.tabs), pinned: cleanPin(remote.pinned) });
 }
 
 /** Something syncable may have changed: send it shortly, if it really differs from what was last synced. */
 function syncChanged() {
-  if (settings.sync === false || !me) return;
-  clearTimeout(syncTimer);
-  syncTimer = setTimeout(syncPush, syncDelayMs);
+  if (settings.sync === false || !me || syncedJson === null) return;
+  const json = JSON.stringify(syncBlob());
+  if (json === syncedJson) { setChangedAt(0); clearTimeout(syncTimer); }
+  else {
+    if (json !== localJson || !changedAt) setChangedAt(Date.now()); // (switching tabs also gets here, and changes nothing)
+    scheduleSync();
+  }
+  localJson = json;
 }
 
-async function syncPush() {
-  if (settings.sync === false || !me) return;
+function scheduleSync(ms = syncDelayMs) {
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(syncPush, ms);
+}
+
+/**
+ * Sends the unsent change, one push at a time. `win`: it must stay even if the account has something
+ * newer (restoring a backup). `keepalive`: the page may be closing.
+ */
+async function syncPush({ win = false, keepalive = false } = {}) {
+  if (syncPushing) { if (!win) return; await syncPushing; }
+  syncPushing = pushNow(win, keepalive);
+  try { await syncPushing; } finally { syncPushing = null; }
+}
+
+async function pushNow(win, keepalive) {
+  if (settings.sync === false || !me || !changedAt) return;
+  clearTimeout(syncTimer);
+  syncGen++;
   const blob = syncBlob();
   const json = JSON.stringify(blob);
-  if (json === syncedJson) return;
-  const at = Date.now();
-  const r = await api("/api/sync", { ...blob, at });
-  if (!r || !r.ok) return; // offline or mid-deploy: the next change tries again
-  if (r.stored) { safeSet("syncAt", String(at)); syncedJson = json; } else applySync(r.current, false);
+  // `at` is only for a server that predates `age` and `base`.
+  const at = Math.max(changedAt, syncedAt + 1);
+  const r = await api("/api/sync", { ...blob, at, age: Math.max(0, Date.now() - changedAt), base: syncedAt, user: me.userId }, { keepalive });
+  if (r && r.otherAccount) { accountSwitched(); return; }
+  if (!r || !r.ok) {
+    // Offline or mid-deploy: it stays marked as unsent, and is tried again shortly, when you're back, or at the next change.
+    if (r && r.refused) syncRefused(r.error);
+    else if (r && r.retry && navigator.onLine) scheduleSync(30000);
+    return;
+  }
+  syncProblem = "";
+  const unchanged = JSON.stringify(syncBlob()) === json; // (nothing changed here while it was on its way)
+  if (r.stored) {
+    setSyncedAt(r.current ? r.current.at : at);
+    syncedJson = json;
+    if (unchanged) setChangedAt(0); else syncChanged();
+  } else if (unchanged && !win) {
+    applySync(r.current, false);
+  } else {
+    // What's here is newer than the account's copy after all: send it again, on top of that copy.
+    setSyncedAt(r.current.at);
+    syncedJson = remoteJson(r.current);
+    if (win) await pushNow(false, keepalive); else syncChanged();
+  }
+}
+
+/** The server won't take this data (too large): say so once, and keep saying it in Settings. */
+function syncRefused(error) {
+  syncProblem = "Couldn't sync: " + (error || "the server refused it.");
+  if (syncProblemSaid) return;
+  syncProblemSaid = true;
+  const text = syncProblem + " Changes on this device aren't reaching your other devices.";
+  if (active) sysLine(active, text, "err"); else setError(text);
+}
+
+/** Takes over another device's open tabs and pinned stream (only before any tab is opened). */
+function adoptTabs(from) {
+  safeSet("tabs", JSON.stringify(cleanTabs(from.tabs)));
+  pinnedLogin = cleanPin(from.pinned);
+  if (pinnedLogin) safeSet("pinnedVideo", pinnedLogin); else safeRemove("pinnedVideo");
+  setPendingTabs(null);
 }
 
 function applySync(remote, initial) {
   const keep = {};
   for (const k of DEVICE_SETTINGS) if (k in settings) keep[k] = settings[k];
-  const shared = {};
-  for (const [k, v] of Object.entries(remote.settings || {})) if (!DEVICE_SETTINGS.includes(k)) shared[k] = v;
-  settings = { ...structuredClone(DEFAULT_SETTINGS), ...shared, ...keep };
+  settings = { ...cleanSettings(remote.settings), ...keep };
   safeSet("settings", JSON.stringify(settings));
   applySettings();
   // Tabs and the pinned stream are only adopted at startup; reshuffling tabs under you mid-chat would be worse.
-  if (initial) {
-    safeSet("tabs", JSON.stringify(remote.tabs || []));
-    if (remote.pinned) { safeSet("pinnedVideo", remote.pinned); pinnedLogin = remote.pinned; }
-    else { try { localStorage.removeItem("pinnedVideo"); } catch {} pinnedLogin = null; }
-  }
-  safeSet("syncAt", String(remote.at));
-  syncedJson = initial ? JSON.stringify(syncBlob()) : "";
+  if (initial) adoptTabs(remote);
+  else setPendingTabs({ tabs: cleanTabs(remote.tabs), pinned: cleanPin(remote.pinned) });
+  setSyncedAt(remote.at);
+  setChangedAt(0);
+  clearTimeout(syncTimer);
+  syncedJson = localJson = JSON.stringify(syncBlob());
+}
+
+/** Whether the account's copy was changed after this device's unsent change (by age, so clocks needn't agree). */
+function remoteIsNewer(remote) {
+  const age = (typeof remote.now === "number" ? remote.now : Date.now()) - remote.at;
+  return age >= 0 && age < Date.now() - changedAt;
 }
 
 /** Compares the account's copy (null: none yet) with this device's and moves whichever is newer. */
 function adoptSync(remote, initial) {
+  if (initial && pendingTabs) { if (settings.sync === false) setPendingTabs(null); else adoptTabs(pendingTabs); }
   if (settings.sync === false || !me) return;
   lastPullAt = Date.now();
-  if (!remote) { syncChanged(); return; } // the first device to sync seeds the account's copy
-  if (remote.at > syncTime()) applySync(remote, initial);
-  else if (remote.at === syncTime()) syncedJson = JSON.stringify(syncBlob());
-  else syncChanged(); // this device has changes that never got sent
+  localJson = JSON.stringify(syncBlob());
+  if (!remote) { syncedJson = ""; syncChanged(); return; } // the first device to sync seeds the account's copy
+  const theirs = remoteJson(remote);
+  if (localJson === theirs) { setSyncedAt(remote.at); syncedJson = theirs; setChangedAt(0); return; }
+  if (changedAt ? remote.at !== syncedAt && remoteIsNewer(remote) : remote.at !== syncedAt) { applySync(remote, initial); return; }
+  // This device has changes that never got sent. (Without the marker they were made with syncing
+  // off, or by an older version, which could also skip another device's tabs: those come back.)
+  if (!changedAt && initial) adoptTabs(remote);
+  syncedJson = theirs;
+  syncChanged();
 }
 
 async function syncPull(initial) {
-  if (settings.sync === false || !me) return;
-  const r = await api("/api/sync");
-  if (r && r.ok) adoptSync(r.sync, initial);
+  if (settings.sync === false || !me || !restored) return;
+  const gen = syncGen;
+  const r = await api("/api/sync?user=" + encodeURIComponent(me.userId));
+  if (r && r.otherAccount) { accountSwitched(); return; }
+  if (r && r.ok && gen === syncGen) adoptSync(r.sync, initial); // (else a push has since moved things on)
 }
 
+function syncResume() {
+  if (document.hidden) return;
+  if (changedAt) syncPush();
+  else if (Date.now() - lastPullAt > 30000) syncPull(false);
+}
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && Date.now() - lastPullAt > 30000) syncPull(false);
+  if (document.hidden && changedAt) syncPush({ keepalive: true }); // the app may be about to close
+  else syncResume();
 });
+window.addEventListener("online", syncResume);
+
+// ---------- whose data this browser holds ----------
+
+const ACCOUNT_KEYS = ["settings", "tabs", "pinnedVideo", "secondVideo", "lastChannel", "recentEmotes", "chanIds", "syncAt", "syncChangedAt", "syncPending"];
+let loadedFor = null; // the account whose data this page is showing
+
+/**
+ * Two people may share a browser. Called with the signed-in account on every status answer, before
+ * its data is used: someone else's settings, notes and tabs must neither show up nor be synced into
+ * this account. False means the page is reloading. Browsers from before this was recorded hold the
+ * current account's data.
+ */
+function claimData(userId) {
+  if (loadedFor) {
+    if (loadedFor === userId) return true;
+    accountSwitched();
+    return false;
+  }
+  const owner = safeGet("dataOwner");
+  if (owner && owner !== userId) switchData(owner, userId);
+  loadedFor = userId;
+  safeSet("dataOwner", userId);
+  return true;
+}
+
+function switchData(from, to) {
+  // Whatever the previous account hasn't synced exists only here: set it aside until they're back.
+  if (settings.sync === false || changedAt) safeSet("account:" + from, JSON.stringify(Object.fromEntries(ACCOUNT_KEYS.map((k) => [k, safeGet(k)]))));
+  const kept = savedJson("account:" + to);
+  for (const k of ACCOUNT_KEYS) {
+    if (isObj(kept) && typeof kept[k] === "string") safeSet(k, kept[k]); else safeRemove(k);
+  }
+  safeRemove("account:" + to);
+  // The device's own choices stay, except agreeing to the history service: a person does that.
+  const device = {};
+  for (const k of DEVICE_SETTINGS) if (k !== "history") device[k] = settings[k];
+  settings = { ...loadSettings(), ...device };
+  safeSet("settings", JSON.stringify(settings));
+  applySettings();
+  readSyncState();
+  syncedJson = localJson = null;
+  clearTimeout(syncTimer);
+  pinnedLogin = cleanPin(safeGet("pinnedVideo"));
+  prefetched = prefetchedExtras = null;
+  for (const k of Object.keys(chanIds)) delete chanIds[k];
+  window.toolsAccountChanged?.();
+  history.replaceState(null, "", "/" + location.search); // the address names the other person's channel
+}
+
+/** Someone else signed in from another tab of this browser: start over with their data. */
+function accountSwitched() {
+  clearTimeout(syncTimer);
+  tabsFrozen = true;
+  history.replaceState(null, "", "/");
+  nav.reload();
+}
+window.addEventListener("storage", (e) => { if (e.key === "dataOwner" && loadedFor && e.newValue && e.newValue !== loadedFor) accountSwitched(); });
 
 // ---------- startup timings (shown at the bottom of Settings, to see where opening the app spends its time) ----------
 
@@ -187,6 +401,7 @@ function el(tag, cls, text) {
 
 function safeGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
 function safeSet(k, v) { try { localStorage.setItem(k, v); } catch {} }
+function safeRemove(k) { try { localStorage.removeItem(k); } catch {} }
 pinnedLogin = safeGet("pinnedVideo") || null;
 
 // The last few requests that failed in a way worth knowing about (shown in Settings → Diagnostics).
@@ -196,11 +411,13 @@ function noteApiError(path, status, message) {
   if (apiErrors.length > 20) apiErrors.pop();
 }
 
-async function api(path, body) {
+async function api(path, body, { keepalive = false } = {}) {
   let res;
   try {
+    const text = body === undefined ? "" : JSON.stringify(body);
     res = await fetch(path, body === undefined ? {} : {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+      method: "POST", headers: { "Content-Type": "application/json" }, body: text,
+      ...(keepalive && new Blob([text]).size < 60000 ? { keepalive: true } : {}), // (browsers refuse more than 64 KB)
     });
   } catch {
     // Offline, or the phone just woke up: callers treat this like any failed request.
@@ -215,10 +432,12 @@ async function readApi(res, path = "/api/status") {
   let data;
   try { data = await res.json(); } catch { data = { ok: false, error: "Request failed (" + res.status + ")", retry: res.status >= 500 }; }
   if (res.status >= 500 || res.status === 401 || res.status === 403 || res.status === 429) noteApiError(path, res.status, data && (data.error || (data.signedOut && "Signed out")));
+  // Our own data was refused (too large): asking again won't help, and it must not go unnoticed.
+  if (path === "/api/sync" && (res.status === 400 || res.status === 413)) { noteApiError(path, res.status, data && data.error); return { ...data, ok: false, refused: true }; }
   // 401 + signedOut: the sign-in cookie expired, or this account was taken off the allowlist.
   if (res.status === 401 && data && data.signedOut) {
     show("expired", true);
-    return { ok: false, error: "Your sign-in ended. Sign in again." };
+    return { ok: false, error: "Your sign-in ended. Sign in again.", signedOut: true };
   }
   if (!$("expired").hidden) show("expired", false); // signed in again (e.g. in another tab)
   return data;
@@ -245,12 +464,22 @@ function normalizeChannel(v) {
 // so keep direct references rather than looking them up by id.
 const cyclerEl = $("cycler"), swatchEl = $("swatch"), colorEl = $("color"), cycleBtn = $("cycle");
 
-let statusRunning = false;
-async function refreshStatus() {
+let statusRunning = false, statusAgain = false;
+/** `changed`: something was just changed here, so an answer already on its way is out of date. */
+async function refreshStatus({ changed = false } = {}) {
   // A focus or pageshow event while the first answer is still on its way must not ask again.
-  if (statusRunning) return;
+  if (statusRunning) { if (changed) statusAgain = true; return; }
   statusRunning = true;
-  try { await refreshStatusNow(); } finally { statusRunning = false; }
+  try { do { statusAgain = false; await refreshStatusNow(); } while (statusAgain); } finally { statusRunning = false; }
+}
+
+// Until the first status answer there is nothing to show, so keep asking, and say so.
+const NO_STATUS = "Can't reach Yappa's server. Trying again…";
+let statusRetryTimer = null, statusTries = 0;
+function retryStatusSoon() {
+  if ($("error").hidden) setError(NO_STATUS);
+  clearTimeout(statusRetryTimer);
+  statusRetryTimer = setTimeout(refreshStatus, Math.min(30000, (TEST_TIMING.statusRetry || 1000) * 2 ** statusTries++));
 }
 
 async function refreshStatusNow() {
@@ -261,13 +490,20 @@ async function refreshStatusNow() {
     window.earlyStatus = null;
     try { s = await readApi(await early); } catch { s = null; }
   }
-  if (!s) s = await api("/api/status" + (status === null ? "?sync=1" : ""));
+  if (!s) s = await api("/api/status" + (restored ? "" : "?sync=1"));
+  if (tabsFrozen) return; // logging out or reloading
   // A failed request (offline, mid-deploy) says nothing about the account; keep the UI as is.
-  if (!s || !("twitch" in s)) return;
+  if (!s || !("twitch" in s)) {
+    if (status === null && !(s && s.signedOut)) retryStatusSoon();
+    return;
+  }
+  clearTimeout(statusRetryTimer);
+  if ($("error").textContent === NO_STATUS) setError("");
   const first = status === null;
+  const tw = s.twitch;
+  if (tw && !claimData(tw.userId)) return;
   status = s;
   lastStatusAt = Date.now();
-  const tw = s.twitch;
   me = tw ? { userId: tw.userId, login: tw.login } : null;
   show("connect", !tw);
   show("chat", !!tw);
@@ -281,8 +517,10 @@ async function refreshStatusNow() {
 
   renderCycle(s.cycle);
   if (first) startupMark("status");
-  if (first && tw && tw.missingScopes.length === 0) {
-    // The first status answer carries the account's synced copy: adopt its tabs before opening any.
+  // (Not always the first answer: Twitch may only get connected later, from another browser tab.)
+  if (!restored && tw && tw.missingScopes.length === 0) {
+    restored = true;
+    // Until now the status answer carried the account's synced copy: adopt its tabs before opening any.
     if ("sync" in s) adoptSync(s.sync, true);
     restoreTabs();
   }
@@ -307,14 +545,29 @@ cycleBtn.addEventListener("click", async () => {
   const r = await api("/api/cycle", { enabled });
   cycleBtn.disabled = false;
   if (!r.ok) setError(r.error);
-  refreshStatus();
+  else if (status && r.cycle) { status.cycle = r.cycle; renderCycle(r.cycle); }
+  refreshStatus({ changed: true });
 });
 
 /** Navigation seam (the tests replace it). */
 const nav = { home: () => location.replace("/"), reload: () => location.reload() };
 
+/** Sends an unsent change before the page goes away, but doesn't hold things up when offline. */
+function syncBeforeLeaving(opts) {
+  return Promise.race([syncPush(opts), new Promise((done) => setTimeout(done, 3000))]);
+}
+
 async function logout() {
+  tabsFrozen = true; // the saved tabs, pin and last channel are for when you're back
+  clearTimeout(syncTimer);
+  await syncBeforeLeaving();
+  setReply(null);
+  active = null; // so closing the open tab doesn't open its neighbor
   for (const t of [...tabs.values()]) closeTab(t, { keepSaved: true });
+  history.replaceState(null, "", "/");
+  updateComposer();
+  renderInfo();
+  renderVideo();
   hideChatEmbed(); // (closing each tab already dropped its loaded chat)
   dropSocket();
   await api("/auth/logout", {});
@@ -324,22 +577,45 @@ async function logout() {
 
 // ---------- tabs ----------
 
+let restored = false;    // the saved tabs have been opened: only from then on do the open ones replace them
+let tabsFrozen = false;  // logging out or about to reload: what's saved must stay as it is
+
 function saveTabs() {
-  safeSet("tabs", JSON.stringify([...tabs.keys()]));
+  if (!restored || tabsFrozen) return;
+  const names = [...tabs.keys()];
+  if (pendingTabs) changePendingTabs(cleanTabs(savedJson("tabs")), names);
+  safeSet("tabs", JSON.stringify(names));
   if (active) safeSet("lastChannel", active.login);
+  else if (!names.length) safeRemove("lastChannel"); // you closed it: don't ask for its history at the next start
   syncChanged();
 }
 
+/** Repeats what you just did to the open tabs on the list waiting from another device. */
+function changePendingTabs(before, now) {
+  const added = now.filter((t) => !before.includes(t)), closed = before.filter((t) => !now.includes(t));
+  let list = [...pendingTabs.tabs.filter((t) => !closed.includes(t)), ...added.filter((t) => !pendingTabs.tabs.includes(t))];
+  if (!added.length && !closed.length && before.join() !== now.join()) {
+    const order = now.filter((t) => list.includes(t)); // moved: the tabs both have take your order
+    list = list.map((t) => (now.includes(t) ? order.shift() : t));
+  }
+  setPendingTabs({ tabs: list, pinned: closed.includes(pendingTabs.pinned) ? null : pendingTabs.pinned });
+}
+
 function restoreTabs() {
-  let saved = [];
-  try { saved = JSON.parse(safeGet("tabs") || "[]"); } catch {}
+  let saved = savedJson("tabs");
   if (!Array.isArray(saved)) saved = [];
   const fromHash = normalizeChannel(location.hash.slice(1));
   const legacy = safeGet("lastChannel");
-  const names = [...saved, fromHash, saved.length ? null : legacy].map(normalizeChannel).filter(Boolean);
+  // (Only versions from before tabs left just a last channel; an empty list means you closed them all.)
+  const names = [...saved, fromHash, safeGet("tabs") == null ? legacy : null].map(normalizeChannel).filter(Boolean);
+  const early = [...tabs.values()]; // opened before the saved ones could be
+  tabsFrozen = true; // save the list once it's complete, not after each tab
   for (const n of names) openTab(n, false);
+  tabsFrozen = false;
+  for (const t of early) if (!saved.includes(t.login)) moveTab(t, tabs.size);
   const pick = (fromHash && tabs.get(fromHash)) || tabs.get(normalizeChannel(legacy)) || tabs.values().next().value;
   if (pick) activate(pick);
+  saveTabs();
   renderEmptyState();
 }
 
@@ -2158,18 +2434,23 @@ function favHere(tab) {
 
 const isFavorite = (name) => (settings.favEmotes || []).some((e) => e.name === name);
 
+const MAX_FAVORITES = 60;
+
 /** Adds or removes a favorite; returns whether it is one now. */
 function toggleFavorite(name, url) {
   const list = settings.favEmotes || [];
   if (isFavorite(name)) settings.favEmotes = list.filter((e) => e.name !== name);
-  else settings.favEmotes = [...list, { name, url }].slice(-60);
+  else if (list.length >= MAX_FAVORITES) {
+    if (active) sysLine(active, "You have " + MAX_FAVORITES + " favorite emotes, the most Yappa keeps. Remove one first.", "err");
+    return false;
+  } else settings.favEmotes = [...list, { name, url }];
   saveSettings();
   if (!$("picker").hidden) renderPicker();
   return isFavorite(name);
 }
 
 function recentEmotes() {
-  try { return JSON.parse(safeGet("recentEmotes") || "[]"); } catch { return []; }
+  return cleanEmotes(savedJson("recentEmotes"));
 }
 
 function rememberEmote(name, url) {
@@ -2895,7 +3176,7 @@ $("send-form").addEventListener("submit", async (e) => {
     if (composer.getText().trim() === text) composer.setText(""); // keep anything typed meanwhile
     setReply(null);
     closePicker();
-    if (status && status.cycle && status.cycle.enabled) refreshStatus(); // show the new color now
+    if (status && status.cycle && status.cycle.enabled) refreshStatus({ changed: true }); // show the new color now
   } else {
     $("send-error").textContent = r.error;
     show("send-error", true);
@@ -3000,7 +3281,8 @@ function videoTab() {
 
 function setPinned(login) {
   pinnedLogin = login;
-  if (login) safeSet("pinnedVideo", login); else { try { localStorage.removeItem("pinnedVideo"); } catch {} }
+  if (login) safeSet("pinnedVideo", login); else safeRemove("pinnedVideo");
+  if (pendingTabs) setPendingTabs({ ...pendingTabs, pinned: login });
   for (const t of tabs.values()) updateTabEl(t);
   renderVideo();
   syncChanged();
@@ -4031,7 +4313,7 @@ async function createClip(tab, seconds, title) {
   if (settings.postClips) {
     const sent = await sendChat(tab, clip.url);
     posted = sent.ok ? true : sent.error || "unknown error";
-    if (sent.ok && status && status.cycle && status.cycle.enabled) refreshStatus();
+    if (sent.ok && status && status.cycle && status.cycle.enabled) refreshStatus({ changed: true });
   }
   state(posted === null || posted === true ? "done" : "error",
     posted === true ? "Clip created, and its link is posted in chat." : posted === null ? "Clip created!" : "Clip created, but its link wasn't posted: " + posted);
@@ -4565,20 +4847,15 @@ function backupFile() {
 
 /** Checks a backup file and returns what to apply, or a reason it can't be used. */
 function parseBackup(text) {
-  if (typeof text !== "string" || text.length > 400000) return "That file is too large to be a Yappa backup.";
+  if (typeof text !== "string" || text.length > 1000000) return "That file is too large to be a Yappa backup.";
   let b;
   try { b = JSON.parse(text); } catch { return "That isn't a Yappa backup (it isn't valid JSON)."; }
   if (!b || b.app !== BACKUP_APP || !b.settings || typeof b.settings !== "object" || Array.isArray(b.settings)) return "That isn't a Yappa backup.";
-  const next = {};
-  for (const [k, def] of Object.entries(DEFAULT_SETTINGS)) {
-    if (!(k in b.settings)) continue;
-    const v = b.settings[k];
-    const ok = Array.isArray(def) ? Array.isArray(v) : def && typeof def === "object" ? v && typeof v === "object" && !Array.isArray(v) : def === null ? true : typeof v === typeof def;
-    if (ok) next[k] = v;
-  }
-  const tabList = Array.isArray(b.tabs) ? b.tabs.filter((t) => typeof t === "string" && /^[a-z0-9_]{1,25}$/.test(t)).slice(0, MAX_TABS) : [];
-  const pinned = typeof b.pinned === "string" && /^[a-z0-9_]{1,25}$/.test(b.pinned) ? b.pinned : null;
-  return { settings: next, tabs: tabList, pinned };
+  const clean = cleanSettings(b.settings), next = {};
+  for (const k of Object.keys(DEFAULT_SETTINGS)) next[k] = clean[k];
+  // A file from before this was saved in it says nothing about syncing: leave that as it is here.
+  if (typeof b.settings.sync !== "boolean") next.sync = settings.sync !== false;
+  return { settings: next, tabs: cleanTabs(b.tabs).slice(0, MAX_TABS), pinned: cleanPin(b.pinned) };
 }
 
 function backupControls() {
@@ -4594,12 +4871,15 @@ function backupControls() {
     const parsed = parseBackup(await f.text());
     if (typeof parsed === "string") { alert(parsed); return; }
     if (!confirm("Replace your settings, notes, bookmarks and tabs with this backup?")) return;
-    settings = { ...structuredClone(DEFAULT_SETTINGS), ...parsed.settings };
+    settings = parsed.settings;
     safeSet("settings", JSON.stringify(settings));
-    safeSet("tabs", JSON.stringify(parsed.tabs));
-    if (parsed.pinned) safeSet("pinnedVideo", parsed.pinned); else { try { localStorage.removeItem("pinnedVideo"); } catch {} }
+    adoptTabs(parsed);
+    tabsFrozen = true; // the tabs still open here must not replace the restored ones
+    if (syncedJson === null) syncedJson = ""; // (restored before comparing with the account: it's still a change to send)
     syncChanged();
+    await syncBeforeLeaving({ win: true });
     nav.reload();
+    tabsFrozen = false;
   });
   box.append(btn("Save file", () => {
     const a = document.createElement("a");
@@ -4611,6 +4891,12 @@ function backupControls() {
     setTimeout(() => URL.revokeObjectURL(a.href), 10000);
   }), btn("Restore…", () => file.click()), file);
   return box;
+}
+
+/** Removes the first match from a list. (By value: a sync may have replaced the list since it was drawn.) */
+function dropFirst(list, match) {
+  const i = list.findIndex(match);
+  if (i >= 0) list.splice(i, 1);
 }
 
 let settingsRowIds = 0;
@@ -4659,12 +4945,12 @@ function openSettings(wantGroup) {
   const renderRules = () => {
     rulesList.replaceChildren();
     if (!settings.rules.length) { rulesList.appendChild(el("div", "hint", "No rules yet.")); return; }
-    settings.rules.forEach((r, i) => {
+    settings.rules.forEach((r) => {
       const desc = el("label");
       desc.appendChild(el("div", null, r.phrase ? "“" + r.phrase + "”" : "Every message"));
       desc.appendChild(el("div", "hint", r.user ? "only from @" + normLogin(r.user) : "from anyone"));
       const line = el("div", "row");
-      line.append(desc, btn("Remove", () => { settings.rules.splice(i, 1); saveSettings(); renderRules(); }, "ghost small"));
+      line.append(desc, btn("Remove", () => { dropFirst(settings.rules, (x) => x.phrase === r.phrase && x.user === r.user); saveSettings(); renderRules(); }, "ghost small"));
       rulesList.appendChild(line);
     });
   };
@@ -4693,11 +4979,11 @@ function openSettings(wantGroup) {
     muteList.replaceChildren();
     const words = settings.mute.words;
     if (!words.length) { muteList.appendChild(el("div", "hint", "No muted words yet.")); return; }
-    words.forEach((w, i) => {
+    words.forEach((w) => {
       const line = el("div", "row");
       const desc = el("label");
       desc.appendChild(el("div", null, w));
-      line.append(desc, btn("Remove", () => { settings.mute.words.splice(i, 1); saveSettings(); renderMute(); }, "ghost small"));
+      line.append(desc, btn("Remove", () => { dropFirst(settings.mute.words, (x) => x === w); saveSettings(); renderMute(); }, "ghost small"));
       muteList.appendChild(line);
     });
   };
@@ -4944,9 +5230,11 @@ function openSettings(wantGroup) {
     item("Account", account),
     item("Devices", row("Sync across my devices", checkbox(settings.sync !== false, (c) => {
       settings.sync = c.checked;
+      if (c.checked) syncedJson = null; // compare with the account first (below), then send what differs
       saveSettings();
       if (c.checked) syncPull(false);
-    }), "Keep settings, open tabs and the pinned stream the same on every device you sign in on (the newest change wins). Video player, theme, text size and notifications stay per device.")),
+    }), "Keep settings, open tabs and the pinned stream the same on every device you sign in on (the newest change wins). Video player, theme, text size and notifications stay per device."),
+      ...(syncProblem && settings.sync !== false ? [el("div", "hint sync-problem", syncProblem)] : [])),
     item("Backup", row("Settings file", backupControls(), "Save everything (settings, tabs, notes, bookmarks, quick messages) to a file, or restore from one. Restoring replaces what's here.")),
   ]);
   group("diag", "Diagnostics", "Version, permissions, recent problems", [

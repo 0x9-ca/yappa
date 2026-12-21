@@ -29,7 +29,7 @@ body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-ser
 button, input { font: inherit; }
 button, a.btn { padding: 7px 12px; border: 0; border-radius: 6px; background: var(--accent); color: #fff; font-weight: 600; cursor: pointer; text-decoration: none; white-space: nowrap; }
 button:hover, a.btn:hover { background: var(--accent-hover); }
-button:disabled { opacity: .5; cursor: default; }
+button:disabled, button[aria-disabled="true"] { opacity: .5; cursor: default; }
 button.ghost { background: var(--ghost); color: var(--text); }
 button.ghost:hover { background: var(--ghost-hover); }
 button.stop { background: var(--danger); }
@@ -37,9 +37,11 @@ button.link { background: none; padding: 0; color: var(--muted); font-weight: 40
 input { padding: 7px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--text); min-width: 0; }
 input:focus { outline: 2px solid var(--accent); outline-offset: -1px; border-color: transparent; }
 [hidden] { display: none !important; }
+/* Read by screen readers only. */
+.sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 .app { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto minmax(0, 1fr) auto; grid-template-areas: "top" "video" "chat" "footer"; height: var(--app-height, 100dvh); padding-bottom: env(safe-area-inset-bottom); max-width: 900px; margin: 0 auto; border-inline: 1px solid var(--line); background: var(--panel); }
-.top { grid-area: top; position: sticky; top: 0; z-index: 10; background: var(--panel); padding-top: env(safe-area-inset-top); }
+.top { grid-area: top; position: sticky; top: 0; z-index: 11; /* (its menus reach over the footer) */ background: var(--panel); padding-top: env(safe-area-inset-top); }
 header { position: relative; display: flex; flex-wrap: nowrap; align-items: center; gap: 10px; padding: 10px 12px; }
 header h1 { margin: 0; line-height: 0; flex: none; }
 header h1 img { display: block; width: 30px; height: 30px; border-radius: 7px; }
@@ -53,6 +55,7 @@ header form input { flex: 1; }
 /* Tabs */
 .tabs { display: flex; gap: 2px; padding: 0 8px; overflow-x: auto; scrollbar-width: none; border-bottom: 1px solid var(--line); }
 .tabs::-webkit-scrollbar { display: none; }
+.tab { -webkit-touch-callout: none; user-select: none; -webkit-user-select: none; } /* (a long press opens its menu) */
 .tab { display: flex; align-items: center; flex: none; border-bottom: 2px solid transparent; margin-bottom: -1px; }
 .tab.active { border-bottom-color: var(--accent); }
 .tab button { background: none; color: var(--muted); font-weight: 600; padding: 8px 4px 8px 8px; border-radius: 0; display: flex; align-items: center; gap: 6px; }
@@ -173,7 +176,7 @@ footer form { align-items: flex-end; }
 .icon-btn { background: none; color: var(--muted); padding: 4px 6px; border-radius: 6px; display: inline-grid; place-items: center; font-size: 18px; line-height: 1; font-weight: 400; }
 .icon-btn:hover { background: var(--hover); color: var(--text); }
 .icon-btn svg { width: 16px; height: 16px; }
-button.small, a.btn.small { padding: 3px 9px; font-size: 12px; }
+button.small, a.btn.small { padding: 3px 9px; font-size: 12px; min-height: 24px; }
 .account { display: flex; align-items: center; gap: 4px; }
 
 /* Tab live indicator */
@@ -182,7 +185,8 @@ button.small, a.btn.small { padding: 3px 9px; font-size: 12px; }
 
 /* Info bar: live status, chat modes, search, mod controls */
 .infobar { flex: none; display: flex; align-items: center; gap: 2px; padding: 6px 12px; border-bottom: 1px solid var(--line); font-size: 12px; color: var(--muted); min-width: 0; flex-wrap: wrap; row-gap: 2px; }
-.infobar .live { flex: 1 1 110px; min-width: 0; margin-right: 6px; display: flex; align-items: center; gap: 6px; overflow: hidden; white-space: nowrap; }
+.infobar .live, .infobar .live:hover { background: none; color: inherit; }
+.infobar .live { flex: 1 1 110px; min-width: 0; min-height: 24px; margin: 0 6px 0 -4px; padding: 0 4px; border-radius: 4px; font-weight: 400; text-align: left; display: flex; align-items: center; gap: 6px; overflow: hidden; white-space: nowrap; }
 .infobar .live.on .dot { width: 8px; height: 8px; border-radius: 50%; background: #eb0400; flex: none; box-shadow: 0 0 6px #eb0400; }
 .infobar .live.on b { color: var(--live-text); }
 .infobar .live .title { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
@@ -238,7 +242,7 @@ button.small, a.btn.small { padding: 3px 9px; font-size: 12px; }
 .sheet input[type=text] { width: 100%; }
 .card-head { display: flex; gap: 12px; align-items: center; padding-right: 28px; }
 .card-head img { width: 56px; height: 56px; border-radius: 50%; background: var(--ghost); flex: none; }
-.card-head .card-name { font-size: 18px; font-weight: 700; }
+.sheet .card-head .card-name { margin: 0; font-size: 18px; font-weight: 700; }
 .card-meta { font-size: 13px; color: var(--muted); margin-top: 10px; display: grid; gap: 2px; }
 .card-desc { font-size: 13px; margin-top: 8px; overflow-wrap: anywhere; }
 .card-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
@@ -375,7 +379,7 @@ button.small, a.btn.small { padding: 3px 9px; font-size: 12px; }
 .avatar-btn:hover { background: var(--accent-hover); }
 .avatar-btn img, .account-menu .who img { display: block; width: 100%; height: 100%; object-fit: cover; }
 .avatar-btn img { position: absolute; inset: 0; }
-.account-menu { position: absolute; right: 8px; top: calc(100% - 4px); z-index: 35; min-width: 230px; display: flex; flex-direction: column; padding: 4px; background: var(--raised); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 12px 30px var(--shadow); }
+.account-menu { position: absolute; right: 8px; top: calc(100% - 4px); z-index: 35; min-width: 230px; max-width: calc(100vw - 16px); max-height: calc(var(--app-height, 100dvh) - 60px); overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; padding: 4px; background: var(--raised); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 12px 30px var(--shadow); }
 .account-menu .who { display: flex; align-items: center; gap: 10px; padding: 8px 10px 10px; border-bottom: 1px solid var(--line); margin-bottom: 4px; min-width: 0; }
 .account-menu .who .pic { flex: none; width: 40px; height: 40px; border-radius: 50%; overflow: hidden; background: var(--accent); color: #fff; display: grid; place-items: center; font-weight: 700; }
 .account-menu .who .names { min-width: 0; display: flex; flex-direction: column; }
@@ -409,6 +413,8 @@ button.small, a.btn.small { padding: 3px 9px; font-size: 12px; }
 
 /* Moderator tools, whispers, discovery, subscription chip */
 .sub-chip { flex: none; font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 999px; background: var(--info-bg); color: var(--link); white-space: nowrap; }
+button.shared-pill { line-height: 16px; }
+button.shared-pill:hover { background: var(--ghost-hover); color: var(--text); }
 .shared-pill { font-size: 10px; font-weight: 700; padding: 0 5px; margin-right: 4px; border-radius: 3px; background: var(--ghost); color: var(--muted); vertical-align: 1px; white-space: nowrap; }
 .flag.suspicious { background: #6b3b00; color: #ffd9a8; }
 :root[data-theme="light"] .flag.suspicious { background: #ffe1b8; color: #6b3b00; }
@@ -498,7 +504,7 @@ button.small, a.btn.small { padding: 3px 9px; font-size: 12px; }
 .app.font-serif .chat { font-family: Georgia, "Times New Roman", serif; }
 
 /* Tab menu */
-.tab-menu { position: fixed; z-index: 40; min-width: 180px; display: flex; flex-direction: column; padding: 4px; background: var(--raised); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 8px 24px var(--shadow); }
+.tab-menu { position: fixed; z-index: 40; min-width: 180px; max-width: calc(100vw - 16px); max-height: calc(100% - 16px); overflow-y: auto; display: flex; flex-direction: column; padding: 4px; background: var(--raised); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 8px 24px var(--shadow); }
 .tab-menu button { text-align: left; padding: 8px 10px; background: none; color: var(--text); font-weight: 500; border-radius: 6px; }
 .tab-menu button:hover { background: var(--hover-strong); }
 .tab-menu button.danger { color: var(--err-text); }
@@ -584,7 +590,10 @@ button.small, a.btn.small { padding: 3px 9px; font-size: 12px; }
 /* Quick switcher */
 .switcher-backdrop { position: fixed; inset: 0; z-index: 70; background: rgba(0, 0, 0, .55); display: flex; justify-content: center; align-items: flex-start; padding: 12vh 12px 0; }
 .switcher { width: min(560px, 100%); background: var(--raised); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 20px 60px var(--shadow); overflow: hidden; }
-.switcher input { width: 100%; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; padding: 14px 16px; font-size: 16px; background: transparent; }
+.sw-head { display: flex; align-items: center; padding-right: 8px; border-bottom: 1px solid var(--line); }
+.sw-head:focus-within { border-bottom-color: var(--link); }
+.sw-head .icon-btn { flex: none; width: 32px; height: 32px; }
+.switcher input { flex: 1; min-width: 0; border: 0; border-radius: 0; padding: 14px 16px; font-size: 16px; background: transparent; }
 .switcher input:focus { outline: none; }
 .switcher-list { list-style: none; margin: 0; padding: 4px; max-height: 50vh; overflow-y: auto; }
 .sw-row { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border-radius: 8px; cursor: pointer; }
@@ -614,6 +623,7 @@ button.small, a.btn.small { padding: 3px 9px; font-size: 12px; }
   color-scheme: dark;
 }
 :root[data-theme="contrast"] :focus-visible { outline: 3px solid #ffe600; outline-offset: 2px; }
+:root[data-theme="contrast"] .switcher input:focus-visible { outline-offset: -3px; } /* (its box clips what's outside) */
 :root[data-theme="contrast"] button.ghost, :root[data-theme="contrast"] .seg button, :root[data-theme="contrast"] .tab-menu button { border: 1px solid #fff; }
 :root[data-theme="contrast"] a.link, :root[data-theme="contrast"] .hint a { text-decoration: underline; }
 :root[data-theme="contrast"] .tab.active { border-bottom-width: 4px; }

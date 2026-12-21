@@ -105,7 +105,7 @@ export function renderPage(): string {
     <nav class="tabs" id="tabs" role="tablist" aria-label="Open channels" hidden></nav>
     <div id="banners">
       <div class="banner error" id="error" role="alert" hidden></div>
-      <div class="banner error" id="expired" hidden>Your sign-in has ended. <a href="/auth/login">Sign in again</a></div>
+      <div class="banner error" id="expired" role="alert" hidden>Your sign-in has ended. <a href="/auth/login">Sign in again</a></div>
       <div class="banner info" id="reauth" hidden>Twitch needs extra permissions to read and send chat. <a href="/auth/login">Reconnect Twitch</a></div>
       <div class="banner info" id="reauth-optional" hidden><a href="/auth/login">Reconnect Twitch</a> to enable your Twitch emotes, followed channels, clipping, mod tools, whispers and more.</div>
       <div class="banner info" id="cycle-status" hidden></div>
@@ -116,7 +116,7 @@ export function renderPage(): string {
   <div class="video2" id="video2" hidden><div class="v2-bar"><span id="v2-name"></span><button type="button" class="ghost small" id="v2-close">Close</button></div><div class="v2-frame" id="v2-frame"></div></div>
   <div class="chat" id="chat" hidden>
     <div class="infobar" id="infobar" hidden>
-      <span class="live" id="live"></span>
+      <button type="button" class="live" id="live"></button>
       <span class="sub-chip" id="sub-chip" hidden></span>
       <span class="modes" id="modes"></span>
       <button class="icon-btn" id="video-btn" type="button" title="Show or hide the stream" aria-label="Show or hide the stream" aria-pressed="true">
@@ -167,7 +167,7 @@ export function renderPage(): string {
       <div class="note" id="picker-note" hidden></div>
       <div class="scroll" id="picker-list"></div>
     </div>
-    <div class="popover snippets" id="snippets" hidden></div>
+    <div class="popover snippets" id="snippets" role="group" aria-label="Quick messages" tabindex="-1" hidden></div>
     <div class="popover suggest" id="suggest" role="listbox" hidden></div>
     <form id="send-form">
       <button type="button" class="ghost" id="emote-btn" aria-label="Emotes" title="Emotes" disabled>
@@ -183,15 +183,19 @@ export function renderPage(): string {
         data-placeholder="Open a channel to chat" autocapitalize="off" autocorrect="off" spellcheck="true" enterkeyhint="send"></div>
       <button type="submit" id="send" disabled>Chat</button>
     </form>
-    <div id="slow-note" role="status" hidden></div>
+    <div id="slow-note" aria-hidden="true" hidden></div>
+    <div class="sr-only" id="slow-status" role="status"></div>
     <div id="compose-note" role="status" hidden></div>
     <div id="send-error" role="alert" hidden></div>
   </footer>
 </div>
 <button type="button" class="focus-exit" id="focus-exit" hidden>Exit focus mode</button>
+<!-- Where announce() speaks to screen readers; the dialogs have their own. -->
+<div class="sr-only said" id="said" role="status"></div>
 <div class="sheet-backdrop" id="sheet" hidden>
   <div class="sheet" role="dialog" aria-modal="true">
     <button class="icon-btn sheet-close" id="sheet-close" type="button" aria-label="Close">×</button>
+    <div class="sr-only said" role="status"></div>
     <div id="sheet-body"></div>
   </div>
 </div>
@@ -200,6 +204,7 @@ export function renderPage(): string {
   <div class="sheet wide tall" role="dialog" aria-modal="true" aria-labelledby="browse-title">
     <button class="icon-btn sheet-close" id="browse-close" type="button" aria-label="Close">×</button>
     <h2 id="browse-title"></h2>
+    <div class="sr-only said" role="status"></div>
     <div id="browse-body"></div>
   </div>
 </div>

@@ -37,6 +37,7 @@ let sending = false;
 const DEFAULT_SETTINGS = { notify: false, sound: false, rules: [], fontSize: 14, hidden: [], video: true, followRaids: true, history: null, theme: "dark", player: "embed", bitsButton: "twitch", gifs: true, nativeQuality: "auto", postClips: true, modLog: false, liveAlerts: false, streamChanges: true, syncBlocks: true, sync: true, mute: { words: [], bots: false, commands: false }, channels: {}, notes: {}, snippets: [], favEmotes: [], bookmarks: [],
   showTime: true, showBadges: true, compact: false, zebra: false, chatFont: "default",
   previews: { x: true, media: true, images: false }, announce: true,
+  singleKeys: true,
   modPresets: { timeouts: [60, 600, 3600, 86400], messageTimeout: 600, reasons: [] } };
 
 const isObj = (v) => !!v && typeof v === "object" && !Array.isArray(v);
@@ -175,7 +176,7 @@ function applySettings() {
 // - `pendingTabs` is another device's tab list and pin, waiting for the next start (tabs aren't
 //   reshuffled while you chat). Until then it is what this device sends, with your changes applied.
 // - `dataOwner` is the account the data in this browser belongs to: see claimData.
-const DEVICE_SETTINGS = ["notify", "sound", "fontSize", "theme", "player", "nativeQuality", "bitsButton", "history", "sync", "showTime", "showBadges", "compact", "zebra", "chatFont", "announce"];
+const DEVICE_SETTINGS = ["notify", "sound", "fontSize", "theme", "player", "nativeQuality", "bitsButton", "history", "sync", "showTime", "showBadges", "compact", "zebra", "chatFont", "announce", "singleKeys"];
 let syncTimer = null, syncedJson = null, localJson = null, lastPullAt = 0;
 let syncedAt = 0, changedAt = 0, pendingTabs = null;
 let syncPushing = null;  // the push in progress
@@ -434,6 +435,19 @@ function el(tag, cls, text) {
   if (cls) n.className = cls;
   if (text != null) n.textContent = text;
   return n;
+}
+
+/**
+ * Says something once to screen readers, for results that only show up on screen. It goes to a status region inside
+ * the open dialog, if there is one: a region behind it may be ignored. Emptying the region first makes the same words count again.
+ */
+let announceTimer = null;
+function announce(text) {
+  const open = ["browse-modal", "sheet"].map($).find((d) => !d.hidden);
+  const at = open ? open.querySelector(".said") : $("said");
+  clearTimeout(announceTimer);
+  for (const n of document.querySelectorAll(".said")) if (n.textContent) n.textContent = "";
+  if (text) announceTimer = setTimeout(() => { at.textContent = text; }, 60);
 }
 
 function safeGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
@@ -734,8 +748,8 @@ function buildTabEl(tab) {
   close.setAttribute("aria-label", "Close " + tab.login);
   close.addEventListener("click", (e) => { e.stopPropagation(); closeTab(tab); });
   wrap.append(btn, close);
-  // Drag a tab to reorder (mouse; on touch use the tab menu: long-press a tab).
-  wrap.draggable = true;
+  // Drag a tab to reorder (mouse only, see tools.js: on touch a long press opens the tab menu).
+  wrap.draggable = !coarse;
   wrap.addEventListener("dragstart", (e) => { e.dataTransfer.setData("text/plain", tab.login); e.dataTransfer.effectAllowed = "move"; });
   wrap.addEventListener("dragover", (e) => { e.preventDefault(); e.dataTransfer.dropEffect = "move"; });
   wrap.addEventListener("drop", (e) => {
@@ -2440,7 +2454,7 @@ function renderMessage(tab, ev, opts = {}) {
   const nm = nameNode(ev);
   nm.addEventListener("click", (e) => {
     e.stopPropagation();
-    openUserCard(tab, { id: ev.chatter_user_id, login: ev.chatter_user_login, name: ev.chatter_user_name, color: nm.style.color, badges: ev.badges || [] });
+    openUserCard(tab, { id: ev.chatter_user_id, login: ev.chatter_user_login, name: ev.chatter_user_name, color: nm.dataset.color, badges: ev.badges || [] });
   });
   li.appendChild(nm);
   const tag = userTag(ev.chatter_user_id);
@@ -2951,9 +2965,12 @@ $("emote-btn").addEventListener("click", () => ($("picker").hidden ? openPicker(
 
 // Rebuilding the grid (thousands of buttons) on every keystroke is slow on phones.
 let pickerTimer = null;
-$("emote-search").addEventListener("input", () => { clearTimeout(pickerTimer); pickerTimer = setTimeout(renderPicker, 120); });
+$("emote-search").addEventListener("input", () => {
+  clearTimeout(pickerTimer);
+  pickerTimer = setTimeout(() => { renderPicker(); if ($("picker-list").querySelector(".empty")) announce($("picker-list").textContent); }, 120);
+});
+$("picker").addEventListener("keydown", (e) => { if (e.key === "Escape") { closePicker(); (coarse ? $("emote-btn") : composer).focus(); } }); // (on a phone the message box would open the keyboard)
 $("emote-search").addEventListener("keydown", (e) => {
-  if (e.key === "Escape") { closePicker(); composer.focus(); }
   if (e.key === "Enter") {
     e.preventDefault();
     clearTimeout(pickerTimer);
@@ -4485,6 +4502,7 @@ function renderInfo() {
   const st = tab.stream;
   if (st) {
     live.className = "live on";
+    live.setAttribute("aria-label", "Channel info: live, " + st.viewer_count.toLocaleString() + " viewer" + (st.viewer_count === 1 ? "" : "s") + ", for " + since(st.started_at) + ", " + (st.game_name ? st.game_name + ", " : "") + st.title);
     const title = el("span", "title");
     title.appendChild(el("span", "title-text", (st.game_name ? st.game_name + " · " : "") + st.title));
     live.append(el("span", "dot"), el("b", null, compactCount(st.viewer_count)), el("span", "uptime", uptimeLabel(st.started_at)), title);
@@ -4492,6 +4510,7 @@ function renderInfo() {
   } else {
     live.className = "live";
     live.textContent = "Offline";
+    live.setAttribute("aria-label", "Channel info: offline");
     live.title = "";
   }
   $("modes").replaceChildren(...modeLabels(tab.settings).map((l) => el("span", "chip", l)));
@@ -4663,6 +4682,7 @@ async function loadBrowse(reset) {
   }
   b.loading = false;
   renderBrowse();
+  if (!b.player) announce(b.error || (b.items.length ? b.items.length + " listed" : $("browse-body").querySelector(".browse-list").textContent));
   // The button that was pressed is gone: carry on from the first new item.
   if (fromButton && !b.player && b.items[had] && document.activeElement === document.body) b.view.cards.get(b.items[had]).querySelector("button")?.focus({ preventScroll: true });
 }
@@ -4694,6 +4714,7 @@ async function shareItem(item, button) {
   let said;
   try { await navigator.clipboard.writeText(item.url); said = "Copied!"; } catch { said = "Couldn't copy"; }
   button.textContent = said;
+  announce(said);
   clearTimeout(button.labelTimer);
   button.labelTimer = setTimeout(() => { button.textContent = label; }, TEST_TIMING.sayMs || 1500);
 }
@@ -4735,6 +4756,13 @@ function browseCard(b, item) {
   share.setAttribute("aria-label", "Share " + (item.title || "this"));
   row.append(card, share);
   return row;
+}
+
+/** A control with its label before it. */
+function labelled(text, control, id) {
+  const l = el("label", null, text);
+  l.htmlFor = control.id = id;
+  return [l, control];
 }
 
 function dropdown(options, value, onChange) {
@@ -4869,9 +4897,9 @@ function renderBrowse() {
       if (b.mode === "schedule") {
         filter.append("Upcoming streams, in your time zone");
       } else if (b.mode === "clips") {
-        filter.append("Most viewed from", dropdown(CLIP_PERIODS, b.period, (p) => { b.period = p; loadBrowse(true); }));
+        filter.append(...labelled("Most viewed from", dropdown(CLIP_PERIODS, b.period, (p) => { b.period = p; loadBrowse(true); }), "browse-period"));
       } else {
-        filter.append("Sort", dropdown([["time", "Newest"], ["views", "Most viewed"]], b.sort, (o) => { b.sort = o; loadBrowse(true); }));
+        filter.append(...labelled("Sort", dropdown([["time", "Newest"], ["views", "Most viewed"]], b.sort, (o) => { b.sort = o; loadBrowse(true); }), "browse-sort"));
       }
     }
   }
@@ -4909,7 +4937,7 @@ async function createClip(tab, seconds, title) {
   if (clipping) return;
   title = title || defaultClipTitle(tab);
   clipping = true;
-  const state = (s, text) => { clipProgress = { tab, state: s, text }; renderBrowse(); };
+  const state = (s, text) => { clipProgress = { tab, state: s, text }; renderBrowse(); if (browse && browse.tab === tab) announce(text); };
   state("creating", "Creating a " + seconds + "-second clip…");
   const r = await api("/api/clips/create", { broadcaster_id: tab.broadcaster.id, duration: seconds, title: title || undefined });
   if (!r.ok) {
@@ -5055,9 +5083,19 @@ $("search-older").addEventListener("click", async () => {
   updateSearchOlder();
   countMatches();
 });
-$("search").addEventListener("input", () => { filterText = $("search").value.trim(); applyFilter(); });
+let searchSaidTimer = null;
+$("search").addEventListener("input", () => {
+  filterText = $("search").value.trim();
+  applyFilter();
+  clearTimeout(searchSaidTimer); // (said once you pause)
+  searchSaidTimer = setTimeout(() => { if (filterText) announce($("search-count").textContent); }, 700);
+});
 $("search").addEventListener("keydown", (e) => { if (e.key === "Escape") $("search-close").click(); });
-$("search-close").addEventListener("click", () => { $("search").value = ""; filterText = ""; applyFilter(); show("searchbar", false); });
+$("search-close").addEventListener("click", () => {
+  const inside = $("searchbar").contains(document.activeElement);
+  $("search").value = ""; filterText = ""; applyFilter(); show("searchbar", false);
+  if (inside) $("search-btn").focus();
+});
 
 // ---------- sheet (user cards, settings) ----------
 
@@ -5101,9 +5139,11 @@ $("sheet-close").addEventListener("click", closeSheet);
 $("sheet").addEventListener("click", (e) => { if (e.target === $("sheet")) closeSheet(); });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("sheet").hidden) closeSheet(); });
 
-function btn(label, onClick, cls) {
+/** `name` is what a screen reader says where the label alone doesn't tell (which "Remove"?). Start it with the label: people who speak to their device say what they see. */
+function btn(label, onClick, cls, name) {
   const b = el("button", cls || "ghost", label);
   b.type = "button";
+  if (name) b.setAttribute("aria-label", name);
   b.addEventListener("click", onClick);
   return b;
 }
@@ -5192,8 +5232,8 @@ async function openUserCard(tab, u) {
   const avatar = document.createElement("img");
   avatar.alt = "";
   const names = el("div");
-  const nm = el("div", "card-name", u.name);
-  nm.style.color = u.color || "";
+  const nm = el("h2", "card-name name", u.name); // (the heading names the dialog)
+  if (u.color) paintName(nm, u.color);
   names.append(nm, el("div", "hint", "@" + (u.login || u.name.toLowerCase())));
   head.append(avatar, names);
 
@@ -5649,7 +5689,7 @@ function openSettings(wantGroup) {
       desc.appendChild(el("div", null, r.phrase ? "“" + r.phrase + "”" : "Every message"));
       desc.appendChild(el("div", "hint", r.user ? "only from @" + normLogin(r.user) : "from anyone"));
       const line = el("div", "row");
-      line.append(desc, btn("Remove", () => { dropFirst(settings.rules, (x) => x.phrase === r.phrase && x.user === r.user); saveSettings(); renderRules(); }, "ghost small"));
+      line.append(desc, btn("Remove", () => { dropFirst(settings.rules, (x) => x.phrase === r.phrase && x.user === r.user); saveSettings(); renderRules(); }, "ghost small", "Remove rule: " + [r.phrase ? "“" + r.phrase + "”" : "every message", r.user ? "from " + normLogin(r.user) : ""].filter(Boolean).join(" ")));
       rulesList.appendChild(line);
     });
   };
@@ -5657,9 +5697,11 @@ function openSettings(wantGroup) {
   const phraseIn = document.createElement("input");
   phraseIn.type = "text";
   phraseIn.placeholder = "Word or phrase (optional if you pick a user)";
+  phraseIn.setAttribute("aria-label", "Word or phrase to highlight");
   const userIn = document.createElement("input");
   userIn.type = "text";
   userIn.placeholder = "From user (optional), e.g. somestreamer";
+  userIn.setAttribute("aria-label", "Only from this user (optional)");
   userIn.autocapitalize = "off";
   const addRule = el("div", "rule-form");
   const addBtn = btn("Add rule", () => {
@@ -5682,7 +5724,7 @@ function openSettings(wantGroup) {
       const line = el("div", "row");
       const desc = el("div", "row-text");
       desc.appendChild(el("div", null, w));
-      line.append(desc, btn("Remove", () => { dropFirst(settings.mute.words, (x) => x === w); saveSettings(); renderMute(); }, "ghost small"));
+      line.append(desc, btn("Remove", () => { dropFirst(settings.mute.words, (x) => x === w); saveSettings(); renderMute(); }, "ghost small", "Remove “" + w + "”"));
       muteList.appendChild(line);
     });
   };
@@ -5690,13 +5732,14 @@ function openSettings(wantGroup) {
   const muteIn = document.createElement("input");
   muteIn.type = "text";
   muteIn.placeholder = "Word, phrase or /pattern/";
+  muteIn.setAttribute("aria-label", "Word, phrase or /pattern/ to mute");
   muteIn.autocapitalize = "off";
   const muteErr = el("div", "hint");
   const addMute = el("div", "rule-form");
   const addMuteBtn = btn("Mute", () => {
     const w = muteIn.value.trim();
     if (!w) { muteIn.focus(); return; }
-    if (!muteMatcher(w)) { muteErr.textContent = "That isn't a valid pattern."; return; }
+    if (!muteMatcher(w)) { announce(muteErr.textContent = "That isn't a valid pattern."); return; }
     muteErr.textContent = "";
     if (!settings.mute.words.includes(w)) settings.mute.words.push(w);
     saveSettings();
@@ -5757,32 +5800,34 @@ function openSettings(wantGroup) {
     const lenIn = document.createElement("input");
     lenIn.type = "text";
     lenIn.placeholder = "Add a length: 30s, 5m, 2h, 1d, 2w";
+    lenIn.setAttribute("aria-label", "Timeout length to add, like 30s, 5m, 2h, 1d or 2w");
     lenIn.autocapitalize = "off";
     const lenErr = el("div", "hint");
     const addLen = btn("Add", () => {
       const secs = parseDuration(lenIn.value.trim());
-      if (!secs || secs < 1 || secs > MAX_TIMEOUT) { lenErr.textContent = "Use a length between 1 second and 2 weeks, like 30s, 5m, 2h, 1d or 2w."; return; }
-      if (p.timeouts.length >= 8) { lenErr.textContent = "Eight is the most."; return; }
+      if (!secs || secs < 1 || secs > MAX_TIMEOUT) { announce(lenErr.textContent = "Use a length between 1 second and 2 weeks, like 30s, 5m, 2h, 1d or 2w."); return; }
+      if (p.timeouts.length >= 8) { announce(lenErr.textContent = "Eight is the most."); return; }
       if (!p.timeouts.includes(secs)) savePresets({ timeouts: [...p.timeouts, secs].sort((a, b) => a - b) });
-      else lenErr.textContent = fmtTimeoutLength(secs) + " is already there.";
-    }, "small");
+      else announce(lenErr.textContent = fmtTimeoutLength(secs) + " is already there.");
+    }, "small", "Add timeout length");
     lenIn.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); addLen.click(); } });
     const lenForm = el("div", "rule-form");
     lenForm.append(lenIn, addLen);
     const reasons = el("div", "rules");
     for (const [i, r] of p.reasons.entries()) {
       const line = el("div", "row");
-      line.append(el("div", "row-text", r), btn("Remove", () => savePresets({ reasons: p.reasons.filter((_, j) => j !== i) }), "ghost small"));
+      line.append(el("div", "row-text", r), btn("Remove", () => savePresets({ reasons: p.reasons.filter((_, j) => j !== i) }), "ghost small", "Remove reason “" + r + "”"));
       reasons.appendChild(line);
     }
     const reasonIn = document.createElement("input");
     reasonIn.type = "text";
     reasonIn.maxLength = 100;
     reasonIn.placeholder = "Add a reason, e.g. Spam";
+    reasonIn.setAttribute("aria-label", "Reason to add");
     const addReason = btn("Add", () => {
       const r = reasonIn.value.trim();
       if (r && p.reasons.length < 12 && !p.reasons.includes(r)) savePresets({ reasons: [...p.reasons, r] });
-    }, "small");
+    }, "small", "Add reason");
     reasonIn.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); addReason.click(); } });
     presetsBox.append(
       el("div", "hint", "The timeout buttons on a user card (up to eight lengths; tap × to remove one)."), chips,
@@ -5801,7 +5846,7 @@ function openSettings(wantGroup) {
     hiddenList.replaceChildren();
     if (!settings.hidden.length) { hiddenList.appendChild(el("div", "hint", "Nobody. Tap a name in chat to ignore someone.")); return; }
     for (const h of settings.hidden) {
-      hiddenList.appendChild(row(h.name, btn("Unignore", () => { setHidden(h, false); renderHidden(); })));
+      hiddenList.appendChild(row(h.name, btn("Unignore", () => { setHidden(h, false); renderHidden(); }, null, "Unignore " + h.name)));
     }
   };
   renderHidden();
@@ -5910,6 +5955,8 @@ function openSettings(wantGroup) {
     item("Chat text size", seg),
     item("Screen readers", row("Announce new chat messages", checkbox(settings.announce !== false, (c) => { settings.announce = c.checked; saveSettings(); }),
       "Chat is a live region, so a screen reader reads new messages as they arrive. Turn this off to read the chat yourself (this choice is saved per device).")),
+    item("Keyboard", row("Single-key shortcuts", checkbox(settings.singleKeys !== false, (c) => { settings.singleKeys = c.checked; saveSettings(); }),
+      "/ jumps to the message box and ? lists the shortcuts while you're not typing. Turn this off if speech input or stray key presses set them off (this choice is saved per device).")),
     item("Chat layout",
       row("Compact", checkbox(!!settings.compact, (c) => { settings.compact = c.checked; saveSettings(); }), "Tighter spacing between messages."),
       row("Alternate row shading", checkbox(!!settings.zebra, (c) => { settings.zebra = c.checked; saveSettings(); }), "Every other line gets a faint background, which helps on fast chats."),

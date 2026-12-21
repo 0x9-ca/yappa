@@ -2834,6 +2834,9 @@ check("history marks messages deleted before they were loaded", await page.evalu
   const typingMac = [await press({ key: "ArrowLeft", code: "ArrowLeft" }), await press({ key: "å", code: "KeyA" }), await press({ key: "∑", code: "KeyW" }), await press({ key: "[", code: "Digit1" }), await press({ key: "¡", code: "Digit1", ctrlKey: true })];
   check("on a Mac, Option with arrows and letters is left alone while you're typing", typingMac.every((l) => l === second1) && await page.evaluate(() => document.getElementById("sheet").hidden && window.__closed.length === 0), JSON.stringify(typingMac));
   await page.evaluate(() => { activate([...tabs.values()][1]); composer.focus(); });
+  const money = [];
+  for (const key of ["€", "£", "¥", "¢"]) money.push(await press({ key, code: "Digit1" }));
+  check("...and so are the currency signs some layouts have on Option+digit", money.every((l) => l === second1), JSON.stringify(money));
   check("Option+1 goes to the first tab though its key is a symbol", (await press({ key: "¡", code: "Digit1" })) === first1);
   await page.evaluate(() => { composer.setText(""); document.activeElement.blur(); });
   const right = await press({ key: "ArrowRight", code: "ArrowRight" });

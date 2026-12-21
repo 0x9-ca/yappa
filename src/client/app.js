@@ -661,13 +661,13 @@ $("join-form").addEventListener("submit", () => closeFollowList());
 
 // Keyboard: Alt+1..9 switches tabs, Ctrl+W-like close isn't available in browsers, so Alt+W closes.
 // On a Mac, Option+1 is "¡" and Option+W is "∑", so the physical key counts too, unless that would eat something
-// being typed: several layouts have [ ] | { } on Option+digit. (Ctrl+Alt is AltGr, which types characters as well.)
+// being typed: several layouts have [ ] | { } or a currency sign (€ on a British Mac) on Option+digit. (Ctrl+Alt is AltGr, which types characters as well.)
 const onMac = () => /^(Mac|iP)/.test(navigator.platform || "");
 document.addEventListener("keydown", (e) => {
   if (!e.altKey || e.ctrlKey) return;
   const typing = !!(e.target.closest && e.target.closest("input, textarea, [contenteditable='true']"));
   const byCode = (/^Digit([1-9])$/.exec(e.code) || [])[1];
-  const digit = /^[1-9]$/.test(e.key) ? e.key : byCode && !(typing && /^[!-~]$/.test(e.key)) ? byCode : null;
+  const digit = /^[1-9]$/.test(e.key) ? e.key : byCode && !(typing && /^[!-~€£¥¢]$/.test(e.key)) ? byCode : null;
   if (digit) {
     const t = [...tabs.values()][Number(digit) - 1];
     if (t) { activate(t); e.preventDefault(); }

@@ -2320,6 +2320,39 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await p.click('.sys:has-text("messages you missed") button');
   check("...and Retry fills it", await has("missed at last") && await has("Caught up on 1 missed message.") && await p.evaluate(() => active.gapFrom === null && !active.list.querySelector(".sys.err")));
 
+  // ---- lost before anything was said, then lost again; a shared chat's message missed in two channels ----
+  hist.c1 = hist.c2 = () => [];
+  await open(["c1", "c2"]);
+  await joined(2);
+  await ps.at(-1).close();
+  await has("Reconnected to #C1");
+  await joined(2);
+  live("z1", "Someone", "2", "first words");
+  live("z2", "Someone", "2", "first words there", {}, ids.c2);
+  live("z3-copy", "Friend", "4", "@testuser seen live", { fragments: [{ type: "mention", text: "@testuser", mention: { user_id: "111" } }], source_message_id: "z3", source_broadcaster_user_id: ids.c1 }, ids.c2);
+  await has("first words");
+  await p.waitForSelector('li[data-id="z3-copy"]', { state: "attached" });
+  const quiet = await p.evaluate(() => Math.max(...[...tabs.values()].map((t) => t.lastTs)));
+  await sleep(350); // (the missed ones are a millisecond apart)
+  hist.c1 = (q) => {
+    let all = [line("z1", "Someone", "2", "first words", quiet - 5), line("z3", "Friend", "4", "@testuser seen live", quiet + 1, ";source-id=z3;source-room-id=9001"),
+      line("z4", "Friend", "4", "@testuser missed in both", quiet + 2, ";source-id=z4;source-room-id=9001"),
+      ...Array.from({ length: 248 }, (_, i) => line("y" + i, "Busy", "20", "missed line " + i, quiet + 3 + i))];
+    const at = (l) => Number(/rm-received-ts=(\d+)/.exec(l)[1]);
+    if (q.get("after")) all = all.filter((l) => at(l) > Number(q.get("after")));
+    if (q.get("before")) all = all.filter((l) => at(l) < Number(q.get("before")));
+    return all.slice(-100);
+  };
+  hist.c2 = (q) => (q.get("after") ? [line("z4-copy", "Friend", "4", "@testuser missed in both", quiet + 2, ";source-id=z4;source-room-id=9001")] : []);
+  await ps.at(-1).close();
+  check("a connection lost before anything was said doesn't stop later gaps from being filled", await has("Caught up on 250 missed messages.") && await p.evaluate(() => active.gapFrom === null && !active.list.querySelector(".historical")), (await text()).slice(-200));
+  await p.waitForSelector('li[data-id="z4-copy"]', { state: "attached", timeout: 3000 }).catch(() => {});
+  await p.keyboard.press("Alt+m");
+  const once = await p.$$eval("#sheet .mention-row .mr-text", (r) => r.map((x) => x.textContent));
+  check("a shared chat's mention is listed once, whether missed in both channels or seen live in one", once.join("|") === "@testuser missed in both|@testuser seen live" && await p.evaluate(() => !!tabs.get("c2").list.querySelector('[data-id="z4-copy"]')), once.join("|"));
+  await p.keyboard.press("Escape");
+  check("...and a channel's own messages from history aren't marked as from elsewhere", await p.evaluate(() => !active.list.querySelector(".shared-pill")));
+
   // ---- Twitch moving the session ----
   hist.c1 = () => [];
   await open(["c1", "c2"]);

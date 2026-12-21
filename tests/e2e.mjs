@@ -216,6 +216,7 @@ await ctx.route("**/*", async (route) => {
     if (u.pathname === "/api/preview/x") {
       const id = u.searchParams.get("id");
       log.xPreviews = [...(log.xPreviews || []), id];
+      if (previewDelay) { previewsPeak = Math.max(previewsPeak, ++previewsNow); await sleep(previewDelay); previewsNow--; }
       const author = { name: "Some One", handle: "someone", avatar: "https://pbs.twimg.com/profile_images/1/a.jpg", verified: true };
       const base = { id, url: "https://x.com/someone/status/" + id, text: "hello from X, a post worth a card", createdAt: "2026-10-01T12:00:00.000Z", author, replies: 12, retweets: 340, likes: 1234, views: null, media: null, sensitive: false, moreMedia: 0 };
       if (id === "8001") return j({ ok: true, card: { ...base, media: { kind: "photo", url: "https://pbs.twimg.com/media/photo.jpg", width: 600, height: 340 }, moreMedia: 1 } });
@@ -759,6 +760,11 @@ await page.evaluate(() => composer.setText(""));
   await page.evaluate(() => { settings.syncBlocks = false; saveSettings(); toolsReloadBlocks(); });
   await settle(200);
   check("unless you turn that off", await page.$eval('li[data-id="blockedmsg"]', (l) => !l.classList.contains("ignored")));
+  await page.evaluate(() => document.querySelector('li[data-id="blockedmsg"] .name').click());
+  await page.waitForSelector("#sheet .card-actions");
+  const offCard = await page.$$eval("#sheet .card-actions button", (b) => b.map((x) => x.textContent));
+  check("with the block list setting off, someone you blocked is still offered Unblock", offCard.includes("Unblock") && !offCard.includes("Block"), JSON.stringify(offCard));
+  await page.keyboard.press("Escape");
   await page.evaluate(() => { settings.syncBlocks = true; saveSettings(); toolsReloadBlocks(); });
   await settle(200);
 
@@ -838,7 +844,64 @@ await page.evaluate(() => composer.setText(""));
   await page.click('.tools button:has-text("Send")');
   await page.waitForSelector(".whisper-msg.mine");
   check("replying sends the whisper and shows it", log.tools.some((x) => x === 'POST /api/whisper {"user_id":"7010","message":"sure, what\'s up"}') && (await page.textContent(".whisper-msg.mine")) === "sure, what's up");
+  const whisper = (id, uid, name, text) => sockets[0].send(msg("notification", { subscription: { type: "user.whisper.message" }, event: { from_user_id: uid, from_user_login: name.toLowerCase(), from_user_name: name, to_user_id: "111", whisper_id: id, whisper: { text } } }));
+  const whisperBox = () => page.evaluate(() => { const i = document.querySelector(".tools input[type=text]"); return { value: i.value, focused: document.activeElement === i, log: document.querySelector(".whisper-log").textContent }; });
+  await page.focus(".tools input[type=text]");
+  await page.keyboard.type("half a re");
+  whisper("w2", "7010", "Whisperer", "still there?");
+  await page.waitForFunction(() => document.querySelector(".whisper-log").textContent.includes("still there?"));
+  await page.keyboard.type("ply");
+  let wb = await whisperBox();
+  check("a whisper arriving while you type joins the thread without taking the reply box away", wb.focused && wb.value === "half a reply", JSON.stringify(wb));
+  whisper("w3", "7011", "Otherone", "hi, someone else");
+  await page.waitForSelector("#profile-btn.has-whisper");
+  await page.click('.tools button:has-text("All whispers")');
+  await page.click('.tool-thread:has-text("Otherone")');
+  wb = await whisperBox();
+  check("a reply half-written to one person isn't carried into another's thread", wb.value === "" && /someone else/.test(wb.log), JSON.stringify(wb));
+  await page.click('.tools button:has-text("All whispers")');
+  await page.click('.tool-thread:has-text("Whisperer")');
+  check("...and is still there when you go back", (await whisperBox()).value === "half a reply");
+  let letWhisper;
+  const whisperGate = new Promise((ok) => { letWhisper = ok; });
+  toolHook = async (u) => { if (u.pathname === "/api/whisper") await whisperGate; };
+  const whispersSent = () => log.tools.filter((x) => x.startsWith("POST /api/whisper ")).length;
+  const sent0 = whispersSent();
+  await page.focus(".tools input[type=text]");
+  await page.click('.tools button:has-text("Send")');
+  whisper("w4", "7010", "Whisperer", "hello?");
+  await page.waitForFunction(() => document.querySelector(".whisper-log").textContent.includes("hello?"));
+  await page.keyboard.press("Enter");
+  const midSend = await page.$eval('.tools button:has-text("Send")', (b) => b.disabled);
+  letWhisper();
+  await page.waitForFunction(() => [...document.querySelectorAll(".whisper-msg.mine")].some((x) => x.textContent === "half a reply"));
+  toolHook = null;
+  wb = await whisperBox();
+  check("a whisper can't be sent twice while it's on its way; then the box is empty and keeps the focus", midSend && whispersSent() === sent0 + 1 && wb.value === "" && wb.focused, JSON.stringify([midSend, whispersSent() - sent0, wb]));
   await page.keyboard.press("Escape");
+  // System notifications follow the Notifications setting.
+  await page.evaluate(() => {
+    window.__notes = [];
+    window.__realNotification = window.Notification;
+    window.Notification = class { constructor(t) { __notes.push(t); } static permission = "granted"; };
+    window.__realShow = ServiceWorkerRegistration.prototype.showNotification;
+    ServiceWorkerRegistration.prototype.showNotification = async (t) => { __notes.push(t); };
+  });
+  const unbanAsk = (id) => sockets[0].send(msg("notification", { subscription: { type: "channel.unban_request.create" }, event: { id, broadcaster_user_id: "999", user_id: "7030", user_login: "asker", user_name: "Asker", text: "please", created_at: new Date().toISOString() } }));
+  await page.evaluate(() => { activate(tabs.get("otherchan")); settings.notify = false; });
+  whisper("w5", "7011", "Otherone", "quietly"); unbanAsk("n1");
+  await settle(300);
+  const quiet = await page.evaluate(() => __notes.splice(0));
+  await page.evaluate(() => { settings.notify = true; });
+  whisper("w6", "7011", "Otherone", "loudly"); unbanAsk("n2");
+  await settle(300);
+  const loud = await page.evaluate(() => __notes.splice(0));
+  await page.evaluate(() => { settings.channels.yappa = { notify: "off" }; });
+  unbanAsk("n3");
+  await settle(300);
+  const chanOff = await page.evaluate(() => __notes.splice(0));
+  check("whispers and unban requests only notify with Notifications on (and the channel not set to Never)", quiet.length === 0 && loud.join() === "Whisper from Otherone,Unban request in #Yappa" && chanOff.length === 0, JSON.stringify([quiet, loud, chanOff]));
+  await page.evaluate(() => { window.Notification = window.__realNotification; ServiceWorkerRegistration.prototype.showNotification = window.__realShow; delete settings.channels.yappa; settings.notify = false; saveSettings(); const t = tabs.get("yappa"); t.unbanIds = new Set(); t.unbanCount = 0; activate(t); });
 
   // Go-live alerts and stream changes
   await page.evaluate(() => { settings.liveAlerts = true; saveSettings(); toolsLiveSettingChanged(); });
@@ -869,17 +932,31 @@ await page.evaluate(() => composer.setText(""));
   check("Discover starts with the top live streams", (await page.textContent(".discover")).includes("Top live streams") && (await page.textContent(".disc-row")).includes("TopStreamer") && (await page.textContent(".disc-row")).includes("45k watching"));
   await page.screenshot({ path: dir + "/t71-discover.png" });
   await shot("discover");
+  await page.focus(".discover input");
+  await page.keyboard.type("mi");
+  await page.waitForSelector(".discover .disc-row:has-text(\"Findable\")");
+  await page.keyboard.type("ne");
+  const typed = await page.evaluate(() => { const i = document.querySelector(".discover input"); return [i.value, document.activeElement === i]; });
+  check("results arriving while you type leave the search box (and the phone keyboard) alone", typed[0] === "mine" && typed[1], JSON.stringify(typed));
   await page.fill(".discover input", "mine");
   await page.waitForSelector(".discover .disc-row:has-text(\"Findable\")");
   check("typing searches channels (live first) and offers matching categories", (await page.$$eval(".discover .disc-row b", (b) => b.map((x) => x.textContent))).join() === "Findable,Sleepy (offline)" && (await page.$$eval(".discover .browse-tabs button", (b) => b.map((x) => x.textContent))).includes("Minecraft"));
   await page.click('.discover .browse-tabs button:has-text("Minecraft")');
   await page.waitForSelector('.discover:has-text("Live in Minecraft")');
   check("choosing a category lists its live streams", log.discover.at(-1) === "/api/discover/top?game_id=27471" && (await page.textContent(".disc-row")).includes("Minecraft run"));
+  check("...and empties the search box", (await page.inputValue(".discover input")) === "");
   await page.click('.discover .disc-row button:has-text("Open")');
   await page.waitForFunction(() => location.hash === "#topstreamer");
   check("Open opens the channel in a tab", true);
   await page.evaluate(() => closeTab(tabs.get("topstreamer")));
   await page.evaluate(() => activate(tabs.get("yappa")));
+  await page.click("#profile-btn");
+  await page.click('#account-menu button:has-text("Discover streams")');
+  await page.waitForSelector(".discover .disc-row");
+  await page.fill(".discover input", "ab");
+  await page.click("#sheet-close");
+  await sleep(500); // (the search waits 350ms after the last key)
+  check("closing Discover right after typing keeps it closed", await page.$eval("#sheet", (n) => n.hidden));
   // The channel box also searches Twitch.
   await page.fill("#channel", "");
   await page.type("#channel", "find");
@@ -2672,6 +2749,14 @@ check("history marks messages deleted before they were loaded", await page.evalu
   cur().send(chat(bidNow, "cmb2", "Livetalk", "9302", "and in the other channel"));
   await page.waitForFunction(() => document.querySelector("#sheet .combined").textContent.includes("and in the other channel"));
   check("new messages from every channel arrive live, without action buttons", await page.evaluate(() => !document.querySelector("#sheet .combined .actions")));
+  cur().send(chat(otherId, "cmb3", "Livetalk", "9303", "see https://example.com/page"));
+  await page.waitForSelector('#sheet .combined li[data-id="cmb3"] a.link');
+  cur().send(msg("notification", { subscription: { type: "channel.chat.message_delete" }, event: { broadcaster_user_id: otherId, message_id: "cmb1" } }));
+  cur().send(msg("notification", { subscription: { type: "channel.chat.clear_user_messages" }, event: { broadcaster_user_id: otherId, target_user_id: "9301", target_user_name: "Early" } }));
+  await page.waitForFunction(() => document.querySelector('.messages:not(.combined) li[data-id="cmb0"].deleted'));
+  check("messages removed by a moderator are marked in the feed too", await page.evaluate(() => ["cmb0", "cmb1"].every((id) => document.querySelector('#sheet .combined li[data-id="' + id + '"] .flag.deleted')) && !document.querySelector('#sheet .combined li[data-id="cmb2"].deleted')));
+  await page.evaluate(() => { document.addEventListener("click", (e) => e.preventDefault(), { once: true, capture: true }); document.querySelector('#sheet .combined li[data-id="cmb3"] a.link').click(); });
+  check("a link in the feed only opens the link", await page.$eval("#sheet", (n) => !n.hidden));
   await shot("combined-feed");
   await page.evaluate((n) => { [...document.querySelectorAll("#sheet .combined li")].find((li) => li.dataset.channel === n).click(); }, other);
   check("tapping a line opens that channel", (await page.evaluate(() => active.login)) === other && await page.$eval("#sheet", (s) => s.hidden));
@@ -2712,10 +2797,14 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await page.evaluate(() => activate(tabs.get("yappa")));
 
   // ---- export ----
+  cur().send(chat("999", "exp1", "Emoter", "9310", "hello Kappa catJAM", { fragments: [{ type: "text", text: "hello " }, { type: "emote", text: "Kappa", emote: { id: "25" } }, { type: "text", text: " catJAM" }] }));
+  cur().send(chat("999", "exp2", "Emoter", "9310", "[Cat GIF by Someone]", { fragments: [{ type: "gif", text: "[Cat GIF by Someone]", gif: { url: "https://media.giphy.com/cat.gif" } }] }));
+  await page.waitForSelector('li[data-id="exp2"]', { state: "attached" });
   await page.click("#profile-btn");
   const [dl] = await Promise.all([page.waitForEvent("download"), page.click('#account-menu button:has-text("Save this chat (text)")')]);
   const dlText = readFileSync(await dl.path(), "utf8");
   check("Save this chat (text) downloads the visible messages", /^yappa-chat-.*\.txt$/i.test(dl.suggestedFilename()) && /SomeoneElse: a perfectly fine message/.test(dlText) && !/Nightbot/.test(dlText), dl.suggestedFilename() + " " + dlText.slice(0, 120));
+  check("emotes are saved by name and GIFs as their link", dlText.includes("Emoter: hello Kappa catJAM\n") && dlText.includes("Emoter: https://media.giphy.com/cat.gif\n"), dlText.slice(-300));
   await page.click("#profile-btn");
   const [dl2] = await Promise.all([page.waitForEvent("download"), page.click('#account-menu button:has-text("Save this chat (JSON)")')]);
   const parsed = JSON.parse(readFileSync(await dl2.path(), "utf8"));
@@ -2737,6 +2826,20 @@ check("history marks messages deleted before they were loaded", await page.evalu
   check("Alt+V toggles the video", (await page.evaluate(() => settings.video)) === !vid);
   await page.keyboard.press("Alt+v");
   await page.evaluate(() => document.activeElement && document.activeElement.blur());
+  // On a Mac, Option moves the caret and types symbols (e.key is then the symbol).
+  await page.evaluate(() => { Object.defineProperty(navigator, "platform", { configurable: true, get: () => "MacIntel" }); window.__closed = []; window.__closeTab = closeTab; window.closeTab = (t) => window.__closed.push(t.login); });
+  const press = (init) => page.evaluate((i) => { (document.activeElement || document.body).dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, altKey: true, ...i })); return active.login; }, init);
+  const second1 = await page.evaluate(() => [...tabs.keys()][1]), first1 = await page.evaluate(() => [...tabs.keys()][0]);
+  await page.evaluate(() => { activate([...tabs.values()][1]); composer.setText("half a thought"); composer.focus(); });
+  const typingMac = [await press({ key: "ArrowLeft", code: "ArrowLeft" }), await press({ key: "å", code: "KeyA" }), await press({ key: "∑", code: "KeyW" }), await press({ key: "[", code: "Digit1" }), await press({ key: "¡", code: "Digit1", ctrlKey: true })];
+  check("on a Mac, Option with arrows and letters is left alone while you're typing", typingMac.every((l) => l === second1) && await page.evaluate(() => document.getElementById("sheet").hidden && window.__closed.length === 0), JSON.stringify(typingMac));
+  await page.evaluate(() => { activate([...tabs.values()][1]); composer.focus(); });
+  check("Option+1 goes to the first tab though its key is a symbol", (await press({ key: "¡", code: "Digit1" })) === first1);
+  await page.evaluate(() => { composer.setText(""); document.activeElement.blur(); });
+  const right = await press({ key: "ArrowRight", code: "ArrowRight" });
+  await press({ key: "∑", code: "KeyW" });
+  check("outside a text box Option+arrows switch tabs and Option+W closes one", right === second1 && (await page.evaluate(() => window.__closed.join())) === second1, right);
+  await page.evaluate((n) => { delete navigator.platform; window.closeTab = window.__closeTab; activate(tabs.get(n)); }, a0);
   await page.keyboard.press("/");
   check("/ jumps to the message box", await page.evaluate(() => document.activeElement === document.getElementById("message")));
   syncMockOff = true;
@@ -2784,6 +2887,31 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await page.waitForSelector('li[data-id="cm2"]', { state: "attached" });
   check("it hides there and nowhere else", await page.evaluate(() => document.querySelector('li[data-id="cm1"]').classList.contains("ignored") && !document.querySelector('li[data-id="cm2"]').classList.contains("ignored")));
   await page.evaluate((n) => { delete settings.channels[n]; saveSettings(); }, first);
+
+  // "Always" needs the browser's permission, which doesn't sync with the setting.
+  await page.evaluate((n) => {
+    window.__asked = 0; window.__realNotification = window.Notification;
+    window.Notification = class { static permission = "default"; static async requestPermission() { window.__asked++; return (this.permission = window.__answer); } };
+    window.__answer = "denied";
+    activate(tabs.get(n));
+  }, first);
+  const openChan = async () => { await page.click("#profile-btn"); await page.click('#account-menu button:has-text("Settings for #")'); await page.waitForSelector("#sheet [data-chansettings]"); };
+  const permNotes = () => page.$$eval("#sheet .perm-note", (n) => n.filter((x) => !x.hidden).map((x) => x.textContent));
+  await openChan();
+  const notes00 = await permNotes();
+  await page.selectOption("#sheet select >> nth=0", "on");
+  await settle(150);
+  const asked1 = await page.evaluate(() => window.__asked), notes01 = await permNotes();
+  check("setting a channel's notifications to Always asks the browser, and says so if they stay blocked", notes00.length === 0 && asked1 === 1 && notes01.length === 1 && /blocked in your browser/.test(notes01[0]), JSON.stringify([notes00, asked1, notes01]));
+  await page.keyboard.press("Escape");
+  await page.evaluate((n) => { Notification.permission = "default"; window.__answer = "granted"; settings.channels[n] = { live: "on" }; }, first);
+  await openChan();
+  const notes02 = await permNotes();
+  await page.click('#sheet button:has-text("Allow notifications")');
+  await settle(150);
+  check("an Always that came from another device offers to allow notifications here", notes02.length === 1 && /hasn't been allowed/.test(notes02[0]) && (await page.evaluate(() => window.__asked)) === 2 && (await permNotes()).length === 0, JSON.stringify(notes02));
+  await page.keyboard.press("Escape");
+  await page.evaluate((n) => { window.Notification = window.__realNotification; delete settings.channels[n]; saveSettings(); }, first);
 
   // go-live alerts per channel
   const notes0 = await page.$$eval("li.live-note", (l) => l.length);
@@ -2894,6 +3022,16 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await page.click('li[data-id="nt1"] .actions button:has-text("Translate")');
   await page.waitForSelector('li[data-id="nt1"] .translation');
   check("with one, the translation shows under the message", /\[fr>\w+\] hello from a regular/.test(await page.textContent('li[data-id="nt1"] .translation')));
+  await page.evaluate(() => { self.Translator = { create: async () => ({ translate: (t) => new Promise((ok) => setTimeout(() => ok("slow " + t), 120)) }) }; });
+  const tapTranslate = () => page.evaluate(() => { [...document.querySelectorAll('li[data-id="nt1"] .actions button')].find((b) => b.textContent === "Translate").click(); return [...document.querySelectorAll('li[data-id="nt1"] .translation')].map((x) => x.textContent); });
+  await tapTranslate(); // (takes the last one away)
+  const slow1 = await tapTranslate(), slow2 = await tapTranslate();
+  await settle(400);
+  const slowEnd = await page.$$eval('li[data-id="nt1"] .translation', (x) => x.length);
+  check("a slow translation says it's under way, and a second tap cancels it instead of adding another", slow1.join() === "Translating…" && slow2.length === 0 && slowEnd === 0 && (await page.evaluate(() => window.__opened.length)) === 1, JSON.stringify([slow1, slow2, slowEnd]));
+  await tapTranslate();
+  await page.waitForFunction(() => /slow hello/.test(document.querySelector('li[data-id="nt1"] .translation').textContent));
+  check("left alone, the translation takes its place", (await page.$$('li[data-id="nt1"] .translation')).length === 1);
   await page.evaluate(() => { delete self.LanguageDetector; delete self.Translator; });
 }
 
@@ -2961,6 +3099,14 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await settle(350);
   await page.click("#v2-close");
   check("Close puts the layout back", await page.evaluate(() => document.getElementById("video2").hidden && !document.querySelector(".app").classList.contains("dual") && !localStorage.getItem("secondVideo")));
+  await page.evaluate((n) => { tabs.get(n).stream = null; activate(tabs.get(n)); }, other2);
+  await page.waitForSelector("#video", { state: "hidden" });
+  await page.click(".tab >> nth=0", { button: "right" });
+  await page.click('.tab-menu button:has-text("Watch alongside")');
+  check("Watch alongside with no main video showing says when it will appear", /will play alongside once the main video is showing/.test(await page.textContent(".messages:not([hidden]) li:last-child")) && await page.evaluate(() => document.getElementById("video2").hidden));
+  await page.click(".tab >> nth=0", { button: "right" });
+  await page.click('.tab-menu button:has-text("Stop watching alongside")');
+  await page.evaluate(() => activate(tabs.get("yappa")));
   await page.setViewportSize({ width: 390, height: 760 });
   await page.evaluate(() => closeSheet());
 
@@ -3130,6 +3276,23 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await say("al3", "off https://imgur.com/a/Off0001");
   await settle(200);
   check("with image previews off, an album link loads nothing", (log.imgurPreviews || []).length === alb1 && (await page.$$('li[data-id="al3"] .im-card')).length === 0);
+  // Link spam: few requests at once, and a queue that gives up on the oldest.
+  previewDelay = 30; previewsPeak = 0;
+  await page.evaluate(() => {
+    const say = (id, url) => renderMessage(active, { broadcaster_user_id: active.broadcaster.id, message_id: id, chatter_user_id: "9802", chatter_user_name: "Flooder", chatter_user_login: "flooder", color: "#fff", badges: [], message: { text: url, fragments: [{ type: "text", text: url }] } });
+    for (let i = 0; i < 60; i++) say("fl" + i, "https://x.com/someone/status/" + (90000 + i));
+    for (let i = 0; i < 60; i++) say("fc" + i, "https://clips.twitch.tv/Flood" + i);
+  });
+  await page.waitForSelector('li[data-id="fl59"] .x-card');
+  await page.waitForSelector('li[data-id="fc59"] .clip-card');
+  await settle(1500);
+  const asked = log.xPreviews.filter((x) => x.startsWith("900")).length, askedClips = log.clips.filter((x) => x.startsWith("Flood")).length;
+  check("60 post links at once: never more than 3 lookups in flight, and the oldest waiting ones are dropped", previewsPeak === 3 && asked === 23, previewsPeak + " " + asked);
+  check("clip lookups have the same kind of limit", askedClips === 44, String(askedClips));
+  previewDelay = 0;
+  await say("fl-again", "again https://x.com/someone/status/90010");
+  await page.waitForSelector('li[data-id="fl-again"] .x-card', { timeout: 3000 }).catch(() => {});
+  check("a dropped post gets its card the next time it's linked", !!(await page.$('li[data-id="fl-again"] .x-card')));
   await openSettingsUI();
   check("Settings has the link preview options", /Show X \/ Twitter posts/.test(await page.textContent("#sheet")) && /Show images from image links/.test(await page.textContent("#sheet")));
   await page.keyboard.press("Escape");
@@ -3278,6 +3441,10 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await page.waitForSelector("#sheet .card-head");
   check("/user opens that person's card without needing a message from them", /Somebody/.test(await page.textContent("#sheet .card-head")) && log.lookups.at(-1) === "somebody" && log.sent.at(-1) !== "/user @SomeBody");
   await page.keyboard.press("Escape");
+  await page.evaluate(async () => { const t = active, b = t.broadcaster; t.broadcaster = null; try { await toolsLookupUser(t, "somebody"); await new Promise((ok) => setTimeout(ok, 50)); } finally { t.broadcaster = b; } });
+  const early = await page.textContent("#sheet");
+  check("someone can be looked up before the channel has joined", /Somebody/.test(early) && /Account created/.test(early) && !/Loading/.test(early), early.slice(0, 160));
+  await page.keyboard.press("Escape");
   await page.fill("#message", "/whois nobodyhere");
   await page.press("#message", "Enter");
   await page.waitForFunction(() => document.querySelector(".messages:not([hidden])").textContent.includes("No Twitch user named nobodyhere"));
@@ -3417,6 +3584,54 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await page.keyboard.press("Control+k");
   await page.keyboard.press("Control+k");
   check("Ctrl+K again closes it", !(await page.$(".switcher")));
+  await page.evaluate(() => { window.__active = active; active = null; });
+  await page.keyboard.press("Control+k");
+  await page.keyboard.type("quickchan");
+  const noTab = await page.$$eval(".switcher .sw-label", (l) => l.map((x) => x.textContent));
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => { active = window.__active; });
+  check("with no channel open, looking someone up isn't offered (their card needs one)", noTab.includes("Open channel quickchan") && !noTab.some((x) => /Look up/.test(x)), JSON.stringify(noTab));
+  // By touch.
+  await page.keyboard.press("Control+k");
+  await page.keyboard.type("mentions");
+  await page.tap('.switcher .sw-row:has-text("Mentions")');
+  await settle(300);
+  check("tapping an entry opens its sheet, and the same tap doesn't close it", !(await page.$(".switcher")) && await page.evaluate(() => !document.getElementById("sheet").hidden && !!document.querySelector("#sheet [data-mentions]")));
+  await page.keyboard.press("Escape");
+  const spot = await page.$eval("#emote-btn", (b) => { const q = b.getBoundingClientRect(); return [q.left + q.width / 2, q.top + q.height / 2]; });
+  await page.keyboard.press("Control+k");
+  await page.touchscreen.tap(...spot);
+  await settle(300);
+  check("tapping outside only closes the switcher", !(await page.$(".switcher")) && await page.$eval("#picker", (n) => n.hidden));
+  const touch = await ctx.newCDPSession(page);
+  const swipeUp = async (sel) => {
+    const q = await page.$eval(sel, (n) => { const b = n.getBoundingClientRect(); return { x: b.left + 60, y: b.top + b.height / 2 }; });
+    await touch.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [q] });
+    for (let i = 1; i <= 8; i++) { await touch.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: q.x, y: q.y - i * 10 }] }); await sleep(16); }
+    await touch.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await settle(300);
+  };
+  await page.setViewportSize({ width: 390, height: 420 });
+  await page.keyboard.press("Control+k");
+  await page.waitForSelector(".switcher .sw-row");
+  await swipeUp(".switcher .sw-row >> nth=2");
+  check("swiping the switcher's list scrolls it instead of choosing", (await page.$eval(".switcher-list", (l) => l.scrollTop).catch(() => -1)) > 0);
+  await page.evaluate(() => { [...document.querySelectorAll(".switcher .sw-row")].find((l) => /Mentions|Settings/.test(l.textContent))?.click(); });
+  check("a plain click (assistive technology) chooses too", !(await page.$(".switcher")));
+  await page.evaluate(() => closeSheet());
+  // The suggestion list under the message box, the same way.
+  await page.evaluate(() => { for (let i = 0; i < 12; i++) active.ext.set("zebra" + i + "Zz", { url: "https://cdn.7tv.app/emote/Z", source: "7TV" }); composer.setText(""); composer.focus(); });
+  await page.keyboard.type("zeb");
+  await page.waitForSelector("#suggest .row");
+  await swipeUp("#suggest .row >> nth=2");
+  const swiped = await page.evaluate(() => ({ text: composer.getText(), open: !document.getElementById("suggest").hidden, top: document.getElementById("suggest").scrollTop }));
+  check("swiping the suggestions scrolls them instead of inserting one", swiped.text === "zeb" && swiped.open && swiped.top > 0, JSON.stringify(swiped));
+  await page.evaluate(() => { document.getElementById("suggest").scrollTop = 0; });
+  await page.tap("#suggest .row >> nth=1");
+  check("a tap inserts one and keeps the message box focused", await page.evaluate(() => /^zebra\d+Zz $/.test(composer.getText()) && document.activeElement === document.getElementById("message")), await page.evaluate(() => composer.getText()));
+  await page.evaluate(() => { for (let i = 0; i < 12; i++) active.ext.delete("zebra" + i + "Zz"); composer.setText(""); document.activeElement.blur(); });
+  await page.setViewportSize({ width: 390, height: 760 });
+  await settle(200);
   await page.click("#profile-btn");
   await page.click('#account-menu button:has-text("Quick switcher")');
   check("the account menu opens it too (for touch screens)", !!(await page.$(".switcher")));
@@ -3442,6 +3657,13 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await page.keyboard.press("Alt+f");
   await page.keyboard.press("Escape");
   check("Escape leaves it too", (await vis())["#footer"]);
+  await page.keyboard.press("Alt+f");
+  await page.keyboard.press("Alt+m");
+  await page.waitForSelector("#sheet [data-mentions]");
+  await page.keyboard.press("Escape");
+  const still = await vis();
+  await page.keyboard.press("Escape");
+  check("with a sheet open, Escape closes that first and focus mode only the next time", !still["#footer"] && await page.$eval("#sheet", (n) => n.hidden) && (await vis())["#footer"]);
   await page.keyboard.press("Control+k");
   await page.keyboard.type("focus");
   await page.keyboard.press("Enter");
@@ -3467,7 +3689,7 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await page.keyboard.press("Escape");
   // With one.
   await page.evaluate(() => {
-    self.LanguageDetector = { create: async () => ({ detect: async (t) => [{ detectedLanguage: /bonjour|merci/i.test(t) ? "fr" : "en" }] }) };
+    self.LanguageDetector = { create: async () => (window.__detectors = (window.__detectors || 0) + 1, { detect: async (t) => [{ detectedLanguage: /bonjour|merci/i.test(t) ? "fr" : "en" }] }) };
     self.Translator = { create: async (o) => ({ translate: async (t) => "[" + o.sourceLanguage + ">" + o.targetLanguage + "] " + t }) };
   });
   await page.click("#profile-btn");
@@ -3476,6 +3698,7 @@ check("history marks messages deleted before they were loaded", await page.evalu
   check("with one the option can be turned on", await page.$eval('#sheet [data-chansettings] input[type=checkbox]', (c) => !c.disabled));
   await page.check('#sheet [data-chansettings] input[type=checkbox]');
   check("it's a per-channel setting", await page.evaluate(() => settings.channels.yappa && settings.channels.yappa.autoTranslate === true));
+  check("switching it on readies the language detector while the tap allows it", (await page.evaluate(() => window.__detectors)) === 1);
   await shot("auto-translate");
   await page.keyboard.press("Escape");
   const say = async (id, user, uid, text) => { cur().send(chat(cid, id, user, uid, text)); await page.waitForSelector(`li[data-id="${id}"]`, { state: "attached" }); await settle(250); };
@@ -3491,6 +3714,21 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await page.evaluate(() => { settings.channels.yappa.autoTranslate = undefined; saveSettings(); });
   await say("tr5", "Pierre", "9901", "Bonjour tout le monde, merci d'être là");
   check("with it off nothing is translated", (await page.$$('li[data-id="tr5"] .translation')).length === 0);
+  // A language that isn't on this device yet: the browser only fetches it after a tap, so a line offers that.
+  await page.evaluate(() => {
+    settings.channels.yappa = { autoTranslate: true };
+    window.__tapped = false;
+    self.Translator = { create: async () => { if (!window.__tapped) throw new DOMException("needs a gesture", "NotAllowedError"); return { translate: async (t) => "ready " + t }; } };
+  });
+  await say("tr6", "Pierre", "9901", "Bonjour tout le monde, merci d'être là");
+  await say("tr7", "Pierre", "9901", "Bonjour encore à tout le monde");
+  const offers = await page.$$eval(".translate-offer", (l) => l.map((x) => x.textContent));
+  check("a language the browser must fetch first is offered once, with a button", offers.length === 1 && /Some messages here are in French/.test(offers[0]), JSON.stringify(offers));
+  await page.evaluate(() => { window.__tapped = true; });
+  await page.click(".translate-offer button");
+  await page.waitForFunction(() => /ready for new messages/.test(document.querySelector(".translate-offer").textContent));
+  await say("tr8", "Pierre", "9901", "Bonjour une dernière fois, merci");
+  check("...and after that tap new messages are translated", (await page.$$('li[data-id="tr8"] .translation')).length === 1 && (await page.$$(".translate-offer")).length === 1);
   await page.evaluate(() => { delete settings.channels.yappa; saveSettings(); delete self.LanguageDetector; delete self.Translator; });
 }
 

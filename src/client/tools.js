@@ -515,9 +515,7 @@ window.toolsOnSession = (sid) => {
 
 // ---------- your Twitch block list ----------
 
-function applyBlocked() {
-  document.querySelectorAll(".msg[data-user]").forEach((n) => n.classList.toggle("ignored", isHidden(n.dataset.user) || !!n.dataset.muted));
-}
+const applyBlocked = () => applyHidden();
 
 async function loadBlocks() {
   if (!hasScope("user:read:blocked_users") || settings.syncBlocks === false) return;
@@ -715,9 +713,14 @@ let mentionsUnread = 0; // added since the sheet was last opened
 const MAX_MENTIONS = 200;
 
 window.toolsMention = (tab, ev, kind) => {
-  mentionLog.unshift({
-    login: tab.login, channel: tab.broadcaster ? tab.broadcaster.name : tab.login, id: ev.message_id,
-    user: ev.chatter_user_name, color: ev.color || "", text: ev.message.text, ts: ev.ts || Date.now(), kind,
+  const key = ev.source_message_id || ev.message_id; // (a shared chat brings the same message to several channels)
+  if (key && mentionLog.some((m) => m.key === key)) return;
+  const ts = ev.ts || Date.now();
+  // Messages missed while disconnected arrive late: put each where its time belongs.
+  const at = mentionLog.findIndex((m) => m.ts <= ts);
+  mentionLog.splice(at < 0 ? mentionLog.length : at, 0, {
+    key, login: tab.login, channel: tab.broadcaster ? tab.broadcaster.name : tab.login, id: ev.message_id,
+    user: ev.chatter_user_name, color: ev.color || "", text: ev.message.text, ts, kind,
   });
   if (mentionLog.length > MAX_MENTIONS) mentionLog.pop();
   mentionsUnread++;

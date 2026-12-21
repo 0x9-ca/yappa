@@ -458,6 +458,15 @@ const MASTER = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6890302,RESOLUTION=1920x108
   r = await syncReq("POST", { ...good, user: "4242" });
   check("sync: ...the signed-in account's own is stored", r.status === 200 && syncSaved && syncSaved.at === good.at);
   check("sync: ...and the copy isn't handed to a page showing another account", (await get("/api/sync?user=777", sess)).status === 409 && (await get("/api/sync?user=4242", sess)).status === 200);
+  // Something breaking on our side (a Durable Object reset, say) is marked as passing, so a join is tried again.
+  {
+    const quiet = console.error;
+    console.error = () => {};
+    r = await worker.default.fetch(req("/api/chat/subscribe", { method: "POST", headers: { Cookie: sess, Origin: "https://app.test", "Content-Type": "application/json" }, body: '{"channel":"yappa","session_id":"s"}' }), { ...env, COLOR_LOOP: { idFromName: (n) => n, getByName: () => { throw new Error("internal error; reference = abc"); }, get: () => { throw new Error("internal error; reference = abc"); } } });
+    console.error = quiet;
+    const b = await r.json();
+    check("an internal error answers 500 and says to try again", r.status === 500 && b.ok === false && b.retry === true, r.status + " " + JSON.stringify(b));
+  }
 
   // Logging out.
   r = await post("/auth/logout", sess);
@@ -859,7 +868,7 @@ const MASTER = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6890302,RESOLUTION=1920x108
   console.error = () => {};
   r = [];
   for (const e of [new Error("The RPC receiver does not implement the method \"x\""), new Error("A newer Worker version is deployed"), Object.assign(new Error("Network connection lost."), { retryable: true }), new Error("boom")]) { answer = e; r.push(await call("POST", "/api/chat/subscribe", { channel: "somechan", session_id: "s" })); }
-  check("a restarting Durable Object is a 503 to retry; other errors aren't", r.map((x) => x.status + ":" + !!x.json.retry).join() === "503:true,503:true,503:true,500:false", JSON.stringify(r));
+  check("a restarting Durable Object is a 503, any other error a 500, and both say to try again", r.map((x) => x.status + ":" + !!x.json.retry).join() === "503:true,503:true,503:true,500:true", JSON.stringify(r));
 
   // =============== public lookups (the app's own token) ===============
   let cached = null, minted = 0, good = null;
@@ -952,6 +961,28 @@ const MASTER = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6890302,RESOLUTION=1920x108
   check("sync: the limit is in bytes, not characters", typeof parseSync({ at: 1, settings: { a: "\u20ac".repeat(MAX_SYNC_BYTES / 2) }, tabs: [], pinned: null }) === "string");
 }
 
+// =============== joining a channel: which failures pass ===============
+{
+  const realFetch = globalThis.fetch;
+  const now = Date.now();
+  const tokens = { accessToken: "a", refreshToken: "r", expiresAt: now + 3600e3, validatedAt: now, userId: "111", login: "testuser", scopes: [] };
+  const join = async (answer) => {
+    const { loop } = makeColorLoop(worker.ColorLoop, { TWITCH_CLIENT_ID: "id" }, { tokens });
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.includes("/helix/users")) return Response.json({ data: u.includes("nobody") ? [] : [{ id: "9", login: "yappa", display_name: "Yappa" }] });
+      if (u.includes("/eventsub/subscriptions") && init && init.method === "POST") return answer();
+      return Response.json({ data: [] });
+    };
+    try { return await loop.chatSubscribe(answer ? "yappa" : "nobody", "sess"); } finally { globalThis.fetch = realFetch; }
+  };
+  const status = (n) => () => Response.json({ message: "x" }, { status: n });
+  const dropped = await join(() => { throw new Error("Network connection lost."); });
+  check("a dropped connection to Twitch while joining can be retried", dropped.ok === false && dropped.retry === true && /Network connection lost/.test(dropped.error), JSON.stringify(dropped));
+  check("so can Twitch being busy or down", (await join(status(503))).retry === true && (await join(status(429))).retry === true);
+  const refused = [await join(status(400)), await join(status(403)), await join(null)];
+  check("a refusal or an unknown channel is final", refused.every((x) => x.ok === false && !x.retry), JSON.stringify(refused));
+}
 
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

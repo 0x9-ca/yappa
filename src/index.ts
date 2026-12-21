@@ -490,7 +490,8 @@ async function answer(request: Request, env: Env): Promise<Response> {
       return json({ ok: false, error: "The server is updating; try again in a minute.", retry: true }, 503);
     }
     console.error(err); // the details are for the logs, not the page
-    return json({ ok: false, error: "Something went wrong on the server. Try again." }, 500);
+    // Not an answer from Twitch but something here that broke or was reset; it usually passes.
+    return json({ ok: false, error: "Something went wrong on the server. Try again.", retry: true }, 500);
   }
 }
 

@@ -257,7 +257,8 @@ export class ColorLoop extends DurableObject<Env> {
         /** Which extra moderator feeds are on for this channel. */
         feeds: { suspicious: boolean; unbans: boolean; modLog: boolean };
       }
-    | { ok: false; error: string }
+    /** `retry`: a passing failure (Twitch busy, a dropped connection), so the browser tries again. */
+    | { ok: false; error: string; retry?: boolean }
   > {
     try {
       return await this.withToken(async (t) => {
@@ -321,7 +322,8 @@ export class ColorLoop extends DurableObject<Env> {
         };
       });
     } catch (err) {
-      return { ok: false, error: (err as Error).message };
+      const lasting = err instanceof TwitchError && err.status !== 429 && err.status < 500;
+      return { ok: false, error: (err as Error).message, ...(lasting ? {} : { retry: true }) };
     }
   }
 

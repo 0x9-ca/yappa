@@ -2825,15 +2825,17 @@ const composer = (() => {
   // each step is the text and caret before a change, with a word's worth of typing in one step.
   let undos = [], redos = [], group = null;
   let last = { text: "", at: 0 };
+  let replacing = false; // the change under way replaces or deletes selected text: always a step of its own
   function record(kind) {
     const now = { text: getText(), at: caret() };
     if (now.text !== last.text) {
-      const goesOn = kind && kind === group && now.at - last.at === now.text.length - last.text.length;
+      const goesOn = kind && kind === group && !replacing && now.at - last.at === now.text.length - last.text.length;
       if (!goesOn) undos = [...undos.slice(-99), last];
       redos = [];
       group = /\s/.test(now.text[now.at - 1] || "") ? null : kind;
     }
     last = now;
+    replacing = false;
   }
   function undo(again) {
     const step = (again ? redos : undos).pop();
@@ -2852,6 +2854,7 @@ const composer = (() => {
     undo(key === "y" || e.shiftKey);
   });
   box.addEventListener("beforeinput", (e) => {
+    replacing = !getSelection().isCollapsed;
     if (e.inputType !== "historyUndo" && e.inputType !== "historyRedo") return;
     e.preventDefault();
     if (!composing) undo(e.inputType === "historyRedo");

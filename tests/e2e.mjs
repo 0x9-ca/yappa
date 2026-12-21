@@ -1861,6 +1861,28 @@ await page.evaluate(() => composer.setText(""));
   await page.keyboard.press("Control+z");
   check("undo doesn't bring back a message that was sent", log.sent.at(-1) === "one" && (await text()) === "", await text());
 
+  // Replacing or deleting selected text is a step of its own, even right after typing or deleting.
+  const fresh = async (t) => { await page.evaluate(() => { composer.setText(""); composer.forgetUndo(); }); await start(""); await page.keyboard.type(t); };
+  const undone = async () => { await page.keyboard.press("Control+z"); return text(); };
+  await fresh("hello world");
+  await page.keyboard.press("Control+a");
+  await page.keyboard.type("xy");
+  const r1 = [await text(), await undone(), await undone()];
+  check("typing over everything can be undone", JSON.stringify(r1) === '["xy","hello world","hello "]', JSON.stringify(r1));
+  await fresh("important words here");
+  await page.keyboard.press("Control+Shift+ArrowLeft");
+  await page.keyboard.press("Control+Shift+ArrowLeft");
+  await page.keyboard.type("z");
+  const r2 = [await text(), await undone()];
+  check("so can typing over the last words", JSON.stringify(r2) === '["important z","important words here"]', JSON.stringify(r2));
+  await fresh("keep these words");
+  await page.keyboard.press("Backspace");
+  await page.keyboard.press("Backspace");
+  await page.keyboard.press("Control+Shift+ArrowLeft");
+  await page.keyboard.press("Backspace");
+  const r3 = [await text(), await undone(), await undone()];
+  check("deleting a selection right after Backspace is its own step", JSON.stringify(r3) === '["keep these ","keep these wor","keep these words"]', JSON.stringify(r3));
+
   // A fully typed name wins over a longer one.
   await page.evaluate(() => { active.chatters.set("bob", "bob"); active.chatters.set("bobby", "bobby"); });
   await start("");

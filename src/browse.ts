@@ -23,7 +23,7 @@ export function parseClipsQuery(p: URLSearchParams, now = Date.now()): ClipsQuer
   const broadcasterId = p.get("broadcaster_id") ?? "";
   if (!ID.test(broadcasterId)) return "Bad broadcaster_id.";
   const period = p.get("period") ?? "all";
-  if (period !== "all" && !(period in PERIODS)) return "Bad period.";
+  if (period !== "all" && !Object.hasOwn(PERIODS, period)) return "Bad period.";
   const after = p.get("after") ?? undefined;
   if (after !== undefined && !CURSOR.test(after)) return "Bad cursor.";
   const q: ClipsQuery = { broadcasterId, after };
@@ -142,5 +142,6 @@ export function clipFailure(status: number, detail: string): string {
   if (status === 403) return "Twitch won't let you clip this channel right now: it may limit clips to followers or subscribers, have clips turned off, or you may be banned or timed out.";
   if (status === 401) return "Twitch rejected the clip permission. Reconnect Twitch and try again.";
   if (status === 400) return "Twitch couldn't create the clip" + (detail ? ": " + detail : ".");
+  if (status === 504 && detail.startsWith("Twitch didn't answer")) return detail;
   return "Couldn't create the clip" + (detail ? " (" + detail + ")" : ".");
 }

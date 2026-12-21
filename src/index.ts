@@ -12,6 +12,7 @@ import { parseAnnounce, parseBanned, parseLoginQuery, parseBlock, parseBroadcast
 import { PAGE_SIZE, parseClipsQuery, parseCreateClip, parseOffset, parseVideosQuery } from "./browse";
 import { authorizeUrl, exchangeCode, revokeToken, validateToken } from "./twitch";
 
+import { RESTART_REASON } from "./color-loop";
 export { ColorLoop } from "./color-loop";
 
 // The __Host- prefix keeps other subdomains from planting one (it requires Secure, Path=/ and no Domain).
@@ -23,9 +24,10 @@ function json(data: unknown, status = 200): Response {
   return Response.json(data, { status, headers: { "Cache-Control": "no-store" } });
 }
 
-/** A lookup's result, or a 502 the client can tell apart from a genuinely empty answer. */
+/** A lookup's result, or an error status the client can tell apart from a genuinely empty answer. */
 function orFail(data: unknown): Response {
-  return data === null ? json({ ok: false, error: "Couldn't reach Twitch." }, 502) : json(data);
+  if (!(data instanceof publicApi.LookupFailure)) return json(data);
+  return json({ ok: false, error: data.error, ...(data.restart ? { restart: true } : {}) }, data.status);
 }
 
 /** A tool's result: 403 for a missing permission (the page offers a reconnect), 502 for Twitch refusing. */
@@ -262,11 +264,11 @@ async function handle(request: Request, env: Env): Promise<Response> {
     }
 
     case "POST /api/chat/subscribe": {
-      const body = input as { channel?: unknown; session_id?: unknown; mod_log?: unknown };
+      const body = input as { channel?: unknown; session_id?: unknown; mod_log?: unknown; mod_only?: unknown };
       const channel = parseChannel(body.channel);
       if (!channel) return json({ ok: false, error: "Enter a valid channel name." }, 400);
       if (typeof body.session_id !== "string") return json({ ok: false, error: "Missing session_id." }, 400);
-      const result = await stub.chatSubscribe(channel, body.session_id, { modLog: body.mod_log === true });
+      const result = await stub.chatSubscribe(channel, body.session_id, { modLog: body.mod_log === true, modOnly: body.mod_only === true });
       return json(result, result.ok ? 200 : 502);
     }
 
@@ -359,7 +361,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
       const page = await stub.myClips(offset, PAGE_SIZE);
       if (!page.ids.length) return json({ ok: true, clips: [], cursor: null });
       const clips = await publicApi.clipsByIds(env, url.origin, page.ids);
-      if (clips === null) return json({ ok: false, error: "Couldn't reach Twitch." }, 502);
+      if (clips instanceof publicApi.LookupFailure) return orFail(clips);
       const next = offset + page.ids.length;
       return json({ ok: true, clips, cursor: next < page.total ? String(next) : null });
     }
@@ -475,7 +477,8 @@ async function answer(request: Request, env: Env): Promise<Response> {
     if (err instanceof SessionEnded) return json({ ok: false, error: "Sign in again.", signedOut: true }, 401);
     const message = (err as Error).message ?? String(err);
     // Right after a deploy the Durable Object can briefly still run the previous version.
-    if (message.includes("does not implement the method")) {
+    // It also restarts itself for a new one (syncVersion), which ends the requests it was working on.
+    if (message.includes("does not implement the method") || message.includes(RESTART_REASON) || (err as { retryable?: boolean }).retryable === true) {
       synced.clear(); // check again next time
       return json({ ok: false, error: "The server is updating; try again in a minute.", retry: true }, 503);
     }

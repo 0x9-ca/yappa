@@ -20,7 +20,7 @@ export async function loadBundles() {
         'export { parseClipsQuery, parseVideosQuery, parseCreateClip, parseDuration, videoThumb, slimClip, slimVideo, clipFailure } from "./src/browse.ts";',
         'export { staticFiles } from "./src/static.ts";',
         'export { slimPost, parseXId, twimgUrl, mbedfxMediaUrl, fetchX } from "./src/previews.ts";',
-        'export { fetchImgur } from "./src/imgur.ts";',
+        'export { fetchImgur, clearImgurCache } from "./src/imgur.ts";',
       ].join("\n"),
       resolveDir: root, sourcefile: "entry.ts", loader: "ts",
     },
@@ -39,4 +39,25 @@ export async function loadBundles() {
   });
   const stamp = "?" + Date.now();
   return { worker: await import(outDir + "/worker.bundle.mjs" + stamp), lib: await import(outDir + "/page.bundle.mjs" + stamp) };
+}
+
+/**
+ * A real ColorLoop on faked Durable Object plumbing: storage is a Map (copies in and out, like the real
+ * one), waitUntil work is collected, and abort() is recorded instead of ending anything.
+ */
+export function makeColorLoop(ColorLoop, env, stored = {}) {
+  const data = new Map(Object.entries(structuredClone(stored)));
+  const log = { aborted: [], waiting: [], synced: 0 };
+  const ctx = {
+    storage: {
+      get: async (k) => structuredClone(data.get(k)),
+      put: async (k, v) => { data.set(k, structuredClone(v)); },
+      delete: async (k) => data.delete(k),
+      deleteAlarm: async () => {},
+      sync: async () => { log.synced++; },
+    },
+    waitUntil: (p) => { log.waiting.push(p); },
+    abort: (why) => { log.aborted.push(why); },
+  };
+  return { loop: new ColorLoop(ctx, env), data, log };
 }

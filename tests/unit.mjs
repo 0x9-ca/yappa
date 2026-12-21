@@ -2,7 +2,7 @@
 // (sign-in, sessions, allowlist, sync) run directly in Node with the Durable Object faked.
 // Run with `npm run test:unit`; `npm test` runs these and then the browser tests.
 import { readFileSync, readdirSync } from "node:fs";
-import { loadBundles } from "./support.mjs";
+import { loadBundles, makeColorLoop } from "./support.mjs";
 
 const { worker, lib } = await loadBundles();
 const { slimPost, parseXId, twimgUrl, mbedfxMediaUrl, toolsLib, relayMaster, parseClipsQuery, parseVideosQuery, parseCreateClip, parseDuration, videoThumb, slimVideo, clipFailure } = lib;
@@ -499,11 +499,9 @@ const MASTER = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6890302,RESOLUTION=1920x108
 
 // =============== sign-in generations (the Durable Object itself) ===============
 {
-  const store = new Map();
-  const storage = { get: async (k) => structuredClone(store.get(k)), put: async (k, v) => { store.set(k, structuredClone(v)); }, delete: async (k) => store.delete(k) };
   const realFetch = globalThis.fetch;
   globalThis.fetch = async () => new Response(null, { status: 200 });
-  const dobj = new worker.ColorLoop({ storage }, { TWITCH_CLIENT_ID: "cid", TWITCH_CLIENT_SECRET: "sec" });
+  const { loop: dobj, data: store } = makeColorLoop(worker.ColorLoop, { TWITCH_CLIENT_ID: "cid", TWITCH_CLIENT_SECRET: "sec" });
   const signIn = () => dobj.storeTokens({ access_token: "at", refresh_token: "rt", expires_in: 3600 }, { user_id: "1", login: "someone", scopes: [] });
   check("cookies from before generations existed keep working (generation 0)", (await signIn()) === 0 && (await dobj.asSession(0, "diag", [])).value.login === "someone");
   await dobj.disconnectTwitch();
@@ -541,6 +539,366 @@ const MASTER = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6890302,RESOLUTION=1920x108
   check("...and from Imgur", m.ok === false && m.status === 502 && cancelled && pulled < 30, String(pulled));
   globalThis.fetch = realFetch;
   console.error = realError;
+}
+
+// =============== the Durable Object: tokens, joining, moderation (the real class on faked storage) ===============
+{
+  const env = { TWITCH_CLIENT_ID: "cid", TWITCH_CLIENT_SECRET: "sec", CF_VERSION_METADATA: { id: "v1", timestamp: "2026-10-14T00:00:00Z" } };
+  const signIn = new URL((await worker.default.fetch(new Request("https://app.test/auth/login"), { ...env, APP_HOST: "app.test" })).headers.get("Location"));
+  const ALL = signIn.searchParams.get("scope").split(" ");
+  const HOUR = 3600e3;
+  const tokens = (extra = {}) => ({ accessToken: "A1", refreshToken: "R1", expiresAt: Date.now() + 3 * HOUR, validatedAt: Date.now(), userId: "111", login: "testuser", scopes: ALL, ...extra });
+  const data = (d, extra = {}) => Response.json({ data: d, ...extra });
+  const refused = (status, message) => Response.json({ message }, { status });
+  const gate = () => { let open; const p = new Promise((r) => { open = r; }); return { p, open }; };
+  const turn = () => new Promise((r) => setTimeout(r, 5));
+
+  // Twitch: `on` maps "METHOD /path" to an answer; anything else gets a harmless default. Every request is logged.
+  let on = {}, seen = [], subs = 0;
+  const count = (key) => seen.filter((s) => s.key === key).length;
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (u, init = {}) => {
+    const url = new URL(String(u));
+    const key = (init.method || "GET") + " " + url.pathname.replace(/^\/(helix|oauth2)/, "");
+    const s = { key, q: url.searchParams, headers: init.headers || {}, signal: init.signal, body: init.body instanceof URLSearchParams ? Object.fromEntries(init.body) : init.body ? JSON.parse(init.body) : null };
+    seen.push(s);
+    if (on[key]) { const r = await on[key](s); if (r) return r; }
+    switch (key) {
+      case "POST /token": return Response.json({ access_token: "A2", refresh_token: "R2", expires_in: 14400, scope: [] });
+      case "GET /validate": return Response.json({ client_id: "cid", login: "testuser", user_id: "111", scopes: ALL, expires_in: 9999 });
+      case "GET /users": return data([{ id: "999", login: "somechan", display_name: "SomeChan", profile_image_url: "" }]);
+      case "POST /eventsub/subscriptions": return data([{ id: "sub-" + ++subs }]);
+      case "POST /chat/messages": return data([{ message_id: "m" + seen.length, is_sent: true }]);
+      case "DELETE /eventsub/subscriptions": case "PUT /chat/color": case "POST /revoke": return new Response(null, { status: 204 });
+      default: return data([]);
+    }
+  };
+  const make = (stored = {}, handlers = {}) => { on = handlers; seen = []; return makeColorLoop(worker.ColorLoop, env, { tokens: tokens(), ...stored }); };
+  let d, r;
+
+  // Refreshing
+  d = make({ tokens: tokens({ expiresAt: 0 }) });
+  await Promise.all([d.loop.chatSend("999", "a"), d.loop.chatSend("999", "b"), d.loop.chatters("999")]);
+  check("requests that need a refresh at the same time share one", count("POST /token") === 1 && d.data.get("tokens").refreshToken === "R2" && seen.filter((s) => s.key === "POST /chat/messages").every((s) => s.headers.Authorization === "Bearer A2"));
+  d = make({ tokens: tokens({ expiresAt: 0 }) }, { "POST /token": () => refused(400, "Invalid refresh token") });
+  r = await d.loop.chatSend("999", "a");
+  check("a refused refresh forgets the grant and says to reconnect", !r.ok && /reconnect your account/.test(r.error) && !d.data.has("tokens"));
+  d = make({ tokens: tokens({ expiresAt: 0 }) }, { "POST /token": () => refused(503, "busy") });
+  await d.loop.chatSend("999", "a");
+  check("a refresh Twitch couldn't answer keeps the grant", d.data.get("tokens").refreshToken === "R1");
+  d = make({ tokens: tokens({ expiresAt: 0 }) }, { "POST /token": () => { throw new DOMException("timed out", "TimeoutError"); } });
+  r = await d.loop.chatSend("999", "a");
+  check("...as does one that timed out", d.data.get("tokens").refreshToken === "R1" && /didn't answer in time/.test(r.error), r.error);
+
+  // Logging out and signing in while something is on its way
+  d = make({}, { "DELETE /eventsub/subscriptions": () => refused(401, "Invalid OAuth token") });
+  const late = d.loop.chatUnsubscribe(["x"]);
+  await d.loop.disconnectTwitch();
+  await late;
+  check("a request that finds its token revoked by a logout doesn't bring the grant back", !d.data.has("tokens") && count("POST /token") === 0);
+  let g = gate();
+  d = make({ tokens: tokens({ expiresAt: 0 }) }, { "POST /token": () => g.p });
+  let pending = d.loop.chatSend("999", "a");
+  await turn();
+  await d.loop.disconnectTwitch();
+  g.open();
+  r = await pending;
+  check("a refresh that finishes after logging out is thrown away and revoked", !r.ok && !d.data.has("tokens") && seen.some((s) => s.key === "POST /revoke" && s.body.token === "A2"));
+  g = gate();
+  d = make({ tokens: tokens({ expiresAt: 0, scopes: ["user:write:chat"] }) }, { "POST /token": () => g.p });
+  pending = d.loop.chatSend("999", "a");
+  await turn();
+  await d.loop.storeTokens({ access_token: "A9", refresh_token: "R9", expires_in: 14400 }, { user_id: "111", login: "testuser", scopes: ALL });
+  g.open();
+  r = await pending;
+  check("a sign-in during a refresh wins, with its new permissions", r.ok && d.data.get("tokens").refreshToken === "R9" && d.data.get("tokens").scopes.includes("clips:edit") && count("POST /revoke") === 0);
+
+  // The hourly validation
+  g = gate();
+  const stale = () => tokens({ validatedAt: Date.now() - 2 * HOUR });
+  d = make({ tokens: stale() }, { "GET /validate": () => g.p });
+  pending = Promise.all([d.loop.chatSend("999", "a"), d.loop.chatSend("999", "b")]);
+  await turn();
+  d.data.set("tokens", tokens({ accessToken: "A5", refreshToken: "R5" })); // someone else refreshed meanwhile
+  g.open();
+  await pending;
+  check("a slow validation is shared, and doesn't overwrite newer tokens", count("GET /validate") === 1 && d.data.get("tokens").refreshToken === "R5");
+  for (const [why, answer] of [["503", () => refused(503, "down")], ["a dropped connection", () => { throw new Error("connection lost"); }]]) {
+    d = make({ tokens: stale() }, { "GET /validate": answer });
+    r = [await d.loop.chatSend("999", "a"), await d.loop.chatSend("999", "b")];
+    check("chat still works when validation fails with " + why + ", and it isn't asked again at once", r.every((x) => x.ok) && count("GET /validate") === 1 && d.data.get("tokens").validatedAt < Date.now() - HOUR);
+  }
+  d = make({ tokens: stale() }, { "GET /validate": () => refused(401, "invalid access token") });
+  r = await d.loop.chatSend("999", "a");
+  check("a token the validation refuses is refreshed", r.ok && d.data.get("tokens").accessToken === "A2");
+  d = make({ tokens: stale() }, { "GET /validate": () => Response.json({ login: "renamed", user_id: "111", scopes: ["user:write:chat"] }) });
+  await d.loop.chatSend("999", "a");
+  r = await d.loop.status();
+  check("a renamed account shows its new login after a validation, and the scopes Twitch reports", r.twitch.login === "renamed" && r.twitch.missingScopes.includes("user:read:chat"));
+  d = make({ tokens: tokens({ expiresAt: 0 }) }, { "POST /token": () => refused(400, "Invalid refresh token") });
+  r = await d.loop.status();
+  check("status says disconnected in the very call that found the grant gone", r.twitch === null);
+
+  // A new deploy
+  const later = "2026-10-15T00:00:00Z";
+  g = gate();
+  d = make({ tokens: tokens({ expiresAt: 0 }) }, { "POST /token": () => g.p });
+  pending = d.loop.chatSend("999", "a");
+  await turn();
+  const restart = d.loop.syncVersion(later);
+  await turn();
+  const early = d.log.aborted.length;
+  g.open();
+  await Promise.all([restart, pending]);
+  check("restarting for a new deploy waits until a running refresh is stored", early === 0 && d.log.aborted.length === 1 && d.log.synced === 1 && d.data.get("tokens").refreshToken === "R2");
+  d = make();
+  await d.loop.syncVersion(env.CF_VERSION_METADATA.timestamp);
+  await d.loop.syncVersion("2026-10-13T00:00:00Z");
+  check("the same or an older deploy doesn't restart it", d.log.aborted.length === 0);
+
+  // Joining
+  const MODERATES = { "GET /moderation/channels": () => data([{ broadcaster_id: "999" }]) };
+  const typesAsked = () => seen.filter((s) => s.key === "POST /eventsub/subscriptions").map((s) => s.body.type + "@" + s.body.version);
+  d = make({}, MODERATES);
+  r = await d.loop.chatSubscribe("somechan", "sock", { modLog: true });
+  check("joining a channel you moderate asks for chat, raids and every moderator feed, for this socket", r.ok && r.isMod === true && r.automod && r.feeds.modLog && r.feeds.suspicious && r.feeds.unbans && !r.modUnknown && r.subscriptionIds.length === 12 && typesAsked().includes("channel.moderate@2") && seen.filter((s) => s.body && s.body.transport).every((s) => s.body.transport.session_id === "sock"), JSON.stringify([r, typesAsked()]));
+  const NEEDS = ["blocked_terms", "chat_settings", "unban_requests", "banned_users", "chat_messages", "warnings"];
+  check("signing in asks for every permission the moderator log needs", [...NEEDS.map((n) => "moderator:manage:" + n), "moderator:read:moderators", "moderator:read:vips"].every((s) => ALL.includes(s)));
+  let tried = 0;
+  for (const s of [...NEEDS.map((n) => "moderator:manage:" + n), "moderator:read:moderators", "moderator:read:vips"]) {
+    d = make({ tokens: tokens({ scopes: ALL.filter((x) => x !== s) }) }, MODERATES);
+    r = await d.loop.chatSubscribe("somechan", "sock", { modLog: true });
+    if (r.feeds.modLog || typesAsked().some((t) => t.startsWith("channel.moderate@"))) tried++;
+  }
+  check("...and the log isn't requested when any one of them is missing", tried === 0);
+  check("a read permission does where Twitch accepts one", toolsLib.canReadModLog([...NEEDS.map((n) => "moderator:read:" + n), "moderator:read:moderators", "moderator:read:vips"]) && !toolsLib.canReadModLog(undefined));
+
+  const uuid = (n) => "0000000" + n + "-1111-4222-8333-444455556666";
+  let n = 0;
+  d = make({}, { "POST /eventsub/subscriptions": () => refused(409, "subscription already exists: " + uuid(++n % 10)) });
+  r = await d.loop.chatSubscribe("somechan", "sock");
+  check("joining again after a lost answer works, with the subscriptions that already exist", r.ok && r.subscriptionIds.length === 7 && r.subscriptionIds.includes(uuid(1)), JSON.stringify(r));
+  d = make({}, { "POST /eventsub/subscriptions": () => refused(409, "subscription already exists") });
+  r = [await d.loop.chatSubscribe("somechan", "sock"), await d.loop.whisperSubscribe("sock")];
+  check("...also when Twitch doesn't name them (then there's no id to end later)", r[0].ok && r[0].subscriptionIds.length === 0 && r[1].ok === true && !r[1].id, JSON.stringify(r));
+  d = make({}, { ...MODERATES, "POST /eventsub/subscriptions": (s) => s.body.type === "channel.chat.clear" && refused(503, "busy") });
+  r = await d.loop.chatSubscribe("somechan", "sock");
+  check("a join that half fails takes back what it created", !r.ok && /\(503\)/.test(r.error) && count("DELETE /eventsub/subscriptions") === typesAsked().length - 1);
+
+  let down = true;
+  d = make({}, { "GET /moderation/channels": () => (down ? refused(503, "busy") : data([{ broadcaster_id: "999" }])) });
+  r = await d.loop.chatSubscribe("somechan", "sock");
+  check("when Twitch can't say whether you moderate, the join works and says it's unknown", r.ok && r.isMod === null && r.modUnknown === true);
+  down = false; seen = [];
+  r = await d.loop.chatSubscribe("somechan", "sock", { modOnly: true });
+  check("asking again adds just the moderator feeds", r.ok && r.isMod === true && !r.modUnknown && r.automod && !typesAsked().some((t) => /channel\.(chat|raid)/.test(t)) && r.subscriptionIds.length === 4, JSON.stringify(typesAsked()));
+  down = true;
+  const realNow = Date.now;
+  Date.now = () => realNow() + 10 * 60e3;
+  r = await d.loop.chatSubscribe("somechan", "sock");
+  Date.now = realNow;
+  check("a later failure goes by the last list Twitch gave", r.isMod === true && !r.modUnknown);
+  d = make({ tokens: tokens({ scopes: ["user:read:chat"] }) });
+  r = await d.loop.chatSubscribe("somechan", "sock");
+  check("without the permission to look it up it's just not known (nothing to ask again)", r.ok && r.isMod === null && !r.modUnknown);
+
+  // Sending, and color cycling
+  d = make();
+  await d.loop.chatSend("999", "hello", "parent1");
+  const sent = seen.find((s) => s.key === "POST /chat/messages").body;
+  check("a message goes to the channel, from you, as a reply", JSON.stringify(sent) === '{"broadcaster_id":"999","sender_id":"111","message":"hello","reply_parent_message_id":"parent1"}', JSON.stringify(sent));
+  g = gate();
+  d = make({ cycle: { enabled: true, changes: 4 } }, { "PUT /chat/color": () => g.p });
+  r = await Promise.race([d.loop.chatSend("999", "a"), new Promise((res) => setTimeout(() => res("waited"), 200))]);
+  check("a sent message is confirmed without waiting for the color change", r.ok === true, JSON.stringify(r));
+  const bump = d.loop.cycleBump(r.messageId), shown = d.loop.status();
+  g.open();
+  const cyc = [await bump, (await shown).cycle];
+  check("...whose result the next status or bump waits for, counting the message once", cyc.every((c) => c.changes === 5 && /^#/.test(c.lastColor)) && count("PUT /chat/color") === 1, JSON.stringify(cyc));
+  g = gate();
+  d = make({ cycle: { enabled: true, changes: 0 } }, { "PUT /chat/color": () => g.p });
+  await d.loop.chatSend("999", "a");
+  await d.loop.chatSend("999", "b");
+  await turn();
+  await d.loop.setCycle(false);
+  g.open();
+  await Promise.all(d.log.waiting);
+  check("turning cycling off stops the changes still waiting their turn", count("PUT /chat/color") === 1 && d.data.get("cycle").enabled === false);
+  d = make({}, { "POST /chat/messages": () => { throw new DOMException("timed out", "TimeoutError"); } });
+  r = await d.loop.chatSend("999", "a");
+  check("a send that timed out says it may have gone through, and isn't repeated", !r.ok && /may have gone through/.test(r.error) && count("POST /chat/messages") === 1);
+
+  // Moderation requests
+  d = make();
+  await d.loop.chatMod("999", "timeout", { userId: "5", duration: 60, reason: "spam" });
+  await d.loop.chatMod("999", "ban", { userId: "5" });
+  await d.loop.chatMod("999", "unban", { userId: "5" });
+  await d.loop.chatMod("999", "delete", { messageId: "msg1" });
+  const mod = seen.map((s) => s.key + " " + s.q + " " + JSON.stringify(s.body));
+  check("timeout, ban, unban and delete ask for the right thing, as you", JSON.stringify(mod) === JSON.stringify([
+    'POST /moderation/bans broadcaster_id=999&moderator_id=111 {"data":{"user_id":"5","duration":60,"reason":"spam"}}',
+    'POST /moderation/bans broadcaster_id=999&moderator_id=111 {"data":{"user_id":"5"}}',
+    "DELETE /moderation/bans broadcaster_id=999&moderator_id=111&user_id=5 null",
+    "DELETE /moderation/chat broadcaster_id=999&moderator_id=111&message_id=msg1 null"]), JSON.stringify(mod));
+  d = make();
+  await d.loop.automodAction("h1", true);
+  await d.loop.automodAction("h2", false);
+  await d.loop.setShield("999", true);
+  await d.loop.block("5", true);
+  await d.loop.block("5", false);
+  check("AutoMod allow and deny, Shield Mode and blocking aren't mixed up", seen[0].body.action === "ALLOW" && seen[1].body.action === "DENY" && seen[1].body.msg_id === "h2" && seen[2].body.is_active === true && seen[3].key === "PUT /users/blocks" && seen[4].key === "DELETE /users/blocks");
+
+  // The tools' refusals
+  d = make({}, { "GET /moderation/banned": () => data([{ user_id: "5", user_login: "x", user_name: "X", created_at: "c", expires_at: "", reason: "", moderator_login: "m", moderator_name: "M" }]) });
+  r = await d.loop.bannedUsers("999");
+  check("someone else's banned list isn't asked for: Twitch only gives it to the owner", !r.ok && /owner/.test(r.error) && !r.needsScope && seen.length === 0);
+  r = await d.loop.bannedUsers("111");
+  check("your own is", r.ok && r.bans[0].name === "X" && seen[0].q.get("broadcaster_id") === "111");
+  d = make({}, { "POST /whispers": () => refused(401, "The user in the from_user_id query parameter must have a verified phone number.") });
+  r = await d.loop.whisper("5", "hi");
+  check("a whisper refused for want of a verified phone number says so, not 'reconnect'", !r.ok && /verified phone number/.test(r.error) && !/[Rr]econnect/.test(r.error) && !r.needsScope, JSON.stringify(r));
+  d = make({}, { "POST /whispers": () => refused(401, "Missing scope: user:manage:whispers") });
+  r = await d.loop.whisper("5", "hi");
+  check("a missing permission still offers a reconnect, with Twitch's reason", r.needsScope === true && /Missing scope/.test(r.error) && /Reconnect Twitch/.test(r.error), JSON.stringify(r));
+  d = make({ tokens: tokens({ expiresAt: 0 }) }, { "POST /token": () => refused(400, "Invalid refresh token") });
+  r = await d.loop.whisper("5", "hi");
+  check("so does a grant that is gone", r.needsScope === true && /expired or was revoked/.test(r.error), JSON.stringify(r));
+  d = make({ tokens: tokens({ scopes: [] }) });
+  r = await d.loop.announce("999", "hi", "blue");
+  check("a tool whose permission is missing never reaches Twitch", r.needsScope === true && seen.length === 0);
+
+  // Long lists
+  const endless = () => data([{ id: "x", user_id: "1", broadcaster_id: "1" }], { pagination: { cursor: "more" } });
+  d = make({}, { "GET /moderation/blocked_terms": endless, "GET /moderation/unban_requests": endless, "GET /users/blocks": endless, "GET /channels/followed": endless });
+  r = [await d.loop.blockedTerms("999"), await d.loop.unbanRequests("999"), await d.loop.blockedUsers(), await d.loop.followed()];
+  check("lists too long to fetch whole say that there is more", r.every((x) => x.ok && x.more === true) && r[2].users.length === 30, JSON.stringify(r.map((x) => x.more)));
+  d = make();
+  r = [await d.loop.blockedTerms("999"), await d.loop.unbanRequests("999"), await d.loop.blockedUsers(), await d.loop.followed()];
+  check("complete ones don't", r.every((x) => x.ok && x.more === false));
+
+  // Followed channels: a fresh list isn't overwritten by an older request
+  g = gate();
+  let first = true;
+  d = make({}, { "GET /channels/followed": async () => { if (!first) return data([]); first = false; await g.p; return data([{ broadcaster_id: "1", broadcaster_login: "a", broadcaster_name: "A" }]); } });
+  const older = d.loop.followed();
+  await turn();
+  const fresh = await d.loop.followed(true);
+  g.open();
+  r = await older;
+  check("an older followed list arriving late doesn't replace a fresh one, for anyone", fresh.channels.length === 0 && r.channels.length === 0 && (await d.loop.followed()).channels.length === 0);
+
+  // Emote owners' names
+  let namesDown = true;
+  d = make({}, {
+    "GET /chat/emotes/user": () => data([{ id: "e1", name: "abc", emote_type: "subscriptions", owner_id: "77", format: ["static"] }, { id: "e2", name: "def", emote_type: "subscriptions", owner_id: "78", format: ["static"] }]),
+    "GET /users": () => (namesDown ? refused(503, "busy") : data([{ id: "77", display_name: "Owner77" }])),
+  });
+  r = await d.loop.chatEmotes("999");
+  namesDown = false;
+  const again = await d.loop.chatEmotes("999"), third = await d.loop.chatEmotes("999");
+  check("a failed lookup of emote owners is tried again, and a deleted owner isn't", r.ok && r.emotes[0].owner === "" && again.emotes[0].owner === "Owner77" && third === again && count("GET /chat/emotes/user") === 2);
+
+  // Time limits
+  d = make({ tokens: stale() });
+  await d.loop.status(); await d.loop.chatSubscribe("somechan", "sock"); await d.loop.followed(); await d.loop.chatSend("999", "a"); await d.loop.disconnectTwitch();
+  check("every request to Twitch has a time limit", seen.length > 15 && seen.every((s) => s.signal instanceof AbortSignal));
+  const T = toolsLib;
+  check("a conflict reads as a sentence and keeps Twitch's reason", T.toolFailure("warn them", 409, "") === "Couldn't warn them: it conflicts with something already set or another change in progress." && T.toolFailure("warn them", 409, "why").endsWith("in progress (why)."));
+  for (const bad of ["constructor", "toString", "__proto__"]) check("clips: the period " + bad + " is refused", parseClipsQuery(new URLSearchParams({ broadcaster_id: "1", period: bad })) === "Bad period.");
+
+  // =============== the Worker's routes: what each asks of the Durable Object, and how failures come back ===============
+  let uid = 9000, stubCalls = [], answer = { ok: true };
+  const wenv = { ...env, SESSION_SECRET: "s".repeat(48), APP_HOST: "app.test", ALLOWED_LOGINS: "routes", COLOR_LOOP: { getByName: () => ({ syncVersion: async () => {}, asSession: async (_gen, m, a) => { stubCalls.push([m, ...a]); if (answer instanceof Error) throw answer; return { value: answer }; } }) } };
+  const call = async (method, path, body) => {
+    const cookie = "__Host-yappa_session=" + (await worker.signSession(wenv, String(++uid), "routes"));
+    stubCalls = [];
+    const res = await worker.default.fetch(new Request("https://app.test" + path, { method, headers: { Cookie: cookie, Origin: "https://app.test", "Content-Type": "application/json" }, ...(body ? { body: JSON.stringify(body) } : {}) }), wenv);
+    return { status: res.status, json: await res.json(), calls: JSON.stringify(stubCalls) };
+  };
+  const B = { broadcaster_id: "9" };
+  for (const [method, path, body, want] of [
+    ["POST", "/api/chat/send", { ...B, message: " hi ", reply_parent_message_id: "p" }, ["chatSend", "9", "hi", "p"]],
+    ["POST", "/api/chat/subscribe", { channel: "SomeChan", session_id: "s", mod_log: true }, ["chatSubscribe", "somechan", "s", { modLog: true, modOnly: false }]],
+    ["POST", "/api/chat/subscribe", { channel: "somechan", session_id: "s", mod_only: true }, ["chatSubscribe", "somechan", "s", { modLog: false, modOnly: true }]],
+    ["POST", "/api/chat/unsubscribe", { ids: ["a", 1, "b"] }, ["chatUnsubscribe", ["a", "b"]]],
+    ["POST", "/api/chat/mod", { ...B, action: "timeout", user_id: "5", duration: 60, reason: "r" }, ["chatMod", "9", "timeout", { userId: "5", duration: 60, reason: "r" }]],
+    ["POST", "/api/chat/automod", { msg_id: "m", allow: true }, ["automodAction", "m", true]],
+    ["POST", "/api/chat/automod", { msg_id: "m" }, ["automodAction", "m", false]],
+    ["POST", "/api/chat/settings", { ...B, slow_mode: true, slow_mode_wait_time: 5, junk: 1 }, ["updateSettings", "9", { slow_mode: true, slow_mode_wait_time: 5 }]],
+    ["POST", "/api/cycle", { enabled: true }, ["setCycle", true]],
+    ["POST", "/api/cycle/bump", { message_id: "m" }, ["cycleBump", "m"]],
+    ["POST", "/api/clips/create", { ...B, title: "t", duration: 30 }, ["createClip", "9", { title: "t", duration: 30 }]],
+    ["POST", "/api/mod/announce", { ...B, message: "m", color: "blue" }, ["announce", "9", "m", "blue"]],
+    ["POST", "/api/mod/shoutout", { ...B, to_login: "other" }, ["shoutout", "9", "other"]],
+    ["POST", "/api/mod/warn", { ...B, user_id: "5", reason: "r" }, ["warn", "9", "5", "r"]],
+    ["GET", "/api/mod/banned?broadcaster_id=9&after=c", null, ["bannedUsers", "9", "c"]],
+    ["POST", "/api/mod/terms", { ...B, text: "bad" }, ["addTerm", "9", "bad"]],
+    ["POST", "/api/mod/terms/remove", { ...B, id: "t1" }, ["removeTerm", "9", "t1"]],
+    ["POST", "/api/mod/shield", { ...B, active: false }, ["setShield", "9", false]],
+    ["POST", "/api/mod/suspicious", { ...B, user_id: "5", status: "RESTRICTED" }, ["suspicious", "9", "5", "RESTRICTED"]],
+    ["POST", "/api/mod/unbans", { ...B, id: "r1", status: "denied", text: "no" }, ["resolveUnban", "9", "r1", "denied", "no"]],
+    ["POST", "/api/blocks", { user_id: "5", block: false }, ["block", "5", false]],
+    ["POST", "/api/whisper", { user_id: "5", message: "m" }, ["whisper", "5", "m"]],
+  ]) {
+    r = await call(method, path, body);
+    check("route " + method + " " + path.split("?")[0] + " → " + want[0], r.status === 200 && r.calls === JSON.stringify([want]), r.status + " " + r.calls);
+  }
+  answer = { ok: false, error: "x", needsScope: true };
+  r = [await call("GET", "/api/mod/terms?broadcaster_id=9"), await call("POST", "/api/clips/create", { ...B })];
+  answer = { ok: false, error: "x" };
+  r.push(await call("GET", "/api/mod/terms?broadcaster_id=9"), await call("POST", "/api/chat/send", { ...B, message: "m" }));
+  check("a missing permission is a 403 and a refusal by Twitch a 502", r.map((x) => x.status).join() === "403,403,502,502");
+  const quiet = console.error;
+  console.error = () => {};
+  r = [];
+  for (const e of [new Error("The RPC receiver does not implement the method \"x\""), new Error("A newer Worker version is deployed"), Object.assign(new Error("Network connection lost."), { retryable: true }), new Error("boom")]) { answer = e; r.push(await call("POST", "/api/chat/subscribe", { channel: "somechan", session_id: "s" })); }
+  check("a restarting Durable Object is a 503 to retry; other errors aren't", r.map((x) => x.status + ":" + !!x.json.retry).join() === "503:true,503:true,503:true,500:false", JSON.stringify(r));
+
+  // =============== public lookups (the app's own token) ===============
+  let cached = null, minted = 0, good = null;
+  globalThis.caches = { default: { match: async () => (cached ? new Response(cached) : undefined), put: async (_, res) => { cached = await res.text(); } } };
+  const app = (path) => call("GET", path);
+  const minting = () => { good = "app" + ++minted; return Response.json({ access_token: good, expires_in: 5e6 }); };
+  const needsGood = (s) => (s.headers.Authorization !== "Bearer " + good ? refused(401, "Invalid OAuth token") : undefined);
+  on = { "POST /token": minting, "GET /streams": needsGood }; seen = [];
+  r = [await app("/api/streams?ids=1"), await app("/api/streams?ids=1")];
+  check("the app token is made once and reused", r.every((x) => x.status === 200) && minted === 1);
+  // The token is revoked; one request replaces it while another is still being refused with the old one.
+  good = "none"; g = gate(); first = true;
+  on["GET /streams"] = async (s) => { const bad = needsGood(s); if (first) { first = false; await g.p; } return bad; };
+  const slow = app("/api/streams?ids=1");
+  await turn();
+  r = await app("/api/streams?ids=2");
+  g.open();
+  check("a late refusal of the old token uses the new one instead of making another", r.status === 200 && (await slow).status === 200 && minted === 2, String(minted));
+  good = "none"; r = await app("/api/streams?ids=1");
+  check("...and when memory and cache both hold the refused one, a new one is made", r.status === 200 && minted === 3);
+  r = [];
+  for (const status of [400, 429, 503]) { on["GET /streams"] = () => refused(status, "nope"); r.push(await app("/api/discover/top?after=abc")); }
+  check("a refused lookup says what kind of failure it was, never as an empty answer", r.map((x) => x.status + ":" + x.json.ok).join() === "502:false,429:false,502:false" && r[0].json.restart === true && /loading the list again/.test(r[0].json.error) && /rate limiting/.test(r[1].json.error) && r[2].json.error === "Couldn't reach Twitch." && !r[2].json.restart, JSON.stringify(r));
+  answer = { ids: ["c1"], total: 1 };
+  on["GET /clips"] = () => refused(503, "down");
+  check("a page of your own clips fails the same way", (await app("/api/my/clips")).status === 502);
+
+  // Category names: the page that fills the memory still has its names.
+  let page = 0;
+  on["GET /clips"] = () => data(Array.from({ length: 20 }, (_, i) => ({ id: "c" + i, url: "", title: "", broadcaster_name: "", creator_name: "", view_count: 1, created_at: "", thumbnail_url: "", duration: 1, game_id: i === 0 ? "1" : String(page * 100 + i) })));
+  on["GET /games"] = (s) => data(s.q.getAll("id").map((id) => ({ id, name: "G" + id })));
+  let unnamed = 0;
+  for (page = 1; page <= 120; page++) unnamed += (await app("/api/channel/clips?broadcaster_id=1")).json.clips.filter((c, i) => c.game !== "G" + (i === 0 ? "1" : page * 100 + i)).length;
+  check("clips keep their category names however many have been seen", unnamed === 0, unnamed + " without");
+  console.error = quiet;
+
+  // Imgur asking for a pause
+  let imgur = 0, limited = true;
+  globalThis.fetch = async (u) => { imgur++; return limited ? new Response("", { status: 429 }) : Response.json({ data: { id: "x", title: "t", images: [{ id: "Pic0001" }] } }); };
+  lib.clearImgurCache();
+  const t0 = Date.now();
+  r = [await lib.fetchImgur("Limit01", t0), await lib.fetchImgur("Limit02", t0 + 1000)];
+  limited = false;
+  const after = await lib.fetchImgur("Limit01", t0 + 31000);
+  check("when Imgur limits requests it gets a short pause, and the album isn't held against", r.every((x) => !x.ok && x.status === 502) && after.ok && imgur === 2, JSON.stringify([r, after, imgur]));
+  globalThis.fetch = realFetch;
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

@@ -42,6 +42,36 @@ export interface ValidateResponse {
   expires_in: number;
 }
 
+/** Waits at most this long for Twitch. Token requests get longer: giving up on a refresh Twitch has already done loses its new token. */
+const HELIX_TIMEOUT_MS = 10_000;
+const TOKEN_TIMEOUT_MS = 20_000;
+const NO_ANSWER = "Twitch didn't answer in time (504).";
+
+/**
+ * Every request to Twitch goes through here, so a stalled connection ends in an ordinary error (never
+ * a 400 or 401: those mean the grant is bad). The body is read here too, so the limit covers all of it.
+ * Nothing is retried: after a timeout, a message or a clip may exist all the same.
+ */
+export async function twitchFetch(url: string | URL, init: RequestInit = {}, timeoutMs = HELIX_TIMEOUT_MS): Promise<Response> {
+  try {
+    const res = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+    return new Response(res.status === 204 || res.status === 304 ? null : await res.arrayBuffer(), { status: res.status });
+  } catch (err) {
+    if ((err as Error).name !== "TimeoutError" && (err as Error).name !== "AbortError") throw err;
+    throw new TwitchError(504, NO_ANSWER);
+  }
+}
+
+/** For what must not be done twice (messages, clips): a timeout says that it may have gone through. */
+async function sendOnce(url: string | URL, init: RequestInit): Promise<Response> {
+  try {
+    return await twitchFetch(url, init);
+  } catch (err) {
+    if (err instanceof TwitchError) throw new TwitchError(err.status, `${NO_ANSWER} It may have gone through anyway, so check before trying again.`);
+    throw err;
+  }
+}
+
 async function check(res: Response, what: string): Promise<Response> {
   if (res.ok) return res;
   let detail = "";
@@ -66,11 +96,11 @@ export function authorizeUrl(clientId: string, redirectUri: string, state: strin
 }
 
 async function tokenRequest(params: Record<string, string>, what: string): Promise<TokenResponse> {
-  const res = await fetch(`${ID_BASE}/token`, {
+  const res = await twitchFetch(`${ID_BASE}/token`, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams(params),
-  });
+  }, TOKEN_TIMEOUT_MS);
   return (await check(res, what)).json();
 }
 
@@ -100,14 +130,14 @@ export function refreshToken(env: Env, refresh: string): Promise<TokenResponse> 
 }
 
 export async function validateToken(accessToken: string): Promise<ValidateResponse> {
-  const res = await fetch(`${ID_BASE}/validate`, {
+  const res = await twitchFetch(`${ID_BASE}/validate`, {
     headers: { Authorization: `OAuth ${accessToken}` },
-  });
+  }, 5000);
   return (await check(res, "Token validation")).json();
 }
 
 export async function revokeToken(env: Env, accessToken: string): Promise<void> {
-  await fetch(`${ID_BASE}/revoke`, {
+  await twitchFetch(`${ID_BASE}/revoke`, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({ client_id: env.TWITCH_CLIENT_ID, token: accessToken }),
@@ -121,7 +151,7 @@ function helixHeaders(env: Env, accessToken: string): HeadersInit {
 /** Returns true if the channel (by login name) currently has a live stream. */
 export async function isLive(env: Env, accessToken: string, channel: string): Promise<boolean> {
   const url = `${API_BASE}/streams?user_login=${encodeURIComponent(channel)}&type=live`;
-  const res = await check(await fetch(url, { headers: helixHeaders(env, accessToken) }), "Get Streams");
+  const res = await check(await twitchFetch(url, { headers: helixHeaders(env, accessToken) }), "Get Streams");
   const body = (await res.json()) as { data: unknown[] };
   return body.data.length > 0;
 }
@@ -130,7 +160,7 @@ export async function isLive(env: Env, accessToken: string, channel: string): Pr
 export async function setChatColor(env: Env, accessToken: string, userId: string, color: string): Promise<void> {
   const url = `${API_BASE}/chat/color?user_id=${encodeURIComponent(userId)}&color=${encodeURIComponent(color)}`;
   await check(
-    await fetch(url, { method: "PUT", headers: helixHeaders(env, accessToken) }),
+    await twitchFetch(url, { method: "PUT", headers: helixHeaders(env, accessToken) }),
     "Update User Chat Color",
   );
 }
@@ -143,12 +173,16 @@ export interface TwitchUser {
 
 export async function getUser(env: Env, accessToken: string, login: string): Promise<TwitchUser | null> {
   const url = `${API_BASE}/users?login=${encodeURIComponent(login)}`;
-  const res = await check(await fetch(url, { headers: helixHeaders(env, accessToken) }), "Get Users");
+  const res = await check(await twitchFetch(url, { headers: helixHeaders(env, accessToken) }), "Get Users");
   const body = (await res.json()) as { data: TwitchUser[] };
   return body.data[0] ?? null;
 }
 
-/** Creates an EventSub subscription delivered to the browser's WebSocket session. */
+/**
+ * Creates an EventSub subscription delivered to the browser's WebSocket session. A 409 means this
+ * session already has it (an earlier answer got lost on the way), which is what we wanted: its id is
+ * in Twitch's message. The id is empty when it can't be found there.
+ */
 export async function createWebSocketSubscription(
   env: Env,
   accessToken: string,
@@ -157,19 +191,21 @@ export async function createWebSocketSubscription(
   sessionId: string,
   version = "1",
 ): Promise<string> {
-  const res = await check(
-    await fetch(`${API_BASE}/eventsub/subscriptions`, {
-      method: "POST",
-      headers: { ...helixHeaders(env, accessToken), "Content-Type": "application/json" },
-      body: JSON.stringify({ type, version, condition, transport: { method: "websocket", session_id: sessionId } }),
-    }),
-    `Subscribe to ${type}`,
-  );
+  const res = await twitchFetch(`${API_BASE}/eventsub/subscriptions`, {
+    method: "POST",
+    headers: { ...helixHeaders(env, accessToken), "Content-Type": "application/json" },
+    body: JSON.stringify({ type, version, condition, transport: { method: "websocket", session_id: sessionId } }),
+  });
+  if (res.status === 409) {
+    const body = (await res.json().catch(() => null)) as { message?: string } | null;
+    return /\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/i.exec(body?.message ?? "")?.[0] ?? "";
+  }
+  await check(res, `Subscribe to ${type}`);
   return ((await res.json()) as { data: { id: string }[] }).data[0].id;
 }
 
 export async function deleteSubscription(env: Env, accessToken: string, id: string): Promise<void> {
-  const res = await fetch(`${API_BASE}/eventsub/subscriptions?id=${encodeURIComponent(id)}`, {
+  const res = await twitchFetch(`${API_BASE}/eventsub/subscriptions?id=${encodeURIComponent(id)}`, {
     method: "DELETE",
     headers: helixHeaders(env, accessToken),
   });
@@ -191,7 +227,7 @@ export async function sendChatMessage(
   replyParentId?: string,
 ): Promise<SendResult> {
   const res = await check(
-    await fetch(`${API_BASE}/chat/messages`, {
+    await sendOnce(`${API_BASE}/chat/messages`, {
       method: "POST",
       headers: { ...helixHeaders(env, accessToken), "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -220,7 +256,7 @@ export async function getBadges(
   const headers = helixHeaders(env, accessToken);
   const [global, channel] = await Promise.all(
     [`${API_BASE}/chat/badges/global`, `${API_BASE}/chat/badges?broadcaster_id=${encodeURIComponent(broadcasterId)}`].map(
-      async (url) => ((await (await check(await fetch(url, { headers }), "Get Chat Badges")).json()) as { data: BadgeSet[] }).data,
+      async (url) => ((await (await check(await twitchFetch(url, { headers }), "Get Chat Badges")).json()) as { data: BadgeSet[] }).data,
     ),
   );
   const out: Record<string, { url: string; title: string; description?: string }> = {};
@@ -252,7 +288,7 @@ export async function getUserEmotes(
     url.searchParams.set("user_id", userId);
     url.searchParams.set("broadcaster_id", broadcasterId);
     if (cursor) url.searchParams.set("after", cursor);
-    const res = await check(await fetch(url, { headers: helixHeaders(env, accessToken) }), "Get User Emotes");
+    const res = await check(await twitchFetch(url, { headers: helixHeaders(env, accessToken) }), "Get User Emotes");
     const body = (await res.json()) as { data: UserEmote[]; pagination?: { cursor?: string } };
     out.push(...body.data);
     cursor = body.pagination?.cursor;
@@ -270,7 +306,7 @@ export async function getModeratedChannelIds(env: Env, accessToken: string, user
     url.searchParams.set("user_id", userId);
     url.searchParams.set("first", "100");
     if (cursor) url.searchParams.set("after", cursor);
-    const res = await check(await fetch(url, { headers: helixHeaders(env, accessToken) }), "Get Moderated Channels");
+    const res = await check(await twitchFetch(url, { headers: helixHeaders(env, accessToken) }), "Get Moderated Channels");
     const body = (await res.json()) as { data: { broadcaster_id: string }[]; pagination?: { cursor?: string } };
     out.push(...body.data.map((c) => c.broadcaster_id));
     cursor = body.pagination?.cursor;
@@ -291,7 +327,7 @@ export async function deleteChatMessages(
   url.searchParams.set("broadcaster_id", broadcasterId);
   url.searchParams.set("moderator_id", moderatorId);
   if (messageId) url.searchParams.set("message_id", messageId);
-  await check(await fetch(url, { method: "DELETE", headers: helixHeaders(env, accessToken) }), "Delete Chat Messages");
+  await check(await twitchFetch(url, { method: "DELETE", headers: helixHeaders(env, accessToken) }), "Delete Chat Messages");
 }
 
 /** Bans a user, or times them out when duration (seconds) is given. */
@@ -308,7 +344,7 @@ export async function banUser(
   url.searchParams.set("broadcaster_id", broadcasterId);
   url.searchParams.set("moderator_id", moderatorId);
   await check(
-    await fetch(url, {
+    await twitchFetch(url, {
       method: "POST",
       headers: { ...helixHeaders(env, accessToken), "Content-Type": "application/json" },
       body: JSON.stringify({ data: { user_id: userId, ...(duration ? { duration } : {}), ...(reason ? { reason } : {}) } }),
@@ -329,7 +365,7 @@ export async function unbanUser(
   url.searchParams.set("broadcaster_id", broadcasterId);
   url.searchParams.set("moderator_id", moderatorId);
   url.searchParams.set("user_id", userId);
-  await check(await fetch(url, { method: "DELETE", headers: helixHeaders(env, accessToken) }), "Unban");
+  await check(await twitchFetch(url, { method: "DELETE", headers: helixHeaders(env, accessToken) }), "Unban");
 }
 
 export interface TwitchUserProfile {
@@ -357,19 +393,19 @@ export interface ChannelInfo {
 /** A channel's current title, category, tags, language and content labels (public). */
 export async function getChannelInfo(env: Env, accessToken: string, broadcasterId: string): Promise<ChannelInfo | null> {
   const url = `${API_BASE}/channels?broadcaster_id=${encodeURIComponent(broadcasterId)}`;
-  const res = await check(await fetch(url, { headers: helixHeaders(env, accessToken) }), "Get Channel Information");
+  const res = await check(await twitchFetch(url, { headers: helixHeaders(env, accessToken) }), "Get Channel Information");
   return ((await res.json()) as { data: ChannelInfo[] }).data[0] ?? null;
 }
 
 export async function getProfileByLogin(env: Env, accessToken: string, login: string): Promise<TwitchUserProfile | null> {
   const url = `${API_BASE}/users?login=${encodeURIComponent(login)}`;
-  const res = await check(await fetch(url, { headers: helixHeaders(env, accessToken) }), "Get Users");
+  const res = await check(await twitchFetch(url, { headers: helixHeaders(env, accessToken) }), "Get Users");
   return ((await res.json()) as { data: TwitchUserProfile[] }).data[0] ?? null;
 }
 
 export async function getUserById(env: Env, accessToken: string, id: string): Promise<TwitchUserProfile | null> {
   const url = `${API_BASE}/users?id=${encodeURIComponent(id)}`;
-  const res = await check(await fetch(url, { headers: helixHeaders(env, accessToken) }), "Get Users");
+  const res = await check(await twitchFetch(url, { headers: helixHeaders(env, accessToken) }), "Get Users");
   return ((await res.json()) as { data: TwitchUserProfile[] }).data[0] ?? null;
 }
 
@@ -379,7 +415,7 @@ export async function getDisplayNames(env: Env, accessToken: string, ids: string
   for (let i = 0; i < ids.length; i += 100) {
     const url = new URL(`${API_BASE}/users`);
     for (const id of ids.slice(i, i + 100)) url.searchParams.append("id", id);
-    const res = await check(await fetch(url, { headers: helixHeaders(env, accessToken) }), "Get Users");
+    const res = await check(await twitchFetch(url, { headers: helixHeaders(env, accessToken) }), "Get Users");
     for (const u of ((await res.json()) as { data: { id: string; display_name: string }[] }).data) out.set(u.id, u.display_name);
   }
   return out;
@@ -393,7 +429,7 @@ export async function getFollowedAt(
   userId: string,
 ): Promise<string | null> {
   const url = `${API_BASE}/channels/followers?broadcaster_id=${encodeURIComponent(broadcasterId)}&user_id=${encodeURIComponent(userId)}`;
-  const res = await check(await fetch(url, { headers: helixHeaders(env, accessToken) }), "Get Channel Followers");
+  const res = await check(await twitchFetch(url, { headers: helixHeaders(env, accessToken) }), "Get Channel Followers");
   return ((await res.json()) as { data: { followed_at: string }[] }).data[0]?.followed_at ?? null;
 }
 
@@ -406,7 +442,7 @@ export async function manageHeldMessage(
   action: "ALLOW" | "DENY",
 ): Promise<void> {
   await check(
-    await fetch(`${API_BASE}/moderation/automod/message`, {
+    await twitchFetch(`${API_BASE}/moderation/automod/message`, {
       method: "POST",
       headers: { ...helixHeaders(env, accessToken), "Content-Type": "application/json" },
       body: JSON.stringify({ user_id: moderatorId, msg_id: messageId, action }),
@@ -431,7 +467,7 @@ export async function getChatSettings(
   broadcasterId: string,
 ): Promise<ChatSettings | null> {
   const url = `${API_BASE}/chat/settings?broadcaster_id=${encodeURIComponent(broadcasterId)}`;
-  const res = await check(await fetch(url, { headers: helixHeaders(env, accessToken) }), "Get Chat Settings");
+  const res = await check(await twitchFetch(url, { headers: helixHeaders(env, accessToken) }), "Get Chat Settings");
   return ((await res.json()) as { data: ChatSettings[] }).data[0] ?? null;
 }
 
@@ -445,7 +481,7 @@ export async function updateChatSettings(
 ): Promise<ChatSettings | null> {
   const url = `${API_BASE}/chat/settings?broadcaster_id=${encodeURIComponent(broadcasterId)}&moderator_id=${encodeURIComponent(moderatorId)}`;
   const res = await check(
-    await fetch(url, {
+    await twitchFetch(url, {
       method: "PATCH",
       headers: { ...helixHeaders(env, accessToken), "Content-Type": "application/json" },
       body: JSON.stringify(patch),
@@ -469,7 +505,7 @@ export async function getStreamsByIds(env: Env, accessToken: string, ids: string
   const url = new URL(`${API_BASE}/streams`);
   for (const id of ids.slice(0, 100)) url.searchParams.append("user_id", id);
   url.searchParams.set("first", "100");
-  const res = await check(await fetch(url, { headers: helixHeaders(env, accessToken) }), "Get Streams");
+  const res = await check(await twitchFetch(url, { headers: helixHeaders(env, accessToken) }), "Get Streams");
   return ((await res.json()) as { data: StreamInfo[] }).data;
 }
 
@@ -480,7 +516,7 @@ export interface Cheermote {
 
 export async function getCheermotes(env: Env, accessToken: string, broadcasterId: string): Promise<Cheermote[]> {
   const url = `${API_BASE}/bits/cheermotes?broadcaster_id=${encodeURIComponent(broadcasterId)}`;
-  const res = await check(await fetch(url, { headers: helixHeaders(env, accessToken) }), "Get Cheermotes");
+  const res = await check(await twitchFetch(url, { headers: helixHeaders(env, accessToken) }), "Get Cheermotes");
   return ((await res.json()) as { data: Cheermote[] }).data;
 }
 
@@ -510,7 +546,7 @@ export async function getClipsPage(
   if (opts.startedAt) url.searchParams.set("started_at", opts.startedAt);
   if (opts.endedAt) url.searchParams.set("ended_at", opts.endedAt);
   if (opts.after) url.searchParams.set("after", opts.after);
-  const res = await check(await fetch(url, { headers: helixHeaders(env, accessToken) }), "Get Clips");
+  const res = await check(await twitchFetch(url, { headers: helixHeaders(env, accessToken) }), "Get Clips");
   const body = (await res.json()) as { data: Clip[]; pagination?: { cursor?: string } };
   return { clips: body.data, cursor: body.pagination?.cursor ?? null };
 }
@@ -520,7 +556,7 @@ export async function getClipsByIds(env: Env, accessToken: string, ids: string[]
   if (!ids.length) return [];
   const url = new URL(`${API_BASE}/clips`);
   for (const id of ids.slice(0, 100)) url.searchParams.append("id", id);
-  const res = await check(await fetch(url, { headers: helixHeaders(env, accessToken) }), "Get Clips");
+  const res = await check(await twitchFetch(url, { headers: helixHeaders(env, accessToken) }), "Get Clips");
   return ((await res.json()) as { data: Clip[] }).data;
 }
 
@@ -548,7 +584,7 @@ export async function getVideosPage(
   url.searchParams.set("sort", opts.sort);
   url.searchParams.set("first", String(opts.first));
   if (opts.after) url.searchParams.set("after", opts.after);
-  const res = await check(await fetch(url, { headers: helixHeaders(env, accessToken) }), "Get Videos");
+  const res = await check(await twitchFetch(url, { headers: helixHeaders(env, accessToken) }), "Get Videos");
   const body = (await res.json()) as { data: Video[]; pagination?: { cursor?: string } };
   return { videos: body.data, cursor: body.pagination?.cursor ?? null };
 }
@@ -559,7 +595,7 @@ export async function getGameNames(env: Env, accessToken: string, ids: string[])
   if (!ids.length) return out;
   const url = new URL(`${API_BASE}/games`);
   for (const id of ids.slice(0, 100)) url.searchParams.append("id", id);
-  const res = await check(await fetch(url, { headers: helixHeaders(env, accessToken) }), "Get Games");
+  const res = await check(await twitchFetch(url, { headers: helixHeaders(env, accessToken) }), "Get Games");
   for (const g of ((await res.json()) as { data: { id: string; name: string }[] }).data) out.set(g.id, g.name);
   return out;
 }
@@ -579,36 +615,39 @@ export async function createClip(
   url.searchParams.set("broadcaster_id", broadcasterId);
   if (opts.title) url.searchParams.set("title", opts.title);
   if (opts.duration) url.searchParams.set("duration", String(opts.duration));
-  const res = await check(await fetch(url, { method: "POST", headers: helixHeaders(env, accessToken) }), "Create Clip");
+  const res = await check(await sendOnce(url, { method: "POST", headers: helixHeaders(env, accessToken) }), "Create Clip");
   return ((await res.json()) as { data: { id: string; edit_url: string }[] }).data[0];
 }
 
 export async function getClip(env: Env, accessToken: string, id: string): Promise<Clip | null> {
   const url = `${API_BASE}/clips?id=${encodeURIComponent(id)}`;
-  const res = await check(await fetch(url, { headers: helixHeaders(env, accessToken) }), "Get Clips");
+  const res = await check(await twitchFetch(url, { headers: helixHeaders(env, accessToken) }), "Get Clips");
   return ((await res.json()) as { data: Clip[] }).data[0] ?? null;
 }
 
 export async function getGameName(env: Env, accessToken: string, id: string): Promise<string | null> {
   const url = `${API_BASE}/games?id=${encodeURIComponent(id)}`;
-  const res = await check(await fetch(url, { headers: helixHeaders(env, accessToken) }), "Get Games");
+  const res = await check(await twitchFetch(url, { headers: helixHeaders(env, accessToken) }), "Get Games");
   return ((await res.json()) as { data: { name: string }[] }).data[0]?.name ?? null;
 }
 
+/** A list that was read page by page. `more`: there was still more than we're prepared to fetch. */
+export interface Paged<T> { items: T[]; more: boolean }
+
 /** Pages through a Helix list endpoint (100 per page, at most maxPages pages). */
-async function allPages<T>(env: Env, accessToken: string, url: URL, what: string, maxPages: number): Promise<T[]> {
+async function allPages<T>(env: Env, accessToken: string, url: URL, what: string, maxPages: number): Promise<Paged<T>> {
   const out: T[] = [];
   let cursor: string | undefined;
   url.searchParams.set("first", "100");
   for (let page = 0; page < maxPages; page++) {
     if (cursor) url.searchParams.set("after", cursor);
-    const res = await check(await fetch(url, { headers: helixHeaders(env, accessToken) }), what);
+    const res = await check(await twitchFetch(url, { headers: helixHeaders(env, accessToken) }), what);
     const body = (await res.json()) as { data: T[]; pagination?: { cursor?: string } };
     out.push(...body.data);
     cursor = body.pagination?.cursor;
     if (!cursor) break;
   }
-  return out;
+  return { items: out, more: !!cursor };
 }
 
 /** Channels the user follows, most recently followed first. Needs user:read:follows. */
@@ -616,7 +655,7 @@ export function getFollowedChannels(
   env: Env,
   accessToken: string,
   userId: string,
-): Promise<{ broadcaster_id: string; broadcaster_login: string; broadcaster_name: string }[]> {
+): Promise<Paged<{ broadcaster_id: string; broadcaster_login: string; broadcaster_name: string }>> {
   const url = new URL(`${API_BASE}/channels/followed`);
   url.searchParams.set("user_id", userId);
   return allPages(env, accessToken, url, "Get Followed Channels", 20);
@@ -627,7 +666,7 @@ export function getFollowedStreams(
   env: Env,
   accessToken: string,
   userId: string,
-): Promise<(StreamInfo & { user_login: string; user_name: string })[]> {
+): Promise<Paged<StreamInfo & { user_login: string; user_name: string }>> {
   const url = new URL(`${API_BASE}/streams/followed`);
   url.searchParams.set("user_id", userId);
   return allPages(env, accessToken, url, "Get Followed Streams", 5);
@@ -643,26 +682,26 @@ const withJson = (env: Env, accessToken: string): HeadersInit => ({ ...helixHead
 
 export async function sendShoutout(env: Env, accessToken: string, fromId: string, toId: string, moderatorId: string): Promise<void> {
   const q = new URLSearchParams({ from_broadcaster_id: fromId, to_broadcaster_id: toId, moderator_id: moderatorId });
-  await check(await fetch(`${API_BASE}/chat/shoutouts?${q}`, { method: "POST", headers: helixHeaders(env, accessToken) }), "Send Shoutout");
+  await check(await sendOnce(`${API_BASE}/chat/shoutouts?${q}`, { method: "POST", headers: helixHeaders(env, accessToken) }), "Send Shoutout");
 }
 
 export async function sendAnnouncement(env: Env, accessToken: string, broadcasterId: string, moderatorId: string, message: string, color: string): Promise<void> {
   await check(
-    await fetch(`${API_BASE}/chat/announcements?${modParams(broadcasterId, moderatorId)}`, { method: "POST", headers: withJson(env, accessToken), body: JSON.stringify({ message, color }) }),
+    await sendOnce(`${API_BASE}/chat/announcements?${modParams(broadcasterId, moderatorId)}`, { method: "POST", headers: withJson(env, accessToken), body: JSON.stringify({ message, color }) }),
     "Send Announcement",
   );
 }
 
 export async function warnUser(env: Env, accessToken: string, broadcasterId: string, moderatorId: string, userId: string, reason: string): Promise<void> {
   await check(
-    await fetch(`${API_BASE}/moderation/warnings?${modParams(broadcasterId, moderatorId)}`, {
+    await twitchFetch(`${API_BASE}/moderation/warnings?${modParams(broadcasterId, moderatorId)}`, {
       method: "POST", headers: withJson(env, accessToken), body: JSON.stringify({ data: { user_id: userId, reason } }),
     }),
     "Warn User",
   );
 }
 
-export async function getBlockedTerms(env: Env, accessToken: string, broadcasterId: string, moderatorId: string): Promise<{ id: string; text: string; created_at: string }[]> {
+export async function getBlockedTerms(env: Env, accessToken: string, broadcasterId: string, moderatorId: string): Promise<Paged<{ id: string; text: string; created_at: string }>> {
   const url = new URL(`${API_BASE}/moderation/blocked_terms`);
   for (const [k, v] of modParams(broadcasterId, moderatorId)) url.searchParams.set(k, v);
   url.searchParams.set("first", "100");
@@ -671,20 +710,20 @@ export async function getBlockedTerms(env: Env, accessToken: string, broadcaster
 
 export interface BanRow { user_id: string; user_login: string; user_name: string; expires_at: string; created_at: string; reason: string; moderator_login: string; moderator_name: string }
 
-/** One page (100) of a channel's banned and timed-out users. Needs moderator:manage:banned_users (or moderation:read). */
+/** One page (100) of a channel's banned and timed-out users. Twitch only gives it to the broadcaster: broadcasterId must be the token's own user. Needs moderator:manage:banned_users (or moderation:read). */
 export async function getBannedUsers(env: Env, accessToken: string, broadcasterId: string, after?: string): Promise<{ data: BanRow[]; cursor: string | null }> {
   const url = new URL(`${API_BASE}/moderation/banned`);
   url.searchParams.set("broadcaster_id", broadcasterId);
   url.searchParams.set("first", "100");
   if (after) url.searchParams.set("after", after);
-  const res = await check(await fetch(url, { headers: helixHeaders(env, accessToken) }), "Get Banned Users");
+  const res = await check(await twitchFetch(url, { headers: helixHeaders(env, accessToken) }), "Get Banned Users");
   const body = (await res.json()) as { data: BanRow[]; pagination?: { cursor?: string } };
   return { data: body.data, cursor: body.pagination?.cursor ?? null };
 }
 
 export async function addBlockedTerm(env: Env, accessToken: string, broadcasterId: string, moderatorId: string, text: string): Promise<{ id: string; text: string; created_at: string }> {
   const res = await check(
-    await fetch(`${API_BASE}/moderation/blocked_terms?${modParams(broadcasterId, moderatorId)}`, { method: "POST", headers: withJson(env, accessToken), body: JSON.stringify({ text }) }),
+    await twitchFetch(`${API_BASE}/moderation/blocked_terms?${modParams(broadcasterId, moderatorId)}`, { method: "POST", headers: withJson(env, accessToken), body: JSON.stringify({ text }) }),
     "Add Blocked Term",
   );
   return ((await res.json()) as { data: { id: string; text: string; created_at: string }[] }).data[0];
@@ -692,19 +731,19 @@ export async function addBlockedTerm(env: Env, accessToken: string, broadcasterI
 
 export async function removeBlockedTerm(env: Env, accessToken: string, broadcasterId: string, moderatorId: string, id: string): Promise<void> {
   await check(
-    await fetch(`${API_BASE}/moderation/blocked_terms?${modParams(broadcasterId, moderatorId, { id })}`, { method: "DELETE", headers: helixHeaders(env, accessToken) }),
+    await twitchFetch(`${API_BASE}/moderation/blocked_terms?${modParams(broadcasterId, moderatorId, { id })}`, { method: "DELETE", headers: helixHeaders(env, accessToken) }),
     "Remove Blocked Term",
   );
 }
 
 export async function getShieldMode(env: Env, accessToken: string, broadcasterId: string, moderatorId: string): Promise<boolean> {
-  const res = await check(await fetch(`${API_BASE}/moderation/shield_mode?${modParams(broadcasterId, moderatorId)}`, { headers: helixHeaders(env, accessToken) }), "Get Shield Mode");
+  const res = await check(await twitchFetch(`${API_BASE}/moderation/shield_mode?${modParams(broadcasterId, moderatorId)}`, { headers: helixHeaders(env, accessToken) }), "Get Shield Mode");
   return !!((await res.json()) as { data: { is_active: boolean }[] }).data[0]?.is_active;
 }
 
 export async function setShieldMode(env: Env, accessToken: string, broadcasterId: string, moderatorId: string, active: boolean): Promise<boolean> {
   const res = await check(
-    await fetch(`${API_BASE}/moderation/shield_mode?${modParams(broadcasterId, moderatorId)}`, { method: "PUT", headers: withJson(env, accessToken), body: JSON.stringify({ is_active: active }) }),
+    await twitchFetch(`${API_BASE}/moderation/shield_mode?${modParams(broadcasterId, moderatorId)}`, { method: "PUT", headers: withJson(env, accessToken), body: JSON.stringify({ is_active: active }) }),
     "Update Shield Mode",
   );
   return !!((await res.json()) as { data: { is_active: boolean }[] }).data[0]?.is_active;
@@ -714,13 +753,13 @@ export async function setShieldMode(env: Env, accessToken: string, broadcasterId
 export async function setSuspicious(env: Env, accessToken: string, broadcasterId: string, moderatorId: string, userId: string, status: "ACTIVE_MONITORING" | "RESTRICTED" | "NONE"): Promise<void> {
   if (status === "NONE") {
     await check(
-      await fetch(`${API_BASE}/moderation/suspicious_users?${modParams(broadcasterId, moderatorId, { user_id: userId })}`, { method: "DELETE", headers: helixHeaders(env, accessToken) }),
+      await twitchFetch(`${API_BASE}/moderation/suspicious_users?${modParams(broadcasterId, moderatorId, { user_id: userId })}`, { method: "DELETE", headers: helixHeaders(env, accessToken) }),
       "Remove Suspicious Status",
     );
     return;
   }
   await check(
-    await fetch(`${API_BASE}/moderation/suspicious_users?${modParams(broadcasterId, moderatorId)}`, {
+    await twitchFetch(`${API_BASE}/moderation/suspicious_users?${modParams(broadcasterId, moderatorId)}`, {
       method: "POST", headers: withJson(env, accessToken), body: JSON.stringify({ user_id: userId, status }),
     }),
     "Add Suspicious Status",
@@ -729,7 +768,7 @@ export async function setSuspicious(env: Env, accessToken: string, broadcasterId
 
 export interface RawUnbanRequest { id: string; user_id: string; user_login: string; user_name: string; text: string; created_at: string; status: string }
 
-export async function getUnbanRequests(env: Env, accessToken: string, broadcasterId: string, moderatorId: string): Promise<RawUnbanRequest[]> {
+export async function getUnbanRequests(env: Env, accessToken: string, broadcasterId: string, moderatorId: string): Promise<Paged<RawUnbanRequest>> {
   const url = new URL(`${API_BASE}/moderation/unban_requests`);
   for (const [k, v] of modParams(broadcasterId, moderatorId, { status: "pending", first: "50" })) url.searchParams.set(k, v);
   return allPages(env, accessToken, url, "Get Unban Requests", 2);
@@ -738,39 +777,39 @@ export async function getUnbanRequests(env: Env, accessToken: string, broadcaste
 export async function resolveUnbanRequest(env: Env, accessToken: string, broadcasterId: string, moderatorId: string, id: string, status: "approved" | "denied", text?: string): Promise<void> {
   const extra: Record<string, string> = { unban_request_id: id, status };
   if (text) extra.resolution_text = text;
-  await check(await fetch(`${API_BASE}/moderation/unban_requests?${modParams(broadcasterId, moderatorId, extra)}`, { method: "PATCH", headers: helixHeaders(env, accessToken) }), "Resolve Unban Request");
+  await check(await twitchFetch(`${API_BASE}/moderation/unban_requests?${modParams(broadcasterId, moderatorId, extra)}`, { method: "PATCH", headers: helixHeaders(env, accessToken) }), "Resolve Unban Request");
 }
 
 /** Who's in chat (first page of up to 1000 names, plus the total). */
 export async function getChatters(env: Env, accessToken: string, broadcasterId: string, moderatorId: string): Promise<{ total: number; names: string[] }> {
-  const res = await check(await fetch(`${API_BASE}/chat/chatters?${modParams(broadcasterId, moderatorId, { first: "1000" })}`, { headers: helixHeaders(env, accessToken) }), "Get Chatters");
+  const res = await check(await twitchFetch(`${API_BASE}/chat/chatters?${modParams(broadcasterId, moderatorId, { first: "1000" })}`, { headers: helixHeaders(env, accessToken) }), "Get Chatters");
   const body = (await res.json()) as { data: { user_name: string }[]; total: number };
   return { total: body.total, names: body.data.map((c) => c.user_name) };
 }
 
 /** Whether the user subscribes to the channel (null if not, or if the channel can't have subscribers). */
 export async function checkSubscription(env: Env, accessToken: string, broadcasterId: string, userId: string): Promise<{ tier: string; is_gift: boolean; gifter_name?: string } | null> {
-  const res = await fetch(`${API_BASE}/subscriptions/user?broadcaster_id=${encodeURIComponent(broadcasterId)}&user_id=${encodeURIComponent(userId)}`, { headers: helixHeaders(env, accessToken) });
+  const res = await twitchFetch(`${API_BASE}/subscriptions/user?broadcaster_id=${encodeURIComponent(broadcasterId)}&user_id=${encodeURIComponent(userId)}`, { headers: helixHeaders(env, accessToken) });
   if (res.status === 404 || res.status === 400) return null; // 404: not subscribed; 400: not a partner or affiliate
   await check(res, "Check User Subscription");
   return ((await res.json()) as { data: { tier: string; is_gift: boolean; gifter_name?: string }[] }).data[0] ?? null;
 }
 
-export async function getBlockedUsers(env: Env, accessToken: string, userId: string): Promise<{ user_id: string; user_login: string; display_name: string }[]> {
+export async function getBlockedUsers(env: Env, accessToken: string, userId: string): Promise<Paged<{ user_id: string; user_login: string; display_name: string }>> {
   const url = new URL(`${API_BASE}/users/blocks`);
   url.searchParams.set("broadcaster_id", userId);
   url.searchParams.set("first", "100");
-  return allPages(env, accessToken, url, "Get User Block List", 10);
+  return allPages(env, accessToken, url, "Get User Block List", 30);
 }
 
 export async function setBlocked(env: Env, accessToken: string, targetId: string, block: boolean): Promise<void> {
   const url = `${API_BASE}/users/blocks?target_user_id=${encodeURIComponent(targetId)}`;
-  await check(await fetch(url, { method: block ? "PUT" : "DELETE", headers: helixHeaders(env, accessToken) }), block ? "Block User" : "Unblock User");
+  await check(await twitchFetch(url, { method: block ? "PUT" : "DELETE", headers: helixHeaders(env, accessToken) }), block ? "Block User" : "Unblock User");
 }
 
 export async function sendWhisper(env: Env, accessToken: string, fromId: string, toId: string, message: string): Promise<void> {
   const q = new URLSearchParams({ from_user_id: fromId, to_user_id: toId });
-  await check(await fetch(`${API_BASE}/whispers?${q}`, { method: "POST", headers: withJson(env, accessToken), body: JSON.stringify({ message }) }), "Send Whisper");
+  await check(await sendOnce(`${API_BASE}/whispers?${q}`, { method: "POST", headers: withJson(env, accessToken), body: JSON.stringify({ message }) }), "Send Whisper");
 }
 
 // ---------- discovery (public: app token) ----------
@@ -783,7 +822,7 @@ export async function searchChannels(env: Env, accessToken: string, query: strin
   url.searchParams.set("first", "20");
   if (liveOnly) url.searchParams.set("live_only", "true");
   if (after) url.searchParams.set("after", after);
-  const body = (await (await check(await fetch(url, { headers: helixHeaders(env, accessToken) }), "Search Channels")).json()) as { data: RawChannelHit[]; pagination?: { cursor?: string } };
+  const body = (await (await check(await twitchFetch(url, { headers: helixHeaders(env, accessToken) }), "Search Channels")).json()) as { data: RawChannelHit[]; pagination?: { cursor?: string } };
   return { channels: body.data, cursor: body.pagination?.cursor ?? null };
 }
 
@@ -793,7 +832,7 @@ export async function searchCategories(env: Env, accessToken: string, query: str
   const url = new URL(`${API_BASE}/search/categories`);
   url.searchParams.set("query", query);
   url.searchParams.set("first", "10");
-  return ((await (await check(await fetch(url, { headers: helixHeaders(env, accessToken) }), "Search Categories")).json()) as { data: RawCategory[] }).data;
+  return ((await (await check(await twitchFetch(url, { headers: helixHeaders(env, accessToken) }), "Search Categories")).json()) as { data: RawCategory[] }).data;
 }
 
 export interface RawStreamRow { user_id: string; user_login: string; user_name: string; title: string; game_name: string; viewer_count: number; started_at: string; thumbnail_url: string; language: string }
@@ -805,7 +844,7 @@ export async function getTopStreams(env: Env, accessToken: string, gameId?: stri
   url.searchParams.set("type", "live");
   if (gameId) url.searchParams.set("game_id", gameId);
   if (after) url.searchParams.set("after", after);
-  const body = (await (await check(await fetch(url, { headers: helixHeaders(env, accessToken) }), "Get Streams")).json()) as { data: RawStreamRow[]; pagination?: { cursor?: string } };
+  const body = (await (await check(await twitchFetch(url, { headers: helixHeaders(env, accessToken) }), "Get Streams")).json()) as { data: RawStreamRow[]; pagination?: { cursor?: string } };
   return { streams: body.data, cursor: body.pagination?.cursor ?? null };
 }
 
@@ -814,7 +853,7 @@ export interface RawSegment { id: string; start_time: string; end_time: string |
 /** A channel's upcoming stream schedule (empty when it has none). */
 export async function getSchedule(env: Env, accessToken: string, broadcasterId: string): Promise<RawSegment[]> {
   const url = `${API_BASE}/schedule?broadcaster_id=${encodeURIComponent(broadcasterId)}&first=10`;
-  const res = await fetch(url, { headers: helixHeaders(env, accessToken) });
+  const res = await twitchFetch(url, { headers: helixHeaders(env, accessToken) });
   if (res.status === 404) return [];
   await check(res, "Get Schedule");
   return ((await res.json()) as { data: { segments: RawSegment[] | null } }).data.segments ?? [];

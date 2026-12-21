@@ -550,7 +550,7 @@ function closeTab(tab, opts = {}) {
   dropChatEmbed(tab.login);
   tab.list.remove();
   tab.tabEl.wrap.remove();
-  if (tab.subIds.length) api("/api/chat/unsubscribe", { ids: tab.subIds });
+  if (tab.subIds.length) leaveChannel(tab.login, tab.subIds);
   if (active === tab) {
     active = null;
     const next = tabs.values().next().value;
@@ -848,6 +848,14 @@ function updateTitle() {
   }
 }
 
+const leaving = new Map(); // login -> its unsubscribe request in flight
+/** Ends a channel's subscriptions. Joining it again waits for this, or Twitch would answer with the ones about to go. */
+function leaveChannel(login, ids) {
+  const p = Promise.all([leaving.get(login), api("/api/chat/unsubscribe", { ids })])
+    .finally(() => { if (leaving.get(login) === p) leaving.delete(login); });
+  leaving.set(login, p);
+}
+
 let joinRetryMs = 5000;
 /** Joins every tab on a new socket: the open one first, then the rest a few at a time (each join is ~10 Twitch calls). */
 async function subscribeAll() {
@@ -863,10 +871,14 @@ async function subscribeTab(tab) {
   const sid = sessionId;
   if (!sid || tab.joining === sid) return;
   tab.joining = sid;
+  if (leaving.has(tab.login)) {
+    await leaving.get(tab.login);
+    if (tabs.get(tab.login) !== tab || sid !== sessionId) { if (tab.joining === sid) tab.joining = null; return; }
+  }
   const r = await api("/api/chat/subscribe", { channel: tab.login, session_id: sid, mod_log: !!settings.modLog });
   tab.joining = null;
   if (!tabs.has(tab.login)) {
-    if (r.ok) api("/api/chat/unsubscribe", { ids: r.subscriptionIds });
+    if (r.ok) leaveChannel(tab.login, r.subscriptionIds);
     return;
   }
   if (sid !== sessionId) return; // the socket changed; the new welcome resubscribes
@@ -890,7 +902,8 @@ async function subscribeTab(tab) {
   // Pin the backfill window now: live messages arriving meanwhile must not narrow it.
   const range = { since: rejoin ? tab.lastTs : 0, until: Date.now() };
   tab.broadcaster = r.broadcaster;
-  tab.isMod = r.isMod;
+  if (!r.modUnknown) tab.isMod = r.isMod; // (when Twitch couldn't say, go by what we knew and ask again)
+  else recheckMod(tab);
   tab.subIds = r.subscriptionIds || [];
   tab.joined = true;
   tab.settings = r.settings || tab.settings || null;
@@ -900,6 +913,7 @@ async function subscribeTab(tab) {
   // Messages we missed (or, on first join, recent history) get inserted above this line.
   const marker = sysLine(tab, (rejoin ? "Reconnected to #" : "Joined #") + r.broadcaster.name + "." +
     (r.isMod && !rejoin ? " You're a moderator here" + (r.automod ? "; AutoMod queue is on." : ".") : ""));
+  noteModLog(tab, r);
   if (tab === active) { updateComposer(); renderInfo(); }
   refreshStreamsSoon();
   if (!tab.loadedExtras) {
@@ -912,6 +926,41 @@ async function subscribeTab(tab) {
     if (!rejoin && tab !== active) tab.pendingHistory = { ...range, marker };
     else backfill(tab, { ...range, marker });
   } else if (settings.history == null) askHistory(tab);
+}
+
+/** Says once per tab when the moderator log you asked for isn't running in a channel you moderate. */
+function noteModLog(tab, r) {
+  if (!settings.modLog || !r.isMod || !r.feeds || r.feeds.modLog || tab.modLogNoted) return;
+  tab.modLogNoted = true;
+  window.toolsModLogOff?.(tab);
+}
+
+/** Twitch couldn't say whether you moderate this channel when it was joined: ask again, for the moderator part only. */
+function recheckMod(tab, tries = 0) {
+  const sid = sessionId;
+  setTimeout(async () => {
+    const gone = () => tabs.get(tab.login) !== tab || sid !== sessionId;
+    if (gone()) return;
+    const r = await api("/api/chat/subscribe", { channel: tab.login, session_id: sid, mod_log: !!settings.modLog, mod_only: true });
+    if (gone()) {
+      if (r.ok && !tabs.has(tab.login) && r.subscriptionIds.length) leaveChannel(tab.login, r.subscriptionIds);
+      return;
+    }
+    if (!r.ok || r.modUnknown) {
+      if (tries < 3) recheckMod(tab, tries + 1);
+      else sysLine(tab, "Couldn't check whether you moderate #" + tab.login + ", so moderator tools may be missing. Close the tab and open it again to retry.", "err");
+      return;
+    }
+    const was = tab.isMod;
+    tab.isMod = r.isMod;
+    tab.subIds.push(...r.subscriptionIds);
+    tab.automod = !!r.automod;
+    tab.feeds = r.feeds || {};
+    if (r.isMod && !was) sysLine(tab, "You're a moderator here" + (r.automod ? "; AutoMod queue is on." : "."));
+    noteModLog(tab, r);
+    updateTabEl(tab);
+    if (tab === active) { updateComposer(); renderInfo(); }
+  }, Math.min(60000, joinRetryMs * 2 ** tries));
 }
 
 /**
@@ -3712,10 +3761,11 @@ function renderFollowBtn() {
   btn.hidden = !known;
   if (!known) { if (tab && tab.broadcaster && me && !following) loadFollowing().then(renderFollowBtn); return; }
   const on = following.channels.some((c) => c.id === tab.broadcaster.id);
+  const unsure = !on && !!following.more; // not in the part of a very long list that was fetched
   btn.classList.toggle("on", on);
-  btn.setAttribute("aria-pressed", String(on));
+  btn.setAttribute("aria-pressed", unsure ? "mixed" : String(on));
   const name = tab.broadcaster.name;
-  btn.title = btn.ariaLabel = on ? "You follow " + name + ". Open Twitch to unfollow." : "Follow " + name + " on Twitch";
+  btn.title = btn.ariaLabel = on ? "You follow " + name + ". Open Twitch to unfollow." : unsure ? "Open " + name + " on Twitch to follow or unfollow" : "Follow " + name + " on Twitch";
 }
 
 $("follow-btn").addEventListener("click", () => {
@@ -3842,6 +3892,7 @@ async function loadBrowse(reset) {
   if (browse !== b || b.req !== req) return; // closed, or a newer filter owns the list now
   b.loading = false;
   const list = kind === "clip" ? r.clips : kind === "segment" ? r.segments : r.videos;
+  b.restart = !!r.restart;
   if (!r.ok || !Array.isArray(list)) b.error = r.error || "Couldn't load them.";
   else {
     b.items.push(...list.map((x) => ({ ...x, kind })));
@@ -4031,7 +4082,7 @@ function renderBrowse() {
   if (b.loading) parts.push(el("div", "browse-note", "Loading…"));
   else if (b.error) {
     const note = el("div", "browse-note", b.error + " ");
-    note.appendChild(btn("Try again", () => loadBrowse(!b.items.length), "small"));
+    note.appendChild(btn("Try again", () => loadBrowse(b.restart || !b.items.length), "small"));
     parts.push(note);
   } else if (!b.items.length) parts.push(el("div", "browse-note", b.mine ? "You haven't made any clips with Yappa yet." : b.mode === "schedule" ? "No streams scheduled." : "Nothing here yet."));
   else if (!b.done) {

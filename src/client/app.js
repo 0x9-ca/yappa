@@ -1251,6 +1251,7 @@ function ircToEvent(line) {
   }
   return {
     message_id: tags.id,
+    source_message_id: tags["source-id"] || null, // shared chat: the original's id, the same in every channel's copy
     ts: Number(tags["tmi-sent-ts"]) || 0,
     chatter_user_id: tags["user-id"],
     chatter_user_login: m[2],

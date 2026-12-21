@@ -164,6 +164,8 @@ footer form { align-items: flex-end; }
 .suggest .hint { padding: 4px 8px 2px; font-size: 11px; color: var(--muted); }
 
 .connect { display: grid; place-items: center; text-align: center; padding: 24px; }
+/* The sign-in page: its own scroller, since the document itself never scrolls. */
+.signin { box-sizing: border-box; height: 100vh; height: 100dvh; overflow: auto; }
 .connect p { color: var(--muted); max-width: 320px; }
 
 /* Small icon buttons */

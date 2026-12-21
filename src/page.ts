@@ -12,6 +12,8 @@ export const PAGE_HEADERS: Record<string, string> = {
   "Content-Security-Policy":
     "script-src 'self' https://player.twitch.tv; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
   "X-Content-Type-Options": "nosniff",
+  // A site that opened the app in a window can't steer it (its #channel) afterwards; our own Twitch pop-outs keep working.
+  "Cross-Origin-Opener-Policy": "same-origin-allow-popups",
   "X-Frame-Options": "DENY",
 };
 
@@ -23,11 +25,17 @@ const LOGIN_MESSAGES: Record<string, string> = {
   state: "The sign-in didn't complete (it may have taken too long). Try again.",
   failed: "Twitch sign-in failed. Try again.",
   cancelled: "Sign-in was cancelled.",
+  // After logging out or pressing Disconnect Twitch (below).
+  connected: "You're logged out here, but your Twitch account couldn't be disconnected. Sign in and log out again to finish, or remove the app at twitch.tv/settings/connections.",
+  disconnect: "Couldn't disconnect your Twitch account. Try again.",
+  disconnected: "Your Twitch account is disconnected and its stored sign-in is deleted.",
+  ended: "This browser's sign-in had already ended, so nothing was disconnected. If your Twitch account is still connected, use the button in the browser you last signed in with, or remove the app at twitch.tv/settings/connections.",
 };
 
-/** What signed-out visitors see: no app, no data, just the way in. `error` is one of LOGIN_MESSAGES' keys. */
-export function renderLogin(error?: string | null): string {
-  const message = error ? LOGIN_MESSAGES[error] : undefined;
+/** What signed-out visitors see: no app, no data, just the way in. `error` is one of LOGIN_MESSAGES' keys.
+ * `removed` is the login of a signed-in account that's no longer on the allowlist: it can still delete its stored tokens. */
+export function renderLogin(error?: string | null, removed?: string): string {
+  const message = error && Object.hasOwn(LOGIN_MESSAGES, error) ? LOGIN_MESSAGES[error] : undefined;
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -40,15 +48,19 @@ export function renderLogin(error?: string | null): string {
 <link rel="stylesheet" href="${versioned("/app.css")}">
 </head>
 <body>
-<div class="connect" style="min-height:100vh">
+<main class="connect signin">
   <div>
     <h1 style="margin:0 0 12px;font-size:20px">${APP_NAME}</h1>
-    ${message ? `<p class="banner error" role="alert">${escapeHtml(message)}</p>` : ""}
+    ${message ? `<p class="banner ${error === "disconnected" ? "info" : "error"}" role="alert">${escapeHtml(message)}</p>` : ""}
     <p>A private Twitch chat client. Sign in with Twitch to continue.</p>
     <a class="btn" href="/auth/login">Sign in with Twitch</a>
+    ${removed ? `<form method="post" action="/auth/disconnect">
+      <p>${escapeHtml(removed)} no longer has access, but its Twitch connection may still be stored here.</p>
+      <button class="ghost" type="submit">Disconnect Twitch</button>
+    </form>` : ""}
     <p style="font-size:13px"><a href="${SELF_HOSTING_URL}" target="_blank" rel="noopener noreferrer">Want your own? Self-hosting guide</a></p>
   </div>
-</div>
+</main>
 </body>
 </html>`;
 }

@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { loadBundles, outDir as dir } from "./support.mjs";
 
 const { lib } = await loadBundles();
-const { renderPage, PAGE_HEADERS, renderMoved, staticFiles } = lib;
+const { renderPage, renderLogin, PAGE_HEADERS, renderMoved, movedHeaders, staticFiles } = lib;
 const html = renderPage();
 const browser = await chromium.launch({
   executablePath: process.env.CHROMIUM_PATH || process.env.HOME + "/.cache/ms-playwright/chromium_headless_shell-1234/chrome-headless-shell-linux64/chrome-headless-shell",
@@ -105,6 +105,7 @@ const yappaStartedAt = new Date(Date.now() - 3 * 3600e3).toISOString();
 let syncStore = null, syncMockOff = false;
 const tools = { terms: [{ id: "t1", text: "spoiler", createdAt: "2024-01-01T00:00:00Z" }], shield: false, unbans: [{ id: "r1", userId: "501", login: "oldtimer", name: "OldTimer", text: "sorry about before!", createdAt: new Date(Date.now() - 3600e3).toISOString(), status: "pending" }] };
 let flakyClip = 0;
+let signedOutPage = false, logoutAnswer = null;
 let embedScriptFails = false;
 let sessionExpiredMock = false, streamsFail = false, extrasFail = false;
 let masterFails = false;
@@ -126,6 +127,7 @@ await ctx.route("**/*", async (route) => {
   const j = (d) => route.fulfill({ json: d });
   const body = () => route.request().postDataJSON();
   if (u.host === "yappa.test") {
+    if (u.pathname === "/" && signedOutPage) return route.fulfill({ body: renderLogin(u.searchParams.get("error")), contentType: "text/html", headers: PAGE_HEADERS });
     if (u.pathname === "/") return route.fulfill({ body: html, contentType: "text/html", headers: PAGE_HEADERS });
     // Stand-in for hls.js (headless Chromium can't play real Twitch video): records calls.
     if (u.pathname === "/hls.js" && u.search !== "?real") return route.fulfill({ contentType: "text/javascript", body: `
@@ -222,9 +224,10 @@ await ctx.route("**/*", async (route) => {
       if (id === "8004") return j({ ok: true, card: { ...base, media: { kind: "video", url: "https://pbs.twimg.com/ext_tw_video_thumb/v.jpg", width: 600, height: 340 } } });
       return j({ ok: true, card: base });
     }
+    if (u.pathname === "/api/status" && sessionExpiredMock) return route.fulfill({ status: 401, json: { ok: false, error: "Sign in again.", signedOut: true } });
     if (u.pathname === "/api/status" && statusDown) return route.fulfill({ status: 503, json: { ok: false, error: "The server is updating; try again in a minute.", retry: true } });
     if (u.pathname === "/api/status") { statusCalls++; return j({ ...(u.searchParams.has("sync") ? { sync: syncMockOff ? null : syncStore } : {}), twitch: { login: "testuser", userId: "111", displayName: "TestUser", avatar: noAvatar ? null : "https://img.test/avatar.png", missingScopes: [], missingOptionalScopes: noClipsScope ? ["clips:edit"] : [] }, cycle }); }
-    if (u.pathname === "/auth/logout") { log.logouts = (log.logouts || 0) + 1; return j({ ok: true }); }
+    if (u.pathname === "/auth/logout") { log.logouts = (log.logouts || 0) + 1; return logoutAnswer ? route.fulfill(logoutAnswer) : j({ ok: true }); }
     if (u.pathname === "/api/my/clips") {
       log.mine = [...(log.mine || []), u.search];
       if (noMyClips) return j({ ok: true, clips: [], cursor: null });
@@ -296,7 +299,8 @@ await ctx.route("**/*", async (route) => {
     if (u.pathname === "/api/chat/emotes") return j({ ok: true, emotes: [{ id: "25", name: "Kappa", group: "Twitch global", animated: false }, { id: "e1", name: "yappaHype", group: "This channel", animated: false }] });
   }
   // The app's old address (src/moved.ts).
-  if (u.host === "old.test") return route.fulfill({ body: u.pathname === "/" ? renderMoved("yappa.test") : "<p>old</p>", contentType: "text/html" });
+  if (u.host === "old.test") return route.fulfill(u.pathname === "/" ? { body: renderMoved("yappa.test", "n0nce"), headers: movedHeaders("n0nce") } : { body: "<p>old</p>", contentType: "text/html" });
+  if (u.host === "elsewhere.test") return route.fulfill({ body: "<p>another site</p>", contentType: "text/html" });
   // The built-in player really fetches the playlist; answer slowly so the test decides the outcome.
   if (u.host === "usher.ttvnw.net" || /\.ttvnw\.net$/.test(u.host)) { await sleep(30000); return route.fulfill({ body: "#EXTM3U\n", contentType: "application/vnd.apple.mpegurl", headers: { "access-control-allow-origin": "*" } }).catch(() => {}); }
   if (u.host === "gql.twitch.tv") {
@@ -2094,6 +2098,11 @@ check("history marks messages deleted before they were loaded", await page.evalu
   sessionExpiredMock = true;
   const exp = await page.evaluate(() => api("/api/netfail"));
   check("a signed-out answer is explained, with a link to sign in again", exp.ok === false && /sign-in ended/.test(exp.error) && !(await page.$eval("#expired", (b) => b.hidden)) && (await page.getAttribute("#expired a", "href")) === "/auth/login", JSON.stringify(exp));
+  // Logged out on another device: status says so, while public lookups still answer.
+  await page.evaluate(async () => { show("expired", false); await api("/api/status"); });
+  const told = !(await page.$eval("#expired", (b) => b.hidden));
+  const lookup = await page.evaluate(() => api("/api/streams?ids=999"));
+  check("a public lookup that still answers doesn't hide the signed-out banner", told && Array.isArray(lookup) && !(await page.$eval("#expired", (b) => b.hidden)));
   sessionExpiredMock = false;
   const offline = await page.evaluate(() => api("/api/netfail"));
   check("a plain network error is still just a network error", offline.retry === true && /Network error/.test(offline.error));
@@ -3475,6 +3484,26 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await page.keyboard.press("Escape");
 }
 
+// =============== the message limit counts characters ===============
+{
+  const r = await page.evaluate(() => {
+    const smile = "\u{1F600}", out = {};
+    composer.setText(smile.repeat(300));
+    out.emoji = [...composer.getText()].length;
+    composer.setText("a" + smile.repeat(600));
+    out.long = [...composer.getText()].length;
+    out.whole = !/\ufffd/.test(new TextDecoder().decode(new TextEncoder().encode(composer.getText())));
+    composer.setText("x".repeat(501));
+    out.letters = composer.getText().length;
+    composer.setText(smile.repeat(300));
+    insertEmote("Kappa");
+    out.inserted = composer.getText().includes("Kappa");
+    composer.setText("");
+    return out;
+  });
+  check("300 emoji fit in the message box; longer text is cut at 500 characters, never through an emoji", JSON.stringify(r) === JSON.stringify({ emoji: 300, long: 500, whole: true, letters: 500, inserted: true }), JSON.stringify(r));
+}
+
 // =============== moving to a new address ===============
 {
   const oldSettings = JSON.stringify({ ...JSON.parse(await page.evaluate(() => localStorage.getItem("settings"))), rules: [{ phrase: "moved", user: "" }] });
@@ -3483,11 +3512,15 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await p2.goto("https://old.test/seed");
   await p2.evaluate((st) => { localStorage.setItem("settings", st); localStorage.setItem("tabs", '["otherchan","yappa"]'); localStorage.setItem("lastChannel", "otherchan"); }, oldSettings);
   await page.evaluate(() => localStorage.clear()); // the new address starts empty
+  const asked = [];
+  let agree = true;
+  p2.on("dialog", (d) => { asked.push(d.message()); return agree ? d.accept() : d.dismiss(); });
   await p2.goto("https://old.test/");
   await p2.waitForURL("https://yappa.test/**");
   await p2.waitForFunction(() => document.querySelectorAll(".tab").length === 2, null, { timeout: 5000 });
   const moved = await p2.evaluate(() => ({ hash: location.hash, rules: settings.rules, tabs: localStorage.getItem("tabs"), active: active && active.login }));
   check("old address carries tabs and settings to the new one", moved.hash === "#otherchan" && moved.rules[0].phrase === "moved" && moved.tabs === '["otherchan","yappa"]' && moved.active === "otherchan", JSON.stringify(moved));
+  check("...after asking", asked.length === 1 && /old address/.test(asked[0]), JSON.stringify(asked));
   // A sign-in error that lands on the old address survives the hop to the new one.
   await p2.goto("https://old.test/?error=state");
   await p2.waitForURL("https://yappa.test/**");
@@ -3496,7 +3529,79 @@ check("history marks messages deleted before they were loaded", await page.evalu
   // An import link never overwrites a browser that already has data.
   await p2.goto("https://yappa.test/?reload#import=" + encodeURIComponent(JSON.stringify({ settings: JSON.stringify({ rules: [{ phrase: "evil", user: "" }] }) })));
   await p2.waitForFunction(() => typeof settings !== "undefined");
-  check("import doesn't overwrite existing data", (await p2.evaluate(() => settings.rules[0].phrase)) === "moved" && !(await p2.evaluate(() => location.hash)).includes("import"));
+  check("import doesn't overwrite existing data", (await p2.evaluate(() => settings.rules[0].phrase)) === "moved" && !(await p2.evaluate(() => location.hash)).includes("import") && asked.length === 1);
+  await p2.goto("https://yappa.test/?error=constructor");
+  await p2.waitForFunction(() => typeof settings !== "undefined");
+  check("an error code that is an object's built-in property shows nothing", await p2.$eval("#error", (e) => e.hidden));
+
+  // The usual case: not signed in at the new address yet, so the sign-in page and Twitch come in between.
+  const kept = await p2.evaluate(() => JSON.stringify(localStorage));
+  const fresh = (first = {}) => p2.evaluate((d) => { localStorage.clear(); sessionStorage.clear(); for (const [k, v] of Object.entries(d)) localStorage.setItem(k, v); }, first);
+  const importLink = (data) => "https://yappa.test/?i=" + Math.random() + "#import=" + encodeURIComponent(JSON.stringify(Object.fromEntries(Object.entries(data).map(([k, v]) => [k, typeof v === "string" ? v : JSON.stringify(v)]))));
+  syncMockOff = true;
+  asked.length = 0;
+  await fresh();
+  signedOutPage = true;
+  await p2.goto("https://old.test/");
+  await p2.waitForURL("https://yappa.test/**");
+  await p2.waitForSelector("main.signin");
+  check("the sign-in page takes the moved data out of the address", !(await p2.evaluate(() => location.href)).includes("import"));
+  await p2.goto("https://elsewhere.test/"); // (Twitch)
+  signedOutPage = false;
+  await p2.goto("https://yappa.test/");
+  await p2.waitForFunction(() => document.querySelectorAll(".tab").length === 2, null, { timeout: 5000 });
+  check("moving while signed out: tabs and settings arrive after signing in", (await p2.evaluate(() => settings.rules[0].phrase)) === "moved" && asked.length === 1 && (await p2.evaluate(() => sessionStorage.length)) === 0);
+  await p2.evaluate(() => activate(tabs.get("yappa"))); // (so it's not simply the last one used)
+  signedOutPage = true;
+  await p2.goto("https://yappa.test/?l=1#otherchan");
+  await p2.waitForSelector("main.signin");
+  await p2.goto("https://elsewhere.test/");
+  signedOutPage = false;
+  await p2.goto("https://yappa.test/");
+  await p2.waitForFunction(() => active && active.login === "otherchan", null, { timeout: 5000 }).catch(() => {});
+  check("a link to a channel survives signing in", (await p2.evaluate(() => active && active.login)) === "otherchan");
+  await p2.evaluate(() => sessionStorage.setItem("arrivedChannel", "#otherchan"));
+  await p2.goto("https://yappa.test/?l=2#yappa");
+  await p2.waitForFunction(() => active, null, { timeout: 5000 });
+  check("...but a channel in the address wins", (await p2.evaluate(() => active.login)) === "yappa");
+
+  // Anyone can make an import link: it's asked about, checked, and can't give consent for you.
+  const crafted = { settings: { history: true, rules: [null, { phrase: "ok", user: "" }], hidden: null, favEmotes: [{ name: "x", url: "https://evil.test/x.png" }], notes: { 1: { label: "a", color: "url(https://evil.test)" } }, mute: { words: [5, "spam"] }, previews: { images: true }, sync: false, junk: 1 }, tabs: ["yappa", "<b>", 7], lastChannel: "yappa", recentEmotes: [null] };
+  const historyBefore = log.history.length;
+  agree = false;
+  asked.length = 0;
+  await fresh();
+  await p2.goto(importLink(crafted));
+  await p2.waitForFunction(() => typeof settings !== "undefined" && me);
+  check("declining an import changes nothing", asked.length === 1 && /Syncing/.test(asked[0]) && (await p2.evaluate(() => settings.rules.length === 0 && settings.sync !== false && !tabs.size && !location.hash.includes("import"))));
+  agree = true;
+  await fresh();
+  await p2.goto(importLink(crafted));
+  await p2.waitForFunction(() => tabs.size === 1, null, { timeout: 5000 });
+  await p2.waitForFunction(() => document.querySelector(".tab.joined"), null, { timeout: 5000 });
+  const got = await p2.evaluate(() => ({ history: settings.history, rules: settings.rules, hidden: settings.hidden, fav: settings.favEmotes, notes: settings.notes, words: settings.mute.words, images: settings.previews.images, sync: settings.sync, junk: "junk" in settings, tabs: [...tabs.keys()], recent: recentEmotes() }));
+  check("an accepted import is checked entry by entry and never agrees to history or outside pictures", JSON.stringify(got) === JSON.stringify({ history: null, rules: [{ phrase: "ok", user: "" }], hidden: [], fav: [], notes: {}, words: ["spam"], images: false, sync: false, junk: false, tabs: ["yappa"], recent: [] }) && log.history.length === historyBefore, JSON.stringify(got));
+  await fresh();
+  await p2.goto(importLink({ settings: { highlights: "one, two" } }));
+  await p2.waitForFunction(() => typeof settings !== "undefined");
+  check("highlight words from very old versions still come along", JSON.stringify(await p2.evaluate(() => settings.rules.map((r) => r.phrase))) === '["one","two"]');
+  syncMockOff = false;
+
+  // The sign-in page on a tiny or zoomed screen, and as a window another site opened.
+  signedOutPage = true;
+  await p2.goto("https://yappa.test/?error=denied");
+  await p2.setViewportSize({ width: 320, height: 180 });
+  const reach = await p2.evaluate(() => { const box = document.querySelector("main"), b = document.querySelector(".btn"); const top = document.querySelector("h1").getBoundingClientRect().top; box.scrollTop = 9999; const link = [...document.querySelectorAll("a")].at(-1).getBoundingClientRect(); return { top, scrolled: box.scrollTop > 0, link: link.bottom <= innerHeight, wide: box.scrollWidth <= innerWidth, btn: !!b }; });
+  check("the sign-in page scrolls when it doesn't fit", reach.top >= 0 && reach.scrolled && reach.link && reach.wide, JSON.stringify(reach));
+  await p2.setViewportSize({ width: 390, height: 760 });
+  await p2.goto("https://elsewhere.test/");
+  const [popup] = await Promise.all([ctx.waitForEvent("page"), p2.evaluate(() => { window.w = window.open("https://yappa.test/"); })]);
+  await popup.waitForSelector("main.signin");
+  check("another site can't keep hold of a window it opened the app in", await p2.waitForFunction(() => window.w.closed, null, { timeout: 3000 }).then(() => true, () => false));
+  await popup.close();
+  signedOutPage = false;
+  await p2.goto("https://old.test/seed"); // (away from the app, so nothing saves over what's put back)
+  await page.evaluate((d) => { localStorage.clear(); for (const [k, v] of Object.entries(JSON.parse(d))) localStorage.setItem(k, v); }, kept);
   await p2.close();
 }
 
@@ -3539,12 +3644,42 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await page.evaluate((t) => localStorage.setItem("tabs", JSON.stringify(t)), saved);
 }
 
+// Notifications use the icon's versioned address: without its ?v= the browser downloads it again for each one.
+{
+  const icons = await page.evaluate(async () => {
+    const real = Object.getOwnPropertyDescriptor(window, "Notification"), show = ServiceWorkerRegistration.prototype.showNotification, seen = [], was = settings.notify;
+    class Fake { static permission = "granted"; constructor(title, o) { seen.push(o.icon); } }
+    Object.defineProperty(window, "Notification", { value: Fake, configurable: true, writable: true });
+    ServiceWorkerRegistration.prototype.showNotification = async (title, o) => { seen.push(o.icon); };
+    settings.notify = true;
+    alertFor({ login: "elsewhere" }, { chatter_user_name: "X", message: { text: "hi" }, message_id: "n1" });
+    window.toolsHandleEvent("user.whisper.message", { from_user_id: "7010", from_user_login: "whisperer", from_user_name: "Whisperer", whisper_id: "w9", whisper: { text: "hi" } }, null, Date.now());
+    for (let i = 0; i < 50 && seen.length < 2; i++) await new Promise((r) => setTimeout(r, 20));
+    settings.notify = was;
+    ServiceWorkerRegistration.prototype.showNotification = show;
+    Object.defineProperty(window, "Notification", real);
+    return seen;
+  });
+  const want = "https://yappa.test" + html.match(/\/icons\/icon-192\.png\?v=\w+/)[0];
+  check("mention and whisper notifications use the cached, versioned icon", icons.length === 2 && icons.every((i) => i === want), JSON.stringify(icons));
+}
+
 // =============== log out (last: it closes every tab) ===============
 {
-  await page.evaluate(() => { window.__homed = 0; nav.home = () => { window.__homed++; }; });
+  await page.evaluate(() => { window.__homed = 0; nav.home = (code) => { window.__homed++; window.__homeCode = code; }; });
   const before = log.logouts || 0;
+  const openTabs = await page.evaluate(() => tabs.size);
+  logoutAnswer = { status: 503, json: { ok: false, error: "The server is updating; try again in a minute.", retry: true } };
   await page.evaluate(() => logout());
-  check("logging out signs out on the server, then returns to the front page", (log.logouts || 0) === before + 1 && (await page.evaluate(() => window.__homed)) === 1);
+  check("a failed log-out says so and leaves everything open", openTabs > 0 && (await page.evaluate(() => tabs.size)) === openTabs && (await page.evaluate(() => window.__homed)) === 0 && /still signed in/.test(await page.textContent("#error")));
+  await page.evaluate(() => setError(""));
+  logoutAnswer = null;
+  log.logouts = before;
+  await page.evaluate(() => logout());
+  check("logging out signs out on the server, then returns to the front page", (log.logouts || 0) === before + 1 && (await page.evaluate(() => window.__homed)) === 1 && (await page.evaluate(() => window.__homeCode)) === undefined);
+  logoutAnswer = { json: { ok: true, disconnected: false } };
+  await page.evaluate(() => logout());
+  check("if Twitch couldn't be disconnected, the front page is told to say so", (await page.evaluate(() => window.__homeCode)) === "connected");
 }
 
 await browser.close();

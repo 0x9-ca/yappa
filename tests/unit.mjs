@@ -111,13 +111,21 @@ const MASTER = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6890302,RESOLUTION=1920x108
 // =============== sign-in and the allowlist (the Worker, run directly) ===============
 {
   let syncSaved = null;
-  const calls = { stored: [], disconnected: [], revoked: 0, names: [] };
+  const calls = { stored: [], disconnected: [], revoked: 0, names: [], sent: [] };
+  let gen = 0, storeFails = false, disconnectFails = false; // the account's sign-in generation, as the Durable Object keeps it
   let twitchLogin = { user_id: "4242", login: "AllowedUser" };
   const env = {
     SESSION_SECRET: "s".repeat(48), ALLOWED_LOGINS: "alloweduser, 777", APP_HOST: "app.test", TWITCH_CLIENT_ID: "cid", TWITCH_CLIENT_SECRET: "sec",
     CF_VERSION_METADATA: { id: "0123456789abcdef", timestamp: "2026-10-14T00:00:00Z" },
     COLOR_LOOP: { getByName: (name) => { calls.names.push(name); return {
-      syncVersion: async () => {}, storeTokens: async (tok, info) => { calls.stored.push([name, info.login, tok.access_token]); }, disconnectTwitch: async () => { calls.disconnected.push(name); },
+      syncVersion: async () => {}, storeTokens: async (tok, info) => { if (storeFails) throw new Error("internal detail"); calls.stored.push([name, info.login, tok.access_token]); return gen; },
+      disconnectTwitch: async () => { if (disconnectFails) throw new Error("internal detail"); calls.disconnected.push(name); gen++; },
+      async asSession(g, method, args) {
+        if (g !== gen) return { ended: true };
+        if (typeof this[method] !== "function") throw new Error(`does not implement the method "${method}"`);
+        return { value: await this[method](...args) };
+      },
+      setCycle: async () => ({ enabled: false }), cycleBump: async () => ({ enabled: false }), chatUnsubscribe: async () => {}, chatSend: async (id, message) => { calls.sent.push(message); return { ok: true }; },
       status: async () => ({ ok: true, twitch: null }),
       diag: async () => ({ login: "alloweduser", userId: name, scopes: ["user:read:chat"], expiresAt: 1, validatedAt: 2 }),
       getSync: async () => syncSaved, putSync: async (b) => { syncSaved = b; return { ok: true, stored: true, current: b }; },
@@ -135,7 +143,7 @@ const MASTER = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6890302,RESOLUTION=1920x108
   const get = (path, cookie) => worker.default.fetch(req(path, { headers: cookie ? { Cookie: cookie } : {} }), env);
   const post = (path, cookie, origin = "https://app.test") => worker.default.fetch(req(path, { method: "POST", headers: { ...(origin ? { Origin: origin } : {}), ...(cookie ? { Cookie: cookie } : {}), "Content-Type": "application/json" }, body: "{}" }), env);
   const cookieOf = (res) => (res.headers.getSetCookie().find((c) => c.startsWith("__Host-yappa_session=")) || "").split(";")[0];
-  const cb = (query, state = "st8") => get("/auth/callback?" + query, "twitch_oauth_state=" + state);
+  const cb = (query, state = "st8") => get("/auth/callback?" + query, "__Host-yappa_oauth_state=" + state);
 
   // Signed out: only the sign-in page; no app, no data.
   let r = await get("/");
@@ -163,14 +171,16 @@ const MASTER = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6890302,RESOLUTION=1920x108
   r = await get("/auth/login");
   const loc = new URL(r.headers.get("Location"));
   check("sign-in sends you to Twitch with a state that is also in a cookie",
-    r.status === 302 && loc.host === "id.twitch.tv" && loc.searchParams.get("redirect_uri") === "https://app.test/auth/callback" && (r.headers.get("Set-Cookie") || "").includes("twitch_oauth_state=" + loc.searchParams.get("state")));
+    r.status === 302 && loc.host === "id.twitch.tv" && loc.searchParams.get("redirect_uri") === "https://app.test/auth/callback" && (r.headers.get("Set-Cookie") || "").includes("__Host-yappa_oauth_state=" + loc.searchParams.get("state") + "; Path=/; HttpOnly; Secure"));
+  r = await get("/auth/callback?code=abc&state=st8", "twitch_oauth_state=st8");
+  check("a state cookie without the __Host- prefix (which another subdomain could plant) isn't accepted", r.headers.get("Location") === "/?error=state");
 
   // An allowed account (login matching ignores case).
   r = await cb("code=abc&state=st8");
   const sess = cookieOf(r);
   check("allowed account: signed in, Twitch tokens kept in that account's Durable Object (named by Twitch id)",
     r.status === 302 && r.headers.get("Location") === "/" && !!sess && JSON.stringify(calls.stored) === '[["4242","AllowedUser","at"]]', JSON.stringify(calls.stored));
-  check("the session cookie is host-locked, HttpOnly, Secure and SameSite", /^__Host-yappa_session=[^;]+; Path=\/; HttpOnly; Secure; SameSite=Lax/.test(r.headers.getSetCookie().find((c) => c.startsWith("__Host-")) || ""));
+  check("the session cookie is host-locked, HttpOnly, Secure and SameSite", /^__Host-yappa_session=[^;]+; Path=\/; HttpOnly; Secure; SameSite=Lax/.test(r.headers.getSetCookie().find((c) => c.startsWith("__Host-yappa_session=")) || ""));
   r = await get("/api/status", sess);
   check("with the session the API answers, from the Durable Object of that Twitch id", r.status === 200 && calls.names.at(-1) === "4242");
   r = await get("/", sess);
@@ -198,6 +208,7 @@ const MASTER = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6890302,RESOLUTION=1920x108
   // Allowlist rules.
   check("allowlist: logins match any case, numeric ids match, others and an empty list don't",
     worker.isAllowed(env, "1", "ALLOWEDUSER") && worker.isAllowed(env, "777", "renamed") && !worker.isAllowed(env, "5", "stranger") && !worker.isAllowed({ ...env, ALLOWED_LOGINS: "" }, "4242", "alloweduser") && !worker.isAllowed({ ...env, ALLOWED_LOGINS: undefined }, "4242", "alloweduser"));
+  check("allowlist: an all-digit entry is an id only, so a login made of those digits isn't let in", !worker.isAllowed(env, "5", "777") && worker.isAllowed(env, "777", "777"));
   r = await worker.default.fetch(req("/api/status", { headers: { Cookie: sess } }), { ...env, ALLOWED_LOGINS: "somebodyelse" });
   check("taking a login off the list ends its existing sessions at once", r.status === 401);
 
@@ -337,9 +348,127 @@ const MASTER = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6890302,RESOLUTION=1920x108
   r = await worker.default.fetch(req("/api/sync", { method: "POST", headers: { Cookie: sess, Origin: "https://evil.test", "Content-Type": "application/json" }, body: JSON.stringify(good) }), env);
   check("sync from another origin is refused", r.status === 403);
 
+  // Bodies that aren't what a route expects.
+  const postBody = (path, body, headers = {}) => worker.default.fetch(req(path, { method: "POST", headers: { Origin: "https://app.test", Cookie: sess, "Content-Type": "application/json", ...headers }, body, ...(typeof body === "string" ? {} : { duplex: "half" }) }), env);
+  const routes = ["/api/sync", "/api/cycle", "/api/cycle/bump", "/api/hls/master", "/api/chat/subscribe", "/api/chat/send", "/api/chat/unsubscribe", "/api/chat/mod", "/api/chat/automod", "/api/chat/settings", "/api/clips/create", "/api/whispers/subscribe", "/api/whisper", "/api/blocks", ...["announce", "shoutout", "warn", "terms", "terms/remove", "shield", "suspicious", "unbans"].map((x) => "/api/mod/" + x)];
+  const crashed = [];
+  for (const path of routes) for (const b of ["null", "[]", "1", "nope"]) { r = await postBody(path, b); if (r.status >= 500) crashed.push(path + " " + b + " " + r.status); }
+  check("a body of null, a list, a number or no JSON at all never crashes a POST route", crashed.length === 0, crashed.join("; "));
+  r = await postBody("/api/sync", JSON.stringify({ ...good, settings: { big: "x".repeat(600000) } }));
+  check("an oversized request is refused with 413", r.status === 413 && (await r.json()).ok === false);
+  let pulled = 0;
+  r = await postBody("/api/sync", new ReadableStream({ pull(c) { pulled++; c.enqueue(new Uint8Array(100000)); } }));
+  check("...also when it doesn't declare its length, without reading on", r.status === 413 && pulled < 12, String(pulled));
+  r = await postBody("/api/sync", JSON.stringify({ ...good, settings: { big: "x".repeat(255000) } }));
+  check("a 250 KB settings sync fits through (whether it's stored is up to the sync limit)", r.status !== 413);
+  r = await postBody("/api/chat/send", JSON.stringify({ broadcaster_id: "9", message: "\u{1F600}".repeat(300) }));
+  check("the message limit counts characters: 300 emoji are passed on", r.status === 200 && [...calls.sent.at(-1)].length === 300);
+  r = await postBody("/api/chat/send", JSON.stringify({ broadcaster_id: "9", message: "x".repeat(501) }));
+  check("...and 501 letters are refused", r.status === 400);
+
+  // Failures and version skew.
+  const withStub = (extra) => ({ ...env, COLOR_LOOP: { getByName: (n) => ({ ...env.COLOR_LOOP.getByName(n), ...extra }) } });
+  const realError = console.error; // these failures are logged on purpose
+  const logged = [];
+  console.error = (...a) => { logged.push(a.map(String).join(" ")); };
+  r = await worker.default.fetch(req("/api/status", { headers: { Cookie: sess } }), withStub({ status: async () => { throw new Error("internal detail"); } }));
+  body = await r.text();
+  check("an unexpected failure is a plain sentence; the details go to the log", r.status === 500 && !body.includes("internal detail") && /went wrong/.test(body) && logged.some((l) => l.includes("internal detail")), body);
+  r = await get("/api/following", sess);
+  check("a Durable Object still on older code answers 'updating, try again', not 'signed out'", r.status === 503 && (await r.json()).retry === true);
+  let revoked = calls.revoked;
+  twitchLogin = { user_id: "4242", login: "alloweduser" };
+  storeFails = true;
+  r = await cb("code=abc&state=st8");
+  storeFails = false;
+  check("when the tokens can't be stored you're back at the sign-in page and the new grant is revoked", r.status === 302 && r.headers.get("Location") === "/?error=failed" && !cookieOf(r) && calls.revoked === revoked + 1);
+  const storedCount = calls.stored.length;
+  revoked = calls.revoked;
+  r = await worker.default.fetch(req("/auth/callback?code=abc&state=st8", { headers: { Cookie: "__Host-yappa_oauth_state=st8" } }), { ...env, SESSION_SECRET: "short" });
+  check("with an unusable SESSION_SECRET nothing is stored", r.headers.get("Location") === "/?error=failed" && calls.stored.length === storedCount && calls.revoked === revoked + 1);
+
+  // The front page and files.
+  for (const code of ["constructor", "toString", "__proto__"]) {
+    r = await get("/?error=" + code);
+    body = await r.text();
+    if (r.status !== 200 || body.includes('role="alert"')) check("an error code that is an object's built-in property is ignored: " + code, false, r.status + " " + body.slice(0, 100));
+  }
+  // Written out on purpose: loosening these must be a decision, not a side effect.
+  const CSP = "script-src 'self' https://player.twitch.tv; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+  for (const [who, c] of [["signed out", undefined], ["signed in", sess]]) {
+    r = await get("/", c);
+    const h = r.headers;
+    check("security headers, " + who, h.get("Content-Security-Policy") === CSP && h.get("X-Frame-Options") === "DENY" && h.get("X-Content-Type-Options") === "nosniff" && h.get("Cross-Origin-Opener-Policy") === "same-origin-allow-popups" && h.get("Strict-Transport-Security") === "max-age=31536000", JSON.stringify([...h]));
+  }
+  const at = (href, init = {}, e = env) => worker.default.fetch(new Request(href, init), e);
+  r = await at("https://old.test/");
+  body = await r.text();
+  const nonce = (/script-src 'nonce-([^']+)'/.exec(r.headers.get("Content-Security-Policy") || "") || [])[1];
+  check("the moved page has a language, can't be framed, and allows only its own script", body.includes('<html lang="en">') && !!nonce && body.includes(`<script nonce="${nonce}">`) && /frame-ancestors 'none'/.test(r.headers.get("Content-Security-Policy")) && r.headers.get("X-Frame-Options") === "DENY" && r.headers.get("X-Content-Type-Options") === "nosniff");
+  r = await at("https://old.test/auth/login");
+  check("signing in at the old address moves you to the new one first", r.status === 302 && r.headers.get("Location") === "/" && !r.headers.get("Set-Cookie"));
+  for (const typed of ["App.Test", "https://app.test/", " app.test:443 "]) {
+    const e = { ...env, APP_HOST: typed };
+    const own = await (await at("https://app.test/", {}, e)).text(), old = await (await at("https://old.test/", {}, e)).text();
+    if (!own.includes("Sign in with Twitch") || !old.includes('"https://app.test/"')) check("APP_HOST works however it's typed: " + typed, false);
+  }
+  const appJs = (await (await get("/", sess)).text()).match(/\/app\.js\?v=\w+/)[0];
+  const cacheOf = async (path) => (await get(path)).headers.get("Cache-Control");
+  check("files are cached for a year only under their exact version", /immutable/.test(await cacheOf(appJs)) && (await cacheOf("/app.js?v=other")) === "no-store" && (await cacheOf("/app.js")) === "no-store" && (await cacheOf("/sw.js")) === "no-cache" && (await cacheOf("/manifest.webmanifest")) === "no-cache");
+  for (const [path, c] of [["/", undefined], ["/", sess], ["/app.js", undefined]]) {
+    r = await worker.default.fetch(req(path, { method: "HEAD", headers: c ? { Cookie: c } : {} }), env);
+    check(`HEAD ${path}${c ? " (signed in)" : ""} answers like GET, without a body or a cookie`, r.status === 200 && !!r.headers.get("Content-Type") && (await r.text()) === "" && !r.headers.get("Set-Cookie"));
+  }
+  r = await worker.default.fetch(req("/auth/login", { method: "HEAD" }), env);
+  check("HEAD doesn't start a sign-in", !r.headers.get("Set-Cookie"));
+  const edge = { "CF-Ray": "abc-LHR" };
+  r = await at("http://app.test/x?y=1", { headers: edge });
+  check("plain http is redirected to https", r.status === 308 && r.headers.get("Location") === "https://app.test/x?y=1");
+  r = await at("http://app.test/api/chat/send", { method: "POST", headers: { ...edge, Origin: "http://app.test", Cookie: sess }, body: "{}" });
+  check("...and a POST over it is refused", r.status === 403);
+  r = await at("http://app.test/");
+  check("wrangler dev (no Cloudflare edge) isn't redirected to the live site, even under its hostname", r.status === 200 && !r.headers.get("Strict-Transport-Security"));
+
+  // Someone taken off the list can still have their stored connection deleted; nothing happens by itself.
+  const without = { ...env, ALLOWED_LOGINS: "somebodyelse" };
+  r = await at("https://app.test/", { headers: { Cookie: sess } }, without);
+  body = await r.text();
+  check("a removed account's sign-in page offers Disconnect Twitch, and opening it disconnects nothing", /<form method="post" action="\/auth\/disconnect">/.test(body) && body.includes("AllowedUser") && calls.disconnected.length === 0 && !r.headers.get("Set-Cookie"));
+  check("...which other visitors don't see", !(await (await get("/")).text()).includes("/auth/disconnect"));
+  const pressDisconnect = (origin = "https://app.test") => at("https://app.test/auth/disconnect", { method: "POST", headers: { Origin: origin, Cookie: sess } }, without);
+  r = await pressDisconnect("https://evil.test");
+  check("the button only works from our own page", r.status === 403 && calls.disconnected.length === 0);
+  disconnectFails = true;
+  r = await pressDisconnect();
+  check("if that fails it says so and keeps the cookie, to try again", r.status === 303 && r.headers.get("Location") === "/?error=disconnect" && !r.headers.get("Set-Cookie"));
+  r = await post("/auth/logout", sess);
+  let out = await r.json();
+  check("logging out clears the cookie even when Twitch can't be disconnected, and reports that", r.status === 200 && out.ok === true && out.disconnected === false && /__Host-yappa_session=;[^]*Max-Age=0/.test(r.headers.get("Set-Cookie") || ""));
+  disconnectFails = false;
+  r = await pressDisconnect();
+  check("the button deletes the stored connection and clears the cookie", r.headers.get("Location") === "/?error=disconnected" && calls.disconnected.join() === "4242" && /__Host-yappa_session=;[^]*Max-Age=0/.test(r.headers.get("Set-Cookie") || ""));
+  check("...and the page confirms it", /disconnected and its stored/.test(await (await get("/?error=disconnected")).text()));
+  gen = 0;
+  calls.disconnected.length = 0;
+  console.error = realError;
+
   // Logging out.
   r = await post("/auth/logout", sess);
   check("logging out disconnects Twitch for that account and clears the cookie", calls.disconnected.at(-1) === "4242" && /__Host-yappa_session=;[^]*Max-Age=0/.test(r.headers.get("Set-Cookie") || ""));
+  r = await get("/api/status", sess);
+  check("a copy of the cookie from before the log-out no longer works", r.status === 401 && (await r.json()).signedOut === true);
+  twitchLogin = { user_id: "4242", login: "alloweduser" };
+  const again = cookieOf(await cb("code=abc&state=st8"));
+  check("...also after signing in again, while the new sign-in does", (await get("/api/status", sess)).status === 401 && (await get("/api/status", again)).status === 200);
+  check("...and opening the app with it doesn't turn it into a valid one", (await get("/api/status", cookieOf(await get("/", sess)))).status === 401 && (await get("/api/status", cookieOf(await get("/", again)))).status === 200);
+  await post("/auth/logout", sess);
+  check("logging out with an ended sign-in leaves the new one alone", calls.disconnected.length === 1 && (await get("/api/status", again)).status === 200);
+  r = await pressDisconnect();
+  check("Disconnect Twitch with an ended sign-in doesn't claim to have deleted anything", r.status === 303 && r.headers.get("Location") === "/?error=ended" && calls.disconnected.length === 1 && /__Host-yappa_session=;[^]*Max-Age=0/.test(r.headers.get("Set-Cookie") || ""));
+  body = await (await get("/?error=ended")).text();
+  check("...and the page says what to do instead", /already ended, so nothing was disconnected/.test(body) && /settings\/connections/.test(body) && !/stored sign-in is deleted/.test(body));
+  r = await at("https://app.test/auth/disconnect", { method: "POST", headers: { Origin: "https://app.test" } }, without);
+  check("...nor without any sign-in", r.headers.get("Location") === "/?error=ended" && calls.disconnected.length === 1);
   r = await post("/auth/logout", sess, "https://evil.test");
   check("logging out from another origin is refused", r.status === 403);
   globalThis.fetch = realFetch;
@@ -368,6 +497,51 @@ const MASTER = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6890302,RESOLUTION=1920x108
   check("draw-social.mjs names the font files it reads", used.length > 0 && JSON.stringify(named) === JSON.stringify(used), JSON.stringify([named, used]));
 }
 
+// =============== sign-in generations (the Durable Object itself) ===============
+{
+  const store = new Map();
+  const storage = { get: async (k) => structuredClone(store.get(k)), put: async (k, v) => { store.set(k, structuredClone(v)); }, delete: async (k) => store.delete(k) };
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(null, { status: 200 });
+  const dobj = new worker.ColorLoop({ storage }, { TWITCH_CLIENT_ID: "cid", TWITCH_CLIENT_SECRET: "sec" });
+  const signIn = () => dobj.storeTokens({ access_token: "at", refresh_token: "rt", expires_in: 3600 }, { user_id: "1", login: "someone", scopes: [] });
+  check("cookies from before generations existed keep working (generation 0)", (await signIn()) === 0 && (await dobj.asSession(0, "diag", [])).value.login === "someone");
+  await dobj.disconnectTwitch();
+  check("logging out ends them and deletes the tokens", (await dobj.asSession(0, "diag", [])).ended === true && !store.has("tokens"));
+  const next = await signIn();
+  check("the next sign-in gets the next generation; the old one stays ended", next === 1 && (await dobj.asSession(1, "diag", [])).value.login === "someone" && (await dobj.asSession(0, "diag", [])).ended === true);
+  const err = await dobj.asSession(1, "notThere", []).catch((e) => e.message);
+  check("an unknown method is worded so the Worker answers 'updating, try again'", /does not implement the method/.test(err));
+  globalThis.fetch = realFetch;
+}
+
+// =============== limits on what outside services send ===============
+{
+  const realFetch = globalThis.fetch, realError = console.error;
+  console.error = () => {};
+  let pulled = 0, cancelled = false;
+  const token = { login: "yappa", sig: "a".repeat(40), token: JSON.stringify({ channel: "yappa" }) };
+  const answer = (body) => { globalThis.fetch = async () => new Response(body); };
+  const endless = () => { pulled = 0; cancelled = false; return new ReadableStream({ pull(c) { pulled++; c.enqueue(new TextEncoder().encode("#EXTM3U\n".padEnd(50000, "x"))); }, cancel() { cancelled = true; } }); };
+  answer(endless());
+  let m = await relayMaster(token);
+  check("an endless playlist is dropped soon after the limit", m.ok === false && m.status === 502 && /unexpected/.test(m.error) && cancelled && pulled < 10, JSON.stringify([m, pulled]));
+  answer(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode("#EXTM3U\n")); }, pull(c) { c.error(new Error("boom")); } }));
+  m = await relayMaster(token);
+  check("a playlist that breaks off is the usual plain 502", m.ok === false && m.status === 502 && /Couldn't reach/.test(m.error), JSON.stringify(m));
+  const euro = new TextEncoder().encode("#EXTM3U\n\u20ac");
+  answer(new ReadableStream({ start(c) { c.enqueue(euro.slice(0, -1)); c.enqueue(euro.slice(-1)); c.close(); } }));
+  m = await relayMaster(token);
+  check("a character split between chunks survives", m.ok && m.playlist === "#EXTM3U\n\u20ac");
+  answer(endless());
+  m = await lib.fetchX("990001");
+  check("an endless answer from the preview service is dropped", m.ok === false && m.status === 502 && cancelled && pulled < 30, String(pulled));
+  answer(endless());
+  m = await lib.fetchImgur("Endless1");
+  check("...and from Imgur", m.ok === false && m.status === 502 && cancelled && pulled < 30, String(pulled));
+  globalThis.fetch = realFetch;
+  console.error = realError;
+}
 
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

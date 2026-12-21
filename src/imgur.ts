@@ -6,6 +6,8 @@
  * loads from i.imgur.com, and only if image previews are on. Everything but `fetchImgur` is pure.
  */
 
+import { readJson } from "./limits";
+
 export interface ImgurCard {
   id: string;
   url: string;
@@ -66,7 +68,7 @@ export async function fetchImgur(id: string, now = Date.now()): Promise<ImgurAns
     if (res.status === 404) value = { ok: false, error: "That album isn't available.", status: 404 };
     else if (!res.ok) value = { ok: false, error: `Imgur answered ${res.status}.`, status: 502 };
     else {
-      const card = slimImgur(id, await res.json().catch(() => null));
+      const card = slimImgur(id, await readJson(res));
       value = card ? { ok: true, card } : { ok: false, error: "Imgur sent nothing usable.", status: 502 };
     }
   } catch {

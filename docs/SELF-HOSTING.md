@@ -58,7 +58,7 @@ Open `wrangler.jsonc` and change:
 | `vars.TWITCH_CLIENT_ID` | The Client ID from step 2. |
 | `name` | Optional. Any Worker name you like (it only needs to be unique in your account). **Choose it before your first deploy and don't change it afterwards:** stored sign-ins, synced settings and the secrets from step 5 belong to that name, so a new name starts an empty app. (Changing it back returns to the old data, as long as you haven't deleted the old Worker.) |
 
-**Logins or IDs?** A login can be renamed on Twitch, after which someone else could take the old name and would then match your list. A numeric user ID never changes hands, so IDs are the stricter choice. Plenty of free "Twitch username to ID" lookup sites exist, or you can call Twitch's Get Users API (`GET https://api.twitch.tv/helix/users?login=NAME`, which needs an app access token). Mixing both in one list is fine.
+**Logins or IDs?** A login can be renamed on Twitch, after which someone else could take the old name and would then match your list. A numeric user ID never changes hands, so IDs are the stricter choice. Plenty of free "Twitch username to ID" lookup sites exist, or you can call Twitch's Get Users API (`GET https://api.twitch.tv/helix/users?login=NAME`, which needs an app access token). Mixing both in one list is fine. An entry made only of digits is always read as an ID, so an account whose *login* is all digits must be listed by its ID.
 
 Then generate the type definitions Yappa's type-check needs (also not committed):
 
@@ -96,7 +96,7 @@ No `openssl`? Any random string of at least 32 characters works as `SESSION_SECR
 npm run deploy
 ```
 
-Cloudflare creates the DNS record and TLS certificate for your hostname automatically (this can take a minute the first time). The deploy fails with a clear message if a secret from step 5 is missing.
+Cloudflare creates the DNS record and TLS certificate for your hostname automatically (this can take a minute the first time). Also turn on **Always Use HTTPS** for the zone (Cloudflare dashboard → SSL/TLS → Edge Certificates); Yappa redirects plain `http` itself, but this stops it earlier. The deploy fails with a clear message if a secret from step 5 is missing.
 
 ## Step 7: Sign in
 
@@ -108,7 +108,9 @@ If your Twitch login isn't in `ALLOWED_LOGINS`, you'll get "That Twitch account 
 
 ## Managing who has access
 
-Edit `ALLOWED_LOGINS` in `wrangler.jsonc` and run `npm run deploy`. The list is checked on every request, so someone you remove is signed out immediately. They don't need to do anything, and their stored Twitch tokens stay in their Durable Object until they use **Log out** (which also disconnects Twitch).
+Edit `ALLOWED_LOGINS` in `wrangler.jsonc` and run `npm run deploy`. The list is checked on every request, so someone you remove loses access immediately. Their stored Twitch tokens aren't deleted automatically (a typo in the list would otherwise disconnect people). Instead, the sign-in page they now see has a **Disconnect Twitch** button that deletes them, as long as their browser still has its sign-in cookie. Without it, they can remove your app at <https://www.twitch.tv/settings/connections>, which makes the stored tokens useless.
+
+**Log out** disconnects Twitch and ends that account's sign-in on every device, including any copied cookie.
 
 ## Optional extras
 
@@ -133,11 +135,12 @@ Your `wrangler.jsonc` isn't touched by `git pull`. If a release changes the *str
 |---|---|
 | Twitch says **redirect_uri does not match** | The URL registered in your Twitch app must be exactly `https://YOUR-HOSTNAME/auth/callback`. Fix it in the Twitch console. |
 | **"The sign-in didn't complete"** after Twitch | The sign-in took more than 10 minutes, or cookies are blocked. Try again. |
-| **"Twitch sign-in failed"** | The Client ID or secret is wrong. Re-run `wrangler secret put TWITCH_CLIENT_SECRET` and check `TWITCH_CLIENT_ID`. |
+| **"Twitch sign-in failed"** | The Client ID or secret is wrong. Re-run `wrangler secret put TWITCH_CLIENT_SECRET` and check `TWITCH_CLIENT_ID`. It also happens when `SESSION_SECRET` is shorter than 32 characters. `npx wrangler tail` shows the actual reason. |
+| **"Something went wrong on the server"** | The details are only in the Worker's log: `npx wrangler tail`, or the dashboard under Observability. |
 | **"That Twitch account isn't allowed"** | Your login or user ID isn't in `ALLOWED_LOGINS`, or you edited the file but haven't run `npm run deploy`. |
 | `npm run deploy` fails mentioning a missing secret | Do step 5, then deploy again. |
 | `npm run check` complains about `Env` types | Run `npm run types` (it reads your `wrangler.jsonc`). |
-| Signed in, then "Your sign-in has ended" bars appear | The cookie expired (30 days), you changed `SESSION_SECRET`, or you were removed from the list. Click *Sign in again*. |
+| Signed in, then "Your sign-in has ended" bars appear | The cookie expired (30 days without use), you logged out on another device, you changed `SESSION_SECRET`, or you were removed from the list. Click *Sign in again*. |
 | Banner says to **Reconnect Twitch** | The app gained a permission since you last signed in. Sign in again to grant it. |
 | Page shows but the video won't load | Twitch's embed needs your exact hostname and doesn't load in every browser. Try Settings → Video player → Native. |
 | Hostname doesn't resolve right after the first deploy | Wait a minute or two for Cloudflare to issue the certificate. |
@@ -148,7 +151,9 @@ You can run on a `workers.dev` address instead, but I haven't tested this path. 
 
 ## Running it locally
 
-Also untested here, but the standard Wrangler workflow applies: put the two secrets in a `.dev.vars` file (git-ignored) as `TWITCH_CLIENT_SECRET=...` and `SESSION_SECRET=...`, add `http://localhost:8787/auth/callback` as a second OAuth redirect URL in your Twitch app, set `APP_HOST` to an empty string, and run `npm run dev`.
+Put the two secrets in a `.dev.vars` file (git-ignored) as `TWITCH_CLIENT_SECRET=...` and `SESSION_SECRET=...`, add `http://localhost:8787/auth/callback` as a second OAuth redirect URL in your Twitch app, run `npm run dev` and open <http://localhost:8787>.
+
+Use `npm run dev` rather than plain `wrangler dev`: Wrangler otherwise pretends requests came to the hostname in your `routes`, and Twitch then refuses the sign-in because of its redirect address. The sign-in cookies are `Secure`; Chrome and Firefox accept those on `http://localhost`, but Safari may not. Signing in with Twitch this way hasn't been tested here.
 
 ## Privacy and security notes
 

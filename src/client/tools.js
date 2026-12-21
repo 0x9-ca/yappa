@@ -31,7 +31,7 @@ function reconnectNote(what) {
 /** A desktop/phone notification, from the service worker where the browser requires it. */
 function systemNotify(title, body, tag, tabLogin) {
   if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
-  const opts = { body, tag, icon: "/icons/icon-192.png", data: tabLogin ? { tab: tabLogin } : undefined };
+  const opts = { body, tag, icon: NOTIFY_ICON, data: tabLogin ? { tab: tabLogin } : undefined };
   if (navigator.serviceWorker && navigator.serviceWorker.controller) {
     navigator.serviceWorker.ready.then((reg) => reg.showNotification(title, opts)).catch(() => {});
   } else {
@@ -1125,7 +1125,7 @@ function closeSnippets() { snippetsBox.hidden = true; }
 function insertSnippet(text) {
   const v = composer.getText();
   const add = (v && !/\s$/.test(v) ? " " : "") + text;
-  if ((v + add).length > 500) return;
+  if ([...v, ...add].length > 500) return;
   composer.setText(v + add, (v + add).length);
   if (!coarse) composer.focus();
 }

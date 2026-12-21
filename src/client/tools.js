@@ -1150,7 +1150,7 @@ function closeSnippets() { snippetsBox.hidden = true; }
 function insertSnippet(text) {
   const v = composer.getText();
   const add = (v && !/\s$/.test(v) ? " " : "") + text;
-  if ([...v, ...add].length > 500) return;
+  if (!composer.fits(v + add)) return;
   composer.setText(v + add, (v + add).length);
   if (!coarse) composer.focus();
 }

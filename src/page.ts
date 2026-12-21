@@ -184,6 +184,7 @@ export function renderPage(): string {
       <button type="submit" id="send" disabled>Chat</button>
     </form>
     <div id="slow-note" role="status" hidden></div>
+    <div id="compose-note" role="status" hidden></div>
     <div id="send-error" role="alert" hidden></div>
   </footer>
 </div>

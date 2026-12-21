@@ -15,7 +15,7 @@ const browser = await chromium.launch({
 });
 const ctx = await browser.newContext({ viewport: { width: 390, height: 760 }, isMobile: true, hasTouch: true, deviceScaleFactor: process.env.SHOTS ? 2 : 1 }); // 2x only for the README gallery
 // Shorten the app's own waits (color-bump grace, raid countdown, sync delay) so tests don't sit through them.
-await ctx.addInitScript(() => { window.__timing = { bump: 100, raidTick: 60, sync: 60, clipRetry: 150, sayMs: 300, watchdog: 250, find: 60, holdMs: 150, repeatMs: 200, repeatFastMs: 60 }; });
+await ctx.addInitScript(() => { window.__timing = { bump: 100, raidTick: 60, sync: 60, clipRetry: 150, sayMs: 300, watchdog: 250, find: 60, holdMs: 150, repeatMs: 200, repeatFastMs: 60, favHoldMs: 150 }; });
 // Lets the tests wait for "the page has stopped reacting" instead of sleeping a fixed time (see settle()).
 // Anything that can still change the page counts as activity: requests, socket traffic, DOM changes,
 // scrolling and resizing, and short timers that haven't fired yet.
@@ -96,8 +96,8 @@ const chatSettings = { slow_mode: true, slow_mode_wait_time: 10, follower_mode: 
 let sendCounter = 0;
 const cycle = { enabled: false, changes: 0, lastColor: "#30E51E" };
 let statusCalls = 0;
-let statusDown = false, slowSend = 0;
 const ids = { yappa: "999", otherchan: "888", targetchan: "777", alphachan: "666", testuser: "111" }; // (testuser is the signed-in account)
+let statusDown = false, slowSend = 0, slowToken = 0, slowEmbedScript = 0;
 let followingMode = "ok";
 let followedExtra = false;
 let toolsScope = true;
@@ -327,6 +327,7 @@ await ctx.route("**/*", async (route) => {
     const b = route.request().postDataJSON();
     log.gql = [...(log.gql || []), { clientId: route.request().headers()["client-id"], login: b.variables && b.variables.login }];
     const cors = { "access-control-allow-origin": "*" };
+    if (slowToken) await sleep(slowToken);
     if (b.variables.login === "brokenchan") return route.fulfill({ json: { errors: [{ message: "service error" }] }, headers: cors });
     return route.fulfill({ json: { data: { streamPlaybackAccessToken: { value: JSON.stringify({ channel: b.variables.login, authorization: { forbidden: false } }), signature: "sig-" + b.variables.login } } }, headers: cors });
   }
@@ -355,6 +356,7 @@ await ctx.route("**/*", async (route) => {
     return j({ messages: msgs });
   }
   if (u.host === "player.twitch.tv" && u.pathname === "/js/embed/v1.js" && embedScriptFails) return route.abort();
+  if (u.host === "player.twitch.tv" && u.pathname === "/js/embed/v1.js" && slowEmbedScript) await sleep(slowEmbedScript);
   if (u.host === "player.twitch.tv" && u.pathname === "/js/embed/v1.js") return route.fulfill({ contentType: "text/javascript", body: `
     window.__player = { calls: [], handlers: {} };
     window.Twitch = { Player: function (id, opts) {
@@ -1601,6 +1603,70 @@ check("upright phone: video on top of the chat again", await page.evaluate(() =>
   check("no watchdog left running after teardown", await page.evaluate(() => native === null));
 }
 
+// =============== native player: hiding, picture-in-picture, a slow embed ===============
+{
+  await page.evaluate(() => { HTMLMediaElement.prototype.canPlayType = () => "maybe"; });
+  const look = () => page.evaluate(() => { const v = native && native.video; return { hidden: videoBox.hidden, paused: v && v.paused, muted: v && v.muted, src: !!(v && v.getAttribute("src")) }; });
+  slowToken = 300;
+  await page.evaluate(() => setPlayer("native"));
+  await sleep(100);
+  await page.click("#video-btn");
+  await sleep(500);
+  let v = await look();
+  check("hiding the native player while it loads cancels the load", v.hidden && v.paused && !v.src, JSON.stringify(v));
+  slowToken = 0;
+  await page.click("#video-btn");
+  await page.waitForFunction(() => native.way === "built-in" && !!native.video.getAttribute("src") && !native.video.paused);
+  check("showing it again loads it afresh", !(await look()).hidden);
+  await page.evaluate(() => { native.video.muted = false; });
+  await page.waitForFunction(() => native.variants.length > 0);
+  await page.evaluate(() => chooseQuality("480p30"));
+  await sleep(150);
+  v = await look();
+  check("changing the quality while it loads doesn't mute it", !v.muted && !v.paused, JSON.stringify(v));
+  await page.click("#video-btn");
+  await sleep(150);
+  v = await look();
+  check("hiding it while it buffers keeps it stopped, sound setting untouched", v.hidden && v.paused && !v.muted, JSON.stringify(v));
+  const tokens = log.gql.length;
+  await page.evaluate(() => nativeRestart("test"));
+  await sleep(150);
+  check("a player that breaks while hidden waits until it's shown", log.gql.length === tokens && (await look()).paused);
+  await page.click("#video-btn");
+  await page.waitForFunction(() => native.way === "built-in" && !native.video.paused);
+  check("and then reconnects", log.gql.length === tokens + 1);
+  await page.evaluate(() => { settings.nativeQuality = "auto"; saveSettings(); });
+
+  // Giving up while in picture-in-picture: the embed can only be created in the page itself.
+  const embeds = () => page.evaluate(() => __player.calls.filter((c) => c[0] === "new").length);
+  const inPage = () => page.evaluate(() => !pipWindow && !!document.querySelector("#video iframe") && !videoBox.classList.contains("in-pip"));
+  for (const [what, act] of [["the native player giving up", () => nativeFail("test")], ["choosing Twitch's player", () => setPlayer("embed")]]) {
+    const popup = ctx.waitForEvent("page");
+    await page.click("#pip-btn");
+    await popup;
+    await page.waitForFunction(() => pipWindow && native && pipWindow.document.contains(native.video));
+    const n = await embeds();
+    await page.evaluate(act);
+    await page.waitForSelector("#video iframe", { timeout: 5000 });
+    check(what + " in picture-in-picture closes that window and puts the embed in the page", (await inPage()) && (await embeds()) === n + 1);
+    if (what.startsWith("the native")) {
+      await page.evaluate(() => setPlayer("native"));
+      await page.waitForFunction(() => native && native.way === "built-in" && !!native.video.getAttribute("src"));
+    }
+  }
+
+  // Switching to the native player while the embed's script is still on its way.
+  slowEmbedScript = 400;
+  await page.evaluate(() => { teardownEmbed(); embedScript = null; renderVideo(); });
+  await sleep(100);
+  await page.evaluate(() => setPlayer("native"));
+  await sleep(700);
+  slowEmbedScript = 0;
+  check("an embed script that arrives late doesn't replace the native player", await page.evaluate(() => !player && native && native.video.isConnected && !document.querySelector("#video iframe")));
+  await page.evaluate(() => { setPlayer("embed"); HTMLMediaElement.prototype.canPlayType = () => ""; });
+  await page.waitForSelector("#video iframe", { timeout: 5000 });
+}
+
 // =============== native player: choosing the quality ===============
 {
   // Parsing and choosing.
@@ -1731,6 +1797,170 @@ check("picker inserts an image", await page.evaluate(() => !!document.querySelec
 await page.keyboard.press("Escape");
 await page.evaluate(() => composer.setText(""));
 
+// =============== composer: caret, selection, limit, undo, input methods, /timeout lengths ===============
+{
+  const text = () => page.evaluate(() => composer.getText());
+  const start = async (t) => { await page.evaluate((t) => { closePicker(); composer.setText(t); }, t); await page.click("#message"); await page.keyboard.press("Control+End"); };
+  const blur = () => page.evaluate(() => document.activeElement.blur());
+  const paste = (t) => page.evaluate((t) => {
+    const d = new DataTransfer(); d.setData("text/plain", t);
+    const at = performance.now();
+    document.getElementById("message").dispatchEvent(new ClipboardEvent("paste", { clipboardData: d, bubbles: true, cancelable: true }));
+    return performance.now() - at;
+  }, t);
+  const noteText = () => page.$eval("#compose-note", (n) => (n.hidden ? "" : n.textContent));
+
+  // Emotes picked while the box has no focus (on phones it's left alone so the keyboard stays down).
+  await start("");
+  await page.keyboard.type("hello");
+  await blur();
+  await page.evaluate(() => { insertEmote("Kappa"); insertEmote("yappaHype"); insertEmote("catJAM"); });
+  check("several emotes picked without focus go in one after the other", (await text()) === "hello Kappa yappaHype catJAM ", await text());
+  await start("");
+  await page.keyboard.type("hello");
+  await blur();
+  await page.evaluate(() => { composer.refresh(); insertEmote("Kappa"); });
+  check("also after the box was redrawn without focus (a tab switch)", (await text()) === "hello Kappa ", await text());
+
+  // Selected text is replaced.
+  await start("old text");
+  await page.keyboard.press("Control+a");
+  await paste("NEW");
+  check("pasting replaces the selected text", (await text()) === "NEW", await text());
+  await start("one two");
+  await page.keyboard.press("Control+Shift+ArrowLeft");
+  await page.evaluate(() => insertEmote("Kappa"));
+  check("so does inserting an emote", (await text()) === "one Kappa ", await text());
+
+  // Pasted whitespace.
+  await start("");
+  const ms = await paste(" ".repeat(200000) + "end");
+  check("pasting a huge run of spaces doesn't hang", ms < 1000, ms + " ms");
+  await start("");
+  await paste("a \n\n b");
+  await paste("word ");
+  check("pasted lines are joined by one space, and a trailing space stays", (await text()) === "a bword ", JSON.stringify(await text()));
+
+  // Caret next to emotes.
+  await start("");
+  await page.keyboard.type("xKappa ");
+  await page.keyboard.press("Control+Home");
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("Backspace");
+  check("deleting back to a leading emote leaves the caret before it", (await page.evaluate(() => composer.caret())) === 0, String(await page.evaluate(() => composer.caret())));
+  await page.keyboard.type("yo ");
+  check("so typing goes on in front of it", (await text()) === "yo Kappa ", await text());
+  await start(" hello");
+  await page.keyboard.press("Control+Home");
+  await page.keyboard.type("catJAM");
+  check("finishing an emote in front of a space doesn't add another", (await text()) === "catJAM hello", JSON.stringify(await text()));
+  await page.keyboard.type(" so");
+  check("and the caret is past that space, a habitual one being swallowed", (await text()) === "catJAM sohello", JSON.stringify(await text()));
+
+  // The length limit counts characters (code points), and says when it cuts.
+  await start("a".repeat(500));
+  check("a message of exactly 500 characters gets no note", (await noteText()) === "" && (await text()).length === 500);
+  await page.keyboard.type("b");
+  check("typing past the limit is cut, with a note", (await text()) === "a".repeat(500) && /500 characters/.test(await noteText()), await noteText());
+  await page.keyboard.press("Backspace");
+  check("the note goes away once there's room", (await noteText()) === "");
+  await page.evaluate(() => insertEmote("Kappa"));
+  check("an emote that doesn't fit says so and changes nothing", (await text()) === "a".repeat(499) && /doesn't fit/.test(await noteText()), await noteText());
+  await page.evaluate(() => composer.setText("\u{1F600}".repeat(501)));
+  check("an emoji counts as one character, and none is split", (await text()) === "\u{1F600}".repeat(500), String((await text()).length));
+  const thumb = "\u{1F44D}\u{1F3FD}"; // (thumbs up + skin tone)
+  await page.evaluate((t) => composer.setText("a".repeat(499) + t), thumb);
+  check("an emoji made of several characters is dropped whole at the limit", (await text()) === "a".repeat(499), JSON.stringify((await text()).slice(-4)));
+
+  // Undo and redo.
+  await page.evaluate(() => { composer.setText(""); composer.forgetUndo(); });
+  await start("");
+  await page.keyboard.type("one Kappa two");
+  await page.keyboard.press("Control+z");
+  const u1 = await text();
+  await page.keyboard.press("Control+z");
+  const u2 = await text();
+  await page.keyboard.press("Control+z");
+  const u3 = await text();
+  await page.keyboard.press("Control+z");
+  check("Ctrl+Z undoes word by word, emotes included", JSON.stringify([u1, u2, u3]) === '["one Kappa ","one ",""]' && (await text()) === "", JSON.stringify([u1, u2, u3]));
+  await page.keyboard.press("Control+y");
+  await page.keyboard.press("Control+Shift+z");
+  check("Ctrl+Y and Ctrl+Shift+Z redo", (await text()) === "one Kappa ", await text());
+  await paste("PASTED");
+  await page.keyboard.press("Control+z");
+  check("a paste can be undone", (await text()) === "one Kappa ", await text());
+  await page.evaluate(() => document.getElementById("message").dispatchEvent(new InputEvent("beforeinput", { inputType: "historyUndo", bubbles: true, cancelable: true })));
+  check("so can it from the browser's or phone's own undo", (await text()) === "one ", await text());
+  await page.keyboard.press("Enter");
+  await settle(200);
+  await page.keyboard.press("Control+z");
+  check("undo doesn't bring back a message that was sent", log.sent.at(-1) === "one" && (await text()) === "", await text());
+
+  // Replacing or deleting selected text is a step of its own, even right after typing or deleting.
+  const fresh = async (t) => { await page.evaluate(() => { composer.setText(""); composer.forgetUndo(); }); await start(""); await page.keyboard.type(t); };
+  const undone = async () => { await page.keyboard.press("Control+z"); return text(); };
+  await fresh("hello world");
+  await page.keyboard.press("Control+a");
+  await page.keyboard.type("xy");
+  const r1 = [await text(), await undone(), await undone()];
+  check("typing over everything can be undone", JSON.stringify(r1) === '["xy","hello world","hello "]', JSON.stringify(r1));
+  await fresh("important words here");
+  await page.keyboard.press("Control+Shift+ArrowLeft");
+  await page.keyboard.press("Control+Shift+ArrowLeft");
+  await page.keyboard.type("z");
+  const r2 = [await text(), await undone()];
+  check("so can typing over the last words", JSON.stringify(r2) === '["important z","important words here"]', JSON.stringify(r2));
+  await fresh("keep these words");
+  await page.keyboard.press("Backspace");
+  await page.keyboard.press("Backspace");
+  await page.keyboard.press("Control+Shift+ArrowLeft");
+  await page.keyboard.press("Backspace");
+  const r3 = [await text(), await undone(), await undone()];
+  check("deleting a selection right after Backspace is its own step", JSON.stringify(r3) === '["keep these ","keep these wor","keep these words"]', JSON.stringify(r3));
+
+  // A fully typed name wins over a longer one.
+  await page.evaluate(() => { for (const n of ["bob", "bobby"]) active.chatters.set(n, { name: n, ts: Date.now() }); });
+  await start("");
+  await page.keyboard.type("hey @bob");
+  check("the exact name is suggested first", /^@bobchatter, @bobby/.test((await state()).suggest || ""), (await state()).suggest);
+  await page.keyboard.press("Enter");
+  check("Enter on a fully typed @name keeps that name", (await text()) === "hey @bob ", await text());
+
+  // Input methods (synthetic events; a real one can't be driven here).
+  const key = (init) => page.evaluate((init) => document.getElementById("message").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...init })), init);
+  const breakLine = (init) => page.evaluate((init) => document.getElementById("message").dispatchEvent(new InputEvent("beforeinput", { inputType: "insertParagraph", bubbles: true, cancelable: true, ...init })), init);
+  await start("");
+  await page.keyboard.type("@bo");
+  await key({ isComposing: true });
+  check("Enter that belongs to an input method doesn't accept a suggestion", (await text()) === "@bo", await text());
+  await start("nihongo");
+  const sent0 = log.sent.length;
+  await key({ keyCode: 229 });
+  const allowed = await breakLine({ isComposing: true });
+  await settle(150);
+  check("nor sends, nor breaks the line", log.sent.length === sent0 && (await text()) === "nihongo" && allowed === false);
+  await breakLine({});
+  await settle(150);
+  check("a phone's Send key that arrives only as a line break still sends", log.sent.length === sent0 + 1 && log.sent.at(-1) === "nihongo", JSON.stringify(log.sent.slice(sent0)));
+  await page.evaluate(() => { active.chatters.delete("bob"); active.chatters.delete("bobby"); });
+
+  // /timeout lengths.
+  const cmd = async (c) => {
+    const n = log.mods.length;
+    await page.evaluate((c) => runCommand(active, c), c);
+    await settle(100);
+    return log.mods.slice(n).map((m) => m.duration + "|" + m.reason).join();
+  };
+  const good = [];
+  for (const c of ["/timeout bob 1h30m spam", "/timeout bob 90min", "/timeout bob 2Days x", "/timeout bob 600", "/timeout bob", "/timeout bob being rude", "/timeout bob 2w"]) good.push(await cmd(c));
+  check("/timeout understands mixed and written-out lengths", JSON.stringify(good) === '["5400|spam","5400|","172800|x","600|","600|","600|being rude","1209600|"]', JSON.stringify(good));
+  const refused = [];
+  for (const c of ["/timeout bob 0", "/timeout bob 15d", "/timeout bob 10x spam", "/timeout bob 1h30", "/timeout bob 3rd warning"]) refused.push(await cmd(c));
+  check("a length it can't use is refused with an explanation, and nobody is timed out", refused.every((x) => x === "") && /Nobody was timed out: “3rd”/.test(await page.evaluate(() => [...active.list.querySelectorAll(".sys.err")].at(-1).textContent)), JSON.stringify(refused));
+  await page.evaluate(() => { composer.setText(""); composer.forgetUndo(); });
+}
+
 // =============== links + clip cards ===============
 await page.click(".tab:first-child .tab-name");
 cur().send(chat("999", "lnk1", "Linker", "801", "see https://example.com/page?x=1). and twitch.tv/foo, but hi.there ok.so stays text"));
@@ -1842,6 +2072,37 @@ slowSend = 0;
 check("no double send on repeated Enter", log.sent.length === sendsBefore + 1, JSON.stringify(log.sent.slice(sendsBefore)));
 check("text typed during a send is kept", (await page.evaluate(() => composer.getText())) === "next message");
 await page.evaluate(() => composer.setText(""));
+// A send that finishes after you've moved on leaves the new channel alone.
+{
+  const other = await page.evaluate(() => [...tabs.keys()].find((k) => k !== active.login));
+  const go = (n) => page.evaluate((n) => activate(tabs.get(n)), n);
+  const home = await page.evaluate(() => active.login);
+  slowSend = 400;
+  await page.evaluate(() => { composer.setText("slow one here"); composer.focus(); $("send-form").requestSubmit(); });
+  await go(other);
+  await page.evaluate(() => { setReply({ id: "r9", user: "Someone", text: "hi" }); $("search-btn").click(); $("search").focus(); });
+  await sleep(600);
+  const later = await page.evaluate(() => ({ reply: replyTo && replyTo.id, focus: document.activeElement.id, draft: composer.getText() }));
+  check("a late send keeps the reply you've started since, and the focus", later.reply === "r9" && later.focus === "search" && later.draft === "", JSON.stringify(later));
+  await page.evaluate(() => { setReply(null); $("search-close").click(); });
+  await go(home);
+  sendFailure = "You are banned from this channel.";
+  await page.evaluate(() => { composer.setText("refused later"); composer.focus(); $("send-form").requestSubmit(); });
+  await go(other);
+  await sleep(600);
+  const where = await page.evaluate((h) => ({ under: !$("send-error").hidden, there: tabs.get(h).list.textContent.includes("You are banned"), here: active.list.textContent.includes("You are banned") }), home);
+  check("a late refusal is reported in the channel it was for", !where.under && where.there && !where.here, JSON.stringify(where));
+  slowSend = 0;
+  await go(home);
+  await page.evaluate(() => { composer.setText("refused now"); $("send-form").requestSubmit(); });
+  await settle(200);
+  const shown = await page.$eval("#send-error", (n) => !n.hidden);
+  await go(other);
+  check("an error under the box goes when you switch channel", shown && await page.$eval("#send-error", (n) => n.hidden));
+  sendFailure = null;
+  await go(home);
+  await page.evaluate(() => composer.setText(""));
+}
 // Localized display names: mention by login.
 cur().send(chat("999", "kanji1", "テスト", "601", "こんにちは", { chatter_user_login: "tesuto_jp" }));
 await page.waitForSelector('li[data-id="kanji1"]');
@@ -2041,6 +2302,33 @@ followingMode = "ok";
   const label = await page.textContent("#send");
   await page.waitForTimeout(700);
   check("tapping the button stops it, sending nothing itself", label === "Chat" && sentOf("again and again") === before && (await page.evaluate(() => composer.getText())) === "", JSON.stringify([label, before, sentOf("again and again")]));
+  // The keyboard and screen readers only "click" the button.
+  const startOver = async (t) => { await page.evaluate((t) => composer.setText(t), t); await press(300); await page.waitForFunction(() => $("send").textContent.startsWith("Stop") && !$("send").disabled); };
+  for (const [key, on] of [["Enter", "#send"], ["Space", "#send"], ["Escape", "#message"]]) {
+    const t = "by " + key;
+    await startOver(t);
+    await page.evaluate(() => composer.setText("unfinished"));
+    await sleep(450); // (a click soon after the hold counts as its release)
+    await page.focus(on);
+    await page.keyboard.press(key);
+    const n = sentOf(t);
+    const ended = await page.evaluate(() => repeater === null && $("send").textContent === "Chat");
+    await page.waitForTimeout(500);
+    check(key + " stops a repeat and sends nothing", ended && sentOf(t) === n && sentOf("unfinished") === 0, JSON.stringify([ended, n, sentOf(t), sentOf("unfinished")]));
+  }
+  await startOver("held key");
+  await page.evaluate(() => composer.setText("held draft"));
+  await sleep(450);
+  await page.focus("#send");
+  for (let i = 0; i < 4; i++) await page.keyboard.down("Enter"); // (after the first, these are the key's auto-repeat)
+  await page.keyboard.up("Enter");
+  await settle(200);
+  check("holding Enter on Stop doesn't send the draft", sentOf("held draft") === 0 && (await page.textContent("#send")) === "Chat" && (await page.evaluate(() => composer.getText())) === "held draft");
+  await startOver("slow stop");
+  await page.evaluate(() => composer.setText("my draft"));
+  await press(900);
+  await settle(200);
+  check("a slow press on Stop doesn't send the draft", sentOf("my draft") === 0 && (await page.textContent("#send")) === "Chat" && (await page.evaluate(() => composer.getText())) === "my draft");
   await page.evaluate(() => composer.setText("capped"));
   await press(300);
   await page.waitForFunction(() => document.getElementById("send").textContent === "Chat" && !document.getElementById("send").disabled, null, { timeout: 8000 });
@@ -3336,6 +3624,32 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await shot("favorite-emotes");
   await page.click(`#picker-list .grid button[data-name="${emoteName}"]`, { button: "right" });
   check("doing it again removes it", (await page.evaluate(() => settings.favEmotes.length)) === 0);
+  {
+    // A long touch, without counting on "contextmenu" (iOS has none).
+    const cdp = await ctx.newCDPSession(page);
+    const hold = async (ms, dy = 0) => {
+      const p = await page.$eval("#picker-list .grid button", (b) => { b.scrollIntoView({ block: "center" }); const r = b.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [p] });
+      if (dy) await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: p.x, y: p.y + dy }] });
+      await sleep(ms);
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await settle(100);
+    };
+    await page.evaluate(() => { composer.setText(""); window.__noMenu = (e) => e.stopImmediatePropagation(); window.addEventListener("contextmenu", window.__noMenu, true); });
+    const favs = () => page.evaluate(() => settings.favEmotes.length + "|" + composer.getText());
+    await hold(300);
+    const held = await favs();
+    check("holding an emote with a finger favorites it, without inserting it", held === "1|", held);
+    await sleep(450);
+    await hold(300, 40);
+    check("dragging to scroll doesn't", (await favs()) === "1|", await favs());
+    await page.evaluate(() => { window.removeEventListener("contextmenu", window.__noMenu, true); settings.favEmotes = []; saveSettings(); renderPicker(); });
+    // Android sends "contextmenu" for the same press: it must not undo the change.
+    await hold(900);
+    check("where the phone reports the long press as well, it counts once", (await favs()) === "1|", await favs());
+    await page.evaluate(() => { settings.favEmotes = []; saveSettings(); renderPicker(); });
+    await cdp.detach();
+  }
   await page.keyboard.press("Escape");
   await page.evaluate(() => closePicker());
 

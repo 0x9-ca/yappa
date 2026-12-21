@@ -111,7 +111,7 @@ const MASTER = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6890302,RESOLUTION=1920x108
 // =============== sign-in and the allowlist (the Worker, run directly) ===============
 {
   let syncSaved = null;
-  const calls = { stored: [], disconnected: [], revoked: 0, names: [], sent: [] };
+  const calls = { stored: [], disconnected: [], revoked: 0, names: [], said: [] };
   let gen = 0, storeFails = false, disconnectFails = false; // the account's sign-in generation, as the Durable Object keeps it
   let twitchLogin = { user_id: "4242", login: "AllowedUser" };
   const env = {
@@ -125,9 +125,10 @@ const MASTER = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6890302,RESOLUTION=1920x108
         if (typeof this[method] !== "function") throw new Error(`does not implement the method "${method}"`);
         return { value: await this[method](...args) };
       },
-      setCycle: async () => ({ enabled: false }), cycleBump: async () => ({ enabled: false }), chatUnsubscribe: async () => {}, chatSend: async (id, message) => { calls.sent.push(message); return { ok: true }; },
+      setCycle: async () => ({ enabled: false }), cycleBump: async () => ({ enabled: false }), chatUnsubscribe: async () => {},
       status: async () => ({ ok: true, twitch: null }),
       diag: async () => ({ login: "alloweduser", userId: name, scopes: ["user:read:chat"], expiresAt: 1, validatedAt: 2 }),
+      chatSend: async (_id, message) => { calls.said.push(message); return { ok: true, messageId: "m1" }; },
       getSync: async () => syncSaved, putSync: async (b) => { syncSaved = b; return { ok: true, stored: true, current: b }; },
     }; } },
   };
@@ -178,6 +179,10 @@ const MASTER = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6890302,RESOLUTION=1920x108
   // An allowed account (login matching ignores case).
   r = await cb("code=abc&state=st8");
   const sess = cookieOf(r);
+  // Message length: an emoji is one character, as in the message box.
+  const say = (message) => worker.default.fetch(req("/api/chat/send", { method: "POST", headers: { Origin: "https://app.test", Cookie: sess, "Content-Type": "application/json" }, body: JSON.stringify({ broadcaster_id: "1", message }) }), env);
+  check("a chat message can have 500 characters, emoji counting as one", (await say("\u{1F600}".repeat(500))).status === 200 && calls.said.at(-1).length === 1000);
+  check("501 characters are refused", (await say("a".repeat(501))).status === 400 && (await say("\u{1F600}".repeat(499) + "ab")).status === 400 && calls.said.length === 1);
   check("allowed account: signed in, Twitch tokens kept in that account's Durable Object (named by Twitch id)",
     r.status === 302 && r.headers.get("Location") === "/" && !!sess && JSON.stringify(calls.stored) === '[["4242","AllowedUser","at"]]', JSON.stringify(calls.stored));
   check("the session cookie is host-locked, HttpOnly, Secure and SameSite", /^__Host-yappa_session=[^;]+; Path=\/; HttpOnly; Secure; SameSite=Lax/.test(r.headers.getSetCookie().find((c) => c.startsWith("__Host-yappa_session=")) || ""));
@@ -362,7 +367,7 @@ const MASTER = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6890302,RESOLUTION=1920x108
   r = await postBody("/api/sync", JSON.stringify({ ...good, settings: { big: "x".repeat(255000) } }));
   check("a 250 KB settings sync fits through (whether it's stored is up to the sync limit)", r.status !== 413);
   r = await postBody("/api/chat/send", JSON.stringify({ broadcaster_id: "9", message: "\u{1F600}".repeat(300) }));
-  check("the message limit counts characters: 300 emoji are passed on", r.status === 200 && [...calls.sent.at(-1)].length === 300);
+  check("the message limit counts characters: 300 emoji are passed on", r.status === 200 && [...calls.said.at(-1)].length === 300);
   r = await postBody("/api/chat/send", JSON.stringify({ broadcaster_id: "9", message: "x".repeat(501) }));
   check("...and 501 letters are refused", r.status === 400);
 

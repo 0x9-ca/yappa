@@ -224,6 +224,7 @@ await ctx.route("**/*", async (route) => {
       if (id === "8004") return j({ ok: true, card: { ...base, media: { kind: "video", url: "https://pbs.twimg.com/ext_tw_video_thumb/v.jpg", width: 600, height: 340 } } });
       return j({ ok: true, card: base });
     }
+    if (u.pathname === "/api/status" && sessionExpiredMock) return route.fulfill({ status: 401, json: { ok: false, error: "Sign in again.", signedOut: true } });
     if (u.pathname === "/api/status" && statusDown) return route.fulfill({ status: 503, json: { ok: false, error: "The server is updating; try again in a minute.", retry: true } });
     if (u.pathname === "/api/status") { statusCalls++; return j({ ...(u.searchParams.has("sync") ? { sync: syncMockOff ? null : syncStore } : {}), twitch: { login: "testuser", userId: "111", displayName: "TestUser", avatar: noAvatar ? null : "https://img.test/avatar.png", missingScopes: [], missingOptionalScopes: noClipsScope ? ["clips:edit"] : [] }, cycle }); }
     if (u.pathname === "/auth/logout") { log.logouts = (log.logouts || 0) + 1; return logoutAnswer ? route.fulfill(logoutAnswer) : j({ ok: true }); }
@@ -2096,6 +2097,11 @@ check("history marks messages deleted before they were loaded", await page.evalu
   sessionExpiredMock = true;
   const exp = await page.evaluate(() => api("/api/netfail"));
   check("a signed-out answer is explained, with a link to sign in again", exp.ok === false && /sign-in ended/.test(exp.error) && !(await page.$eval("#expired", (b) => b.hidden)) && (await page.getAttribute("#expired a", "href")) === "/auth/login", JSON.stringify(exp));
+  // Logged out on another device: status says so, while public lookups still answer.
+  await page.evaluate(async () => { show("expired", false); await api("/api/status"); });
+  const told = !(await page.$eval("#expired", (b) => b.hidden));
+  const lookup = await page.evaluate(() => api("/api/streams?ids=999"));
+  check("a public lookup that still answers doesn't hide the signed-out banner", told && Array.isArray(lookup) && !(await page.$eval("#expired", (b) => b.hidden)));
   sessionExpiredMock = false;
   const offline = await page.evaluate(() => api("/api/netfail"));
   check("a plain network error is still just a network error", offline.retry === true && /Network error/.test(offline.error));

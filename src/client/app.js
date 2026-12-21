@@ -267,7 +267,8 @@ async function readApi(res, path = "/api/status") {
     show("expired", true);
     return { ok: false, error: "Your sign-in ended. Sign in again." };
   }
-  if (!$("expired").hidden) show("expired", false); // signed in again (e.g. in another tab)
+  // Signed in again (e.g. in another tab). Only the status call proves it: public lookups also answer a sign-in that was ended by a log-out.
+  if (res.ok && path.startsWith("/api/status")) show("expired", false);
   return data;
 }
 

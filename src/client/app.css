@@ -98,12 +98,12 @@ footer { grid-area: footer; }
 .msg.mentioned { background: var(--mention); }
 .msg.historical { opacity: .7; }
 /* Flagged messages keep their content; the tint, edge and label say what happened. */
-.msg .flags { margin: 1px 0 2px; }
-.msg .flag { display: inline-block; padding: 0 6px; border-radius: 3px; font-size: 11px; font-weight: 700; letter-spacing: .02em; line-height: 17px; }
+.msg .flags, .user-text .flags { margin: 1px 0 2px; }
+.msg .flag, .user-text .flag { display: inline-block; padding: 0 6px; border-radius: 3px; font-size: 11px; font-weight: 700; letter-spacing: .02em; line-height: 17px; }
 .msg.first { background: rgba(0, 200, 83, .11); box-shadow: inset 3px 0 0 #00c853; }
 .msg .flag.first { background: #00c853; color: #03140a; }
-.msg.deleted { background: rgba(235, 4, 0, .13); box-shadow: inset 3px 0 0 var(--danger); }
-.msg .flag.deleted { background: var(--danger); color: #fff; }
+.msg.deleted, .user-text.deleted { background: rgba(235, 4, 0, .13); box-shadow: inset 3px 0 0 var(--danger); }
+.msg .flag.deleted, .user-text .flag.deleted { background: var(--danger); color: #fff; }
 .msg.deleted .body { text-decoration: line-through; text-decoration-color: rgba(255, 128, 128, .6); }
 .msg .reply-ctx { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .msg .actions { position: absolute; right: 8px; top: -14px; display: none; gap: 2px; padding: 2px; background: var(--raised); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 2px 8px var(--shadow); z-index: 2; }
@@ -195,7 +195,7 @@ button.small, a.btn.small { padding: 3px 9px; font-size: 12px; }
 .searchbar input { flex: 1; padding: 5px 9px; }
 .search-count { font-size: 12px; color: var(--muted); white-space: nowrap; }
 .msg.filtered, .notice.filtered, .sys.filtered, .automod.filtered { display: none; }
-.msg.ignored { display: none; }
+.msg.ignored, .user-text.ignored, .quote.ignored, .notice.bare:has(> .user-text.ignored) { display: none; }
 
 /* Mod chat-modes panel */
 .panel { flex: none; margin: 8px 8px 0; padding: 10px 12px; background: var(--raised); border: 1px solid var(--line); border-radius: 8px; display: grid; grid-template-columns: 1fr auto; gap: 8px 12px; align-items: center; font-size: 13px; }

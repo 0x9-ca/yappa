@@ -17,6 +17,7 @@ const tabs = new Map();        // login -> tab
 let active = null;             // active tab
 let sock = null;               // the one EventSub socket shared by all tabs
 let sessionId = null;
+const sessions = new Set();    // the current session's id, plus the ids it had before Twitch moved it to another socket
 let sockGen = 0;               // bumps whenever we deliberately drop the socket
 let retries = 0;
 let replyTo = null;
@@ -352,7 +353,7 @@ function openTab(name, focus = true) {
     tab = {
       login: name, broadcaster: null, isMod: null, subIds: [], badges: {}, ext: new Map(), cheermotes: null,
       twitchEmotes: null, unread: 0, mentioned: false, joined: false, chatters: new Map(), loadedExtras: false,
-      seen: new Set(), lastTs: 0, follow: true, lastTop: 0, holding: false,
+      seen: new Set(), lastTs: 0, gapFrom: null, historyFailed: {}, extLists: [[], [], []], follow: true, lastTop: 0, holding: false,
       list: el("ul", "messages"), tabEl: null,
     };
     tab.list.hidden = true;
@@ -502,6 +503,7 @@ function closeTab(tab, opts = {}) {
   tab.tabEl.wrap.remove();
   if (tab.subIds.length) api("/api/chat/unsubscribe", { ids: tab.subIds });
   if (active === tab) {
+    setReply(null); closePicker(); closeSuggest(); // a reply belongs to this channel; it must not go out in the next one
     active = null;
     const next = tabs.values().next().value;
     if (next) activate(next);
@@ -688,27 +690,49 @@ function dropSocket() {
   if (sock) { sock.retired = true; sock.close(); }
   sock = null;
   sessionId = null;
+  sessions.clear();
   for (const t of tabs.values()) { t.joined = false; t.subIds = []; updateTabEl(t); }
   updateComposer();
 }
 
+// How far this device's clock is behind Twitch's (0 if it isn't): the first frame says roughly, and any frame that
+// got here faster says it better. Times compared with message times must come from serverNow(), not Date.now().
+let clockBehind = 0;
+const serverNow = () => Date.now() + clockBehind;
+function noteServerTime(metadata) {
+  const d = Date.parse(metadata.message_timestamp) - Date.now() || 0;
+  if (metadata.message_type === "session_welcome") clockBehind = Math.max(0, d);
+  else if (d > clockBehind) clockBehind = d;
+}
+
+let migratingSock = null; // the socket Twitch asked us to move to, until its welcome arrives
+
 function openSocket(url, gen, migrating) {
   const ws = new WebSocket(url);
-  if (!migrating) sock = ws;
+  ws.openedAt = Date.now();
+  const replaces = sock;
+  if (migrating) migratingSock = ws; else sock = ws;
   lastSocketMsgAt = Date.now();
 
   ws.onmessage = (e) => {
-    if (gen !== sockGen) { ws.retired = true; ws.close(); return; }
+    if (gen !== sockGen || ws.retired) { ws.retired = true; ws.close(); return; }
     if (ws === sock) lastSocketMsgAt = Date.now();
     const msg = JSON.parse(e.data);
     const type = msg.metadata.message_type;
+    noteServerTime(msg.metadata);
     if (type === "session_welcome") {
+      if (migratingSock === ws) migratingSock = null;
+      // The socket this one was to take over from is gone, and its subscriptions with it: the ordinary reconnect rejoins.
+      if (migrating && sock !== replaces) { ws.retired = true; ws.close(); return; }
       keepaliveMs = (msg.payload.session.keepalive_timeout_seconds || 10) * 1000;
       const old = sock;
       sock = ws;
       lastSocketMsgAt = Date.now();
       sessionId = msg.payload.session.id;
+      if (!migrating) sessions.clear();
+      sessions.add(sessionId);
       startupMark("socket");
+      if (extGlobalFailed) loadExtGlobal();
       if (migrating) {
         if (old && old !== ws) { old.retired = true; old.close(); }
       } else {
@@ -733,7 +757,10 @@ function socketLost(ws, gen, migrating) {
   if (migrating && sock !== ws) return; // failed migration; the old socket is still serving
   sock = null;
   sessionId = null;
+  sessions.clear();
   for (const t of tabs.values()) {
+    t.gapFrom ??= t.lastTs; // where the missed part starts; kept until it has really been fetched
+    t.drops = (t.drops || 0) + 1;
     t.joined = false;
     t.subIds = []; // subscriptions die with the session
     updateTabEl(t);
@@ -759,16 +786,25 @@ function scheduleReconnect(gen, delay) {
 // (common after a phone sleeps or a background tab is frozen). Wait a moment after the page
 // wakes up, because frames queued while frozen are delivered right after resuming.
 let silenceGraceMs = 5000;
+let welcomeMs = 15000; // a socket that hasn't said welcome by then never will (the network changed while it was connecting)
 setInterval(() => {
-  if (!sock || !sessionId) return;
   if (Date.now() - resumedAt < 3000) return;
-  if (Date.now() - lastSocketMsgAt > keepaliveMs + silenceGraceMs) {
+  ircWatch();
+  if (migratingSock && Date.now() - migratingSock.openedAt > welcomeMs) { // (the old socket is still serving)
+    const ws = migratingSock;
+    migratingSock = null;
+    ws.retired = true;
+    ws.close();
+  }
+  if (!sock) return;
+  if (sessionId ? Date.now() - lastSocketMsgAt > keepaliveMs + silenceGraceMs : Date.now() - sock.openedAt > welcomeMs) {
     // On a dead connection close() waits for a closing handshake that never comes, so
     // don't wait for onclose: retire the socket and reconnect now.
     const ws = sock;
     socketLost(ws, sockGen, false);
     ws.retired = true;
     ws.close();
+    ircMsgAt = 0; // the other connection probably died the same way: check it now
   }
 }, TEST_TIMING.watchdog || 2000);
 
@@ -783,6 +819,20 @@ function onResume() {
     retries = 0;
     clearTimeout(reconnectTimer);
     openSocket(EVENTSUB_URL, sockGen, false);
+  }
+  retryFailed();
+}
+
+let retriedAt = 0;
+/** You're back: try again what gave up while Twitch or an emote service was down. (Several events fire per return, hence the pause.) */
+function retryFailed() {
+  if (Date.now() - retriedAt < 5000) return;
+  retriedAt = Date.now();
+  if (extGlobalFailed) loadExtGlobal();
+  if (!sessionId) return; // the next welcome joins everything
+  for (const t of tabs.values()) {
+    if (!t.joined) { if (t.joinRetryable) { t.joinTries = 0; subscribeTab(t); } }
+    else if (!t.loadedExtras) { t.loadedExtras = true; loadTabExtras(t); }
   }
 }
 document.addEventListener("visibilitychange", onResume);
@@ -802,43 +852,69 @@ let joinRetryMs = 5000;
 /** Joins every tab on a new socket: the open one first, then the rest a few at a time (each join is ~10 Twitch calls). */
 async function subscribeAll() {
   const sid = sessionId;
+  for (const t of tabs.values()) t.joinTries = 0;
   const queue = [...tabs.values()].sort((a, b) => (b === active) - (a === active));
   const worker = async () => {
-    while (queue.length && sid === sessionId) await subscribeTab(queue.shift());
+    while (queue.length && sessions.has(sid)) await subscribeTab(queue.shift());
   };
   await Promise.all([worker(), worker(), worker()]);
 }
 
+const joinsInFlight = new Map(); // "session channel" -> the join under way
+
+/** Asks for a channel's chat. If the tab was closed meanwhile, this also gives the subscriptions back before it settles. */
+function requestJoin(tab, sid) {
+  const key = sid + " " + tab.login;
+  const join = (async () => {
+    try {
+      const r = await api("/api/chat/subscribe", { channel: tab.login, session_id: sid, mod_log: !!settings.modLog });
+      if (tabs.get(tab.login) !== tab && r.ok) await api("/api/chat/unsubscribe", { ids: r.subscriptionIds });
+      return r;
+    } finally { joinsInFlight.delete(key); }
+  })();
+  joinsInFlight.set(key, join);
+  return join;
+}
+
 async function subscribeTab(tab) {
   const sid = sessionId;
-  if (!sid || tab.joining === sid) return;
+  if (!sid || sessions.has(tab.joining)) return;
   tab.joining = sid;
-  const r = await api("/api/chat/subscribe", { channel: tab.login, session_id: sid, mod_log: !!settings.modLog });
-  tab.joining = null;
-  if (!tabs.has(tab.login)) {
-    if (r.ok) api("/api/chat/unsubscribe", { ids: r.subscriptionIds });
-    return;
-  }
-  if (sid !== sessionId) return; // the socket changed; the new welcome resubscribes
+  clearTimeout(tab.joinTimer);
+  // Closed and reopened while it was joining: Twitch refuses a second identical subscription, so let the first one finish and be given back.
+  while (joinsInFlight.has(sid + " " + tab.login)) await joinsInFlight.get(sid + " " + tab.login);
+  const r = tabs.get(tab.login) === tab && sessions.has(sid) ? await requestJoin(tab, sid) : null;
+  if (tab.joining === sid) tab.joining = null;
+  if (!r || tabs.get(tab.login) !== tab) return;
+  if (!sessions.has(sid)) return; // the socket changed; the new welcome resubscribes
+  if (!r.ok && sid !== sessionId) return subscribeTab(tab); // Twitch moved the session while we asked: ask again under its new id
+  if (tab.joinError) tab.joinError.remove(); // only the latest failure shows
+  tab.joinError = null;
   if (!r.ok) {
-    sysLine(tab, "Couldn't join #" + tab.login + ": " + r.error, "err");
+    tab.joinError = sysLine(tab, "Couldn't join #" + tab.login + ": " + r.error, "err");
     // Network blips, Twitch 5xx/429 and "the server is updating" pass; a wrong channel name or
     // a missing permission won't, so those aren't retried.
     const transient = r.retry || /\((429|5\d\d)\)/.test(r.error || "");
+    tab.joinRetryable = !!transient; // (retryFailed tries these again when you come back)
     tab.joinTries = (tab.joinTries || 0) + 1;
     if (transient && tab.joinTries <= 4) {
-      setTimeout(() => { if (tabs.has(tab.login) && !tab.joined) subscribeTab(tab); }, Math.min(60000, joinRetryMs * 2 ** (tab.joinTries - 1)));
+      tab.joinTimer = setTimeout(() => { if (tabs.get(tab.login) === tab && !tab.joined) subscribeTab(tab); }, Math.min(60000, joinRetryMs * 2 ** (tab.joinTries - 1)));
+    } else {
+      tab.joinError.append(" ", btn("Retry", () => { tab.joinTries = 0; subscribeTab(tab); }, "small"));
     }
     return;
   }
   tab.joinTries = 0;
+  tab.joinRetryable = false;
   retries = 0;
   rememberChannel(r.broadcaster);
   startupMark("firstJoin");
   if ([...tabs.values()].every((t) => t === tab || t.joined)) startupMark("allJoined");
   const rejoin = !!tab.broadcaster;
-  // Pin the backfill window now: live messages arriving meanwhile must not narrow it.
-  const range = { since: rejoin ? tab.lastTs : 0, until: Date.now() };
+  // Pin the backfill window: live messages arriving meanwhile must not narrow it. Twitch already delivers
+  // some before the join is answered, so a rejoin starts from where the connection was lost, not from lastTs.
+  if (settings.history !== true) tab.gapFrom = null; // not being fetched, now or later
+  const range = { since: rejoin ? tab.gapFrom ?? tab.lastTs : 0, until: serverNow(), drops: tab.drops };
   tab.broadcaster = r.broadcaster;
   tab.isMod = r.isMod;
   tab.subIds = r.subscriptionIds || [];
@@ -852,9 +928,14 @@ async function subscribeTab(tab) {
     (r.isMod && !rejoin ? " You're a moderator here" + (r.automod ? "; AutoMod queue is on." : ".") : ""));
   if (tab === active) { updateComposer(); renderInfo(); }
   refreshStreamsSoon();
+  startHistory(tab, rejoin, range, marker); // not awaited: the next channel in line shouldn't wait for this one's emotes
+}
+
+/** Badges and emotes first (history lines are drawn once, with what is known then), then the history itself. */
+async function startHistory(tab, rejoin, range, marker) {
   if (!tab.loadedExtras) {
     tab.loadedExtras = true;
-    await loadTabExtras(tab);
+    try { await loadTabExtras(tab); } catch (err) { tab.loadedExtras = false; console.warn(err); }
   }
   if (settings.history === true) {
     // A tab you aren't looking at fetches its first page of history when you first open it
@@ -877,7 +958,7 @@ async function fetchHistory(tab, { after, before }) {
   if (after) params.set("after", String(after));
   if (before) params.set("before", String(before));
   try {
-    const r = await fetch("https://recent-messages.robotty.de/api/v2/recent-messages/" + encodeURIComponent(tab.login) + "?" + params);
+    const r = await fetch("https://recent-messages.robotty.de/api/v2/recent-messages/" + encodeURIComponent(tab.login) + "?" + params, { signal: AbortSignal.timeout(20000) });
     if (r.ok) return (await r.json()).messages || [];
   } catch {}
   return null;
@@ -889,11 +970,24 @@ function receivedAt(line) {
   return m ? Number(m[1]) : 0;
 }
 
+/** When Twitch sent it (what message times on screen are). */
+function sentAt(line) {
+  const m = /(?:^@|;)tmi-sent-ts=(\d+)/.exec(line);
+  return m ? Number(m[1]) : receivedAt(line);
+}
+
 /** Merges raw history lines into a tab; returns how many were new. */
 function mergeHistory(tab, lines, { since = 0, until = Infinity, historical }) {
   let added = 0;
   for (const line of lines) {
     const ev = ircToEvent(line);
+    // Deleted while we were disconnected: mark the line that's already on screen. (A gap is fetched from 30 s before
+    // the last message seen, so that's how far back this notices; looking further would cost extra pages every time.)
+    if (ev && ev.deleted && tab.seen.has(ev.message_id)) {
+      const shown = tab.list.querySelector('.msg[data-id="' + CSS.escape(ev.message_id) + '"]');
+      if (shown) addFlag(shown, "deleted", "Deleted by a moderator");
+      continue;
+    }
     // Newer than `until` arrives live over EventSub.
     if (!ev || !ev.ts || ev.ts <= since || ev.ts > until) continue;
     const li = renderMessage(tab, ev, { merge: true, historical });
@@ -924,9 +1018,10 @@ function placeHistoryDivider(tab) {
   while (first && !first.dataset.recv) first = first.nextElementSibling;
   if (!first) { if (d) d.remove(); return; }
   if (!d) d = el("li", "sys history-divider");
-  d.textContent = tab.historyDone
-    ? "— start of chat history —"
+  const text = tab.historyDone ? "— start of chat history —"
+    : tab.list.childElementCount >= keepRows() ? "— that's as many messages as fit; go back to the newest to load older ones again —"
     : "↑ scroll up for older messages";
+  if (d.textContent !== text) d.textContent = text;
   d.dataset.ts = first.dataset.ts;
   if (d.nextElementSibling !== first) tab.list.insertBefore(d, first);
 }
@@ -942,36 +1037,84 @@ function prefetchHistory() {
   prefetched = { login, at: Date.now(), promise: fetchHistory({ login }, {}) };
 }
 
-async function backfill(tab, { since, until, marker }) {
+/**
+ * Failures must not look like an empty chat: one line says history couldn't be loaded, with a Retry for everything
+ * still missing (`historyFailed`: at most the first page and one gap, by kind). Without a range, that kind loaded after all.
+ */
+function noteHistoryFailure(tab, kind, range) {
+  if (range) tab.historyFailed[kind] = range; else delete tab.historyFailed[kind];
+  if (tab.historyError) tab.historyError.remove();
+  tab.historyError = null;
+  const { first, gap } = tab.historyFailed;
+  if (!first && !gap) return;
+  const li = tab.historyError = el("li", "sys err", first ? "Couldn't load the chat history. " : "Couldn't load all the messages you missed. ");
+  li.appendChild(btn("Retry", () => {
+    tab.historyFailed = {};
+    li.remove();
+    for (const r of [first, gap]) if (r) backfill(tab, r);
+  }, "small"));
+  append(tab, li, false);
+}
+
+/** Marks a hole in a filled gap, just above the oldest message loaded; `more` loads the rest where there is more to ask for. */
+function markHole(tab, ts, more) {
+  const li = el("li", "sys history-hole", "Some messages from while you were away are missing here. ");
+  if (more) li.appendChild(btn("Load more", () => { li.remove(); more(); }, "small"));
+  keepScroll(tab, () => insertByTime(tab, li, ts));
+}
+
+/**
+ * `since`: fill the gap from there (0: load the newest page). `soFar`, `before` and `note` carry on an unfinished gap;
+ * `drops` tells
+ * whether the connection was lost again since; `early` is the short stretch between the page asked for at startup and joining.
+ */
+async function backfill(tab, range) {
+  const { since, until, marker, early } = range;
   if (settings.history !== true) return;
   if (since) {
     // After a reconnect: page backwards through the gap until it's covered.
-    let before = 0, added = 0;
-    for (let page = 0; page < 8; page++) {
+    const note = range.note ?? (marker ? marker.textContent : "");
+    let before = range.before || 0, added = range.soFar || 0, oldest = Infinity, more = true;
+    for (let page = 0; page < 8 && more; page++) {
       const lines = await fetchHistory(tab, { after: since - 30000, before });
-      if (!lines || !tabs.has(tab.login) || settings.history !== true) break;
+      if (tabs.get(tab.login) !== tab || settings.history !== true) return;
+      if (!lines) return noteHistoryFailure(tab, "gap", { ...range, soFar: added, note });
       const stick = sticking(tab);
       keepScroll(tab, () => { added += mergeHistory(tab, lines, { since, until, historical: false }); });
       if (stick) scrollToBottom(tab);
-      if (lines.length < HISTORY_PAGE) break;
+      for (const l of lines) oldest = Math.min(oldest, sentAt(l) || Infinity);
       before = Math.min(...lines.map(receivedAt).filter(Boolean));
-      if (!before) break;
+      more = lines.length >= HISTORY_PAGE && Number.isFinite(before);
     }
-    if (added && marker && marker.isConnected) marker.textContent += " Caught up on " + added + " missed message" + (added === 1 ? "" : "s") + ".";
+    if (!early) {
+      if (tab.drops === range.drops) tab.gapFrom = null; // (else it was lost again meanwhile: the next fill starts from the same place)
+      noteHistoryFailure(tab, "gap", null);
+    }
+    // Only a line from before the gap proves nothing is missing in between; the service may also have dropped the oldest ones.
+    // (A second of slack: `since` can be the time EventSub gave, which needn't match the history service's to the millisecond.)
+    const hole = !early && oldest > since + 1000 && Number.isFinite(oldest);
+    if (hole) markHole(tab, oldest - 1, more && (() => backfill(tab, { ...range, before, soFar: added, note })));
+    if (added && marker && marker.isConnected) {
+      marker.textContent = note + (hole ? " Caught up on the last " + added + " missed message" + (added === 1 ? "" : "s") + "; some before that are missing."
+        : " Caught up on " + added + " missed message" + (added === 1 ? "" : "s") + ".");
+    }
     return;
   }
   // First load: the newest page; scrolling up loads more.
-  const early = prefetched && prefetched.login === tab.login && Date.now() - prefetched.at < 120000 ? prefetched : null;
-  if (early) prefetched = null;
-  const lines = (early && (await early.promise)) || (await fetchHistory(tab, {}));
-  if (!lines || !tabs.has(tab.login) || settings.history !== true) return;
+  const asked = prefetched && prefetched.login === tab.login && Date.now() - prefetched.at < 120000 ? prefetched : null;
+  if (asked) prefetched = null;
+  const ready = asked && (await asked.promise);
+  const lines = ready || (await fetchHistory(tab, {}));
+  if (tabs.get(tab.login) !== tab || settings.history !== true) return;
+  noteHistoryFailure(tab, "first", lines ? null : range);
+  if (!lines) return;
   const stick = sticking(tab);
   if (tab === active) startupMark("history");
   mergeHistory(tab, lines, { until, historical: true });
   // What was said between that early request and joining.
-  if (early) {
+  if (ready) {
     const newest = Math.max(0, ...lines.map((l) => (ircToEvent(l) || {}).ts || 0));
-    if (newest) backfill(tab, { since: newest, until });
+    if (newest) backfill(tab, { since: newest, until, early: true });
   }
   tab.historyBefore = Math.min(...lines.map(receivedAt).filter(Boolean)) || 0;
   tab.historyDone = lines.length < HISTORY_PAGE || !tab.historyBefore;
@@ -993,6 +1136,7 @@ function fillScreen(tab) {
 async function loadOlder(tab) {
   if (settings.history !== true || tab.loadingOlder || tab.historyDone || !tab.historyBefore) return false;
   if (Date.now() < (tab.olderRetryAt || 0)) return false;
+  if (tab.list.childElementCount >= keepRows()) { placeHistoryDivider(tab); return false; } // (else capList and this would take turns)
   tab.loadingOlder = true;
   const spinner = el("li", "sys history-loading", "Loading earlier messages…");
   spinner.dataset.ts = "0";
@@ -1041,7 +1185,7 @@ function setHistory(on) {
   saveSettings();
   document.querySelectorAll(".history-ask").forEach((n) => n.remove());
   // Opting in mid-session: merge each open channel's history into what's already shown.
-  if (on) for (const t of tabs.values()) if (t.joined) { t.pendingHistory = null; backfill(t, { since: 0, until: Date.now() }); }
+  if (on) for (const t of tabs.values()) if (t.joined) { t.pendingHistory = null; backfill(t, { since: 0, until: serverNow() }); }
 }
 
 const IRC_MESSAGE_TYPES = {
@@ -1100,7 +1244,7 @@ function ircToEvent(line) {
   }
 
   const reply = tags["reply-parent-msg-id"]
-    ? { parent_message_id: tags["reply-parent-msg-id"], parent_user_name: tags["reply-parent-display-name"], parent_message_body: tags["reply-parent-msg-body"] }
+    ? { parent_message_id: tags["reply-parent-msg-id"], parent_user_id: tags["reply-parent-user-id"], parent_user_login: tags["reply-parent-user-login"], parent_user_name: tags["reply-parent-display-name"], parent_message_body: tags["reply-parent-msg-body"] }
     : null;
   if (reply && fragments[0] && fragments[0].type === "text") {
     fragments[0].text = fragments[0].text.replace(/^@\S+\s/, ""); // Twitch prefixes replies with "@parent "
@@ -1136,18 +1280,21 @@ function rememberChannel(b) {
   safeSet("chanIds", JSON.stringify(chanIds));
 }
 
-const fetchExtras = (id) => Promise.all([
-  api("/api/chat/badges?broadcaster_id=" + encodeURIComponent(id)),
-  loadExtChannel(id),
-  api("/api/chat/cheermotes?broadcaster_id=" + encodeURIComponent(id)),
-]);
+// Separate promises (none of them rejects), so a slow or broken source can't hold back the others.
+const fetchExtras = (id) => ({
+  badges: api("/api/chat/badges?broadcaster_id=" + encodeURIComponent(id)),
+  ext: loadExtChannel(id),
+  cheermotes: api("/api/chat/cheermotes?broadcaster_id=" + encodeURIComponent(id)),
+});
 
-let prefetchedExtras = null; // { id, promise }
+let prefetchedExtras = null; // { id, sources }
 function prefetchExtras() {
   const login = normalizeChannel(location.hash.slice(1)) || normalizeChannel(safeGet("lastChannel"));
   const known = chanIds[login];
-  if (known && typeof known.id === "string" && /^\d{1,20}$/.test(known.id)) prefetchedExtras = { id: known.id, promise: fetchExtras(known.id) };
+  if (known && typeof known.id === "string" && /^\d{1,20}$/.test(known.id)) prefetchedExtras = { id: known.id, sources: fetchExtras(known.id) };
 }
+
+const EXT_WAIT_MS = TEST_TIMING.extWait || 2000; // how long history waits for 7TV/BTTV/FFZ (lines drawn before they answer show emote names as text)
 
 async function loadTabExtras(tab) {
   const id = tab.broadcaster.id;
@@ -1155,19 +1302,30 @@ async function loadTabExtras(tab) {
   // separately (ensureTwitchEmotes): chat and history must not wait for them.
   const early = prefetchedExtras && prefetchedExtras.id === id ? prefetchedExtras : null;
   if (early) prefetchedExtras = null;
-  const [badges, ext, cheermotes] = await (early ? early.promise : fetchExtras(id));
-  // The server answers {ok: false} (not an empty list) when Twitch couldn't be reached; ask
-  // again at the next (re)join instead of living without badges or cheermotes all session.
-  const badgesFailed = !!(badges && badges.ok === false);
-  const failed = badgesFailed || !Array.isArray(cheermotes);
-  tab.badges = badgesFailed || !badges ? {} : badges;
-  tab.ext = ext;
-  tab.cheermotes = new Map((Array.isArray(cheermotes) ? cheermotes : []).map((c) => [c.prefix.toLowerCase(), c]));
-  if (failed) tab.loadedExtras = false;
-  const counts = EXT_SOURCES.map((src) => [src, [...ext.values()].filter((e) => e.source === src).length]).filter(([, n]) => n);
-  if (counts.length && !tab.emotesLogged) { tab.emotesLogged = true; sysLine(tab, "Channel emotes: " + counts.map(([src, n]) => n + " " + src).join(" · ") + "."); }
-  if (tab === active && !$("picker").hidden) renderPicker();
-  if (tab === active) composer.refresh(); // emotes typed before this channel's list arrived
+  const sources = early ? early.sources : fetchExtras(id);
+  // Each part is used as soon as it's there. One that failed (the server answers {ok: false}, not an empty
+  // list, when Twitch couldn't be reached) keeps what we had, and is asked for again at the next (re)join.
+  const failed = () => { tab.loadedExtras = false; };
+  const badges = sources.badges.then((b) => { if (b && b.ok !== false) tab.badges = b; else failed(); });
+  const cheermotes = sources.cheermotes.then((list) => {
+    if (Array.isArray(list)) tab.cheermotes = new Map(list.map((c) => [c.prefix.toLowerCase(), c])); else failed();
+  });
+  const missing = [];
+  const ext = Promise.all(sources.ext.map(async (p, i) => {
+    const list = await p;
+    if (!list) { missing.push(EXT_SOURCES[i]); failed(); return; }
+    tab.extLists[i] = list;
+    tab.ext = mergeExt(...tab.extLists);
+  })).then(() => {
+    const parts = EXT_SOURCES.map((src) => [src, [...tab.ext.values()].filter((e) => e.source === src).length]).filter(([, n]) => n).map(([src, n]) => n + " " + src);
+    const text = (parts.length ? "Channel emotes: " + parts.join(" · ") + "." : "") +
+      (missing.length ? " Couldn't load " + missing.join(" or ") + " emotes; Yappa will try again later." : "");
+    if (text && text !== tab.emotesLogged) { tab.emotesLogged = text; sysLine(tab, text.trim()); }
+    if (tab !== active) return;
+    if (!$("picker").hidden) renderPicker();
+    composer.refresh(); // emotes typed before this channel's list arrived
+  });
+  await Promise.all([badges, cheermotes, Promise.race([ext, new Promise((r) => setTimeout(r, EXT_WAIT_MS))])]);
   if (tab === active) ensureTwitchEmotes(tab);
 }
 
@@ -1208,12 +1366,16 @@ function updateComposer() {
 // Twitch IRC tags do (first-msg=1). An anonymous "justinfan" login can read but never send.
 let irc = null;
 let ircRetries = 0;
+let ircMsgAt = 0, ircPingAt = 0; // the last frame, and our own PING while it's unanswered
+let ircPongMs = 10000;
 const firstMsgIds = new Set();
 
 function ircConnect() {
   if (irc || tabs.size === 0) return;
   const ws = new WebSocket("wss://irc-ws.chat.twitch.tv:443");
   irc = ws;
+  ircMsgAt = Date.now();
+  ircPingAt = 0;
   ws.onopen = () => {
     ircRetries = 0;
     ws.send("CAP REQ :twitch.tv/tags twitch.tv/commands\r\n");
@@ -1222,6 +1384,7 @@ function ircConnect() {
     for (const login of tabs.keys()) ws.send("JOIN #" + login + "\r\n");
   };
   ws.onmessage = (e) => {
+    if (ws === irc) { ircMsgAt = Date.now(); ircPingAt = 0; }
     for (const line of String(e.data).split("\r\n")) {
       if (!line) continue;
       if (line.startsWith("PING")) { ws.send("PONG" + line.slice(4) + "\r\n"); continue; }
@@ -1237,6 +1400,21 @@ function ircConnect() {
     irc = null;
     if (tabs.size) setTimeout(ircConnect, Math.min(30000, 1000 * 2 ** ircRetries++));
   };
+}
+
+/** Twitch pings about every 5 minutes, so longer silence may be a dead connection: ask, and replace it if nothing comes back. */
+function ircWatch() {
+  if (!irc) return;
+  if (ircPingAt) {
+    if (Date.now() - ircPingAt < ircPongMs) return;
+    const ws = irc;
+    irc = null; // (first, so its onclose doesn't start another one)
+    ws.close();
+    ircConnect();
+  } else if (Date.now() - ircMsgAt > 6 * 60000) {
+    ircPingAt = Date.now();
+    ircSend("PING :yappa");
+  }
 }
 
 function ircSend(line) {
@@ -1274,23 +1452,29 @@ function addFlag(li, kind, label) {
 
 const EXT_SOURCES = ["7TV", "BTTV", "FFZ"]; // priority when names collide
 
+/** The answer; null if there is nothing there (the channel has no account with that service); undefined if the service failed or took too long. */
 async function getJson(url) {
   try {
-    const r = await fetch(url);
-    return r.ok ? await r.json() : null;
-  } catch { return null; }
+    const r = await fetch(url, { signal: AbortSignal.timeout(TEST_TIMING.extTimeout || 5000) });
+    if (r.ok) return await r.json();
+    return r.status === 429 || r.status >= 500 ? undefined : null;
+  } catch { return undefined; }
 }
 
+// These lists come from other people's servers: skip whatever isn't a usable emote instead of failing on it.
+const items = (list) => (Array.isArray(list) ? list.filter((e) => e && typeof e === "object") : []);
+const usable = (e) => typeof e.name === "string" && !!e.name && typeof e.url === "string" && e.url.startsWith("https://");
+
 function stvEmotes(list) {
-  return (list || []).filter((e) => e.data && e.data.host).map((e) => ({
+  return items(list).filter((e) => e.data && e.data.host && e.data.host.url).map((e) => ({
     name: e.name, url: "https:" + e.data.host.url + "/2x.webp", zeroWidth: (e.flags & 1) === 1, source: "7TV",
-  }));
+  })).filter(usable);
 }
 function bttvEmotes(list) {
-  return (list || []).map((e) => ({ name: e.code, url: "https://cdn.betterttv.net/emote/" + e.id + "/2x.webp", zeroWidth: false, source: "BTTV" }));
+  return items(list).filter((e) => e.id).map((e) => ({ name: e.code, url: "https://cdn.betterttv.net/emote/" + e.id + "/2x.webp", zeroWidth: false, source: "BTTV" })).filter(usable);
 }
 function ffzEmotes(list) {
-  return (list || []).map((e) => ({ name: e.code, url: e.images["2x"] || e.images["1x"], zeroWidth: false, source: "FFZ" }));
+  return items(list).map((e) => ({ name: e.code, url: e.images && (e.images["2x"] || e.images["1x"]), zeroWidth: false, source: "FFZ" })).filter(usable);
 }
 
 /** Merges provider lists into one map, earlier providers winning name collisions. */
@@ -1300,27 +1484,32 @@ function mergeExt(...lists) {
   return m;
 }
 
+/** One provider's list (in EXT_SOURCES order below), or undefined if it failed. */
+const extList = (url, parse) => getJson(url).then((data) => (data === undefined ? undefined : parse(data || {})));
+
+const extGlobalLists = [[], [], []];
+let extGlobalFailed = false; // tried again on the next connection, and when you come back to the app
 async function loadExtGlobal() {
-  const [stv, bttv, ffz] = await Promise.all([
-    getJson("https://7tv.io/v3/emote-sets/global"),
-    getJson("https://api.betterttv.net/3/cached/emotes/global"),
-    getJson("https://api.betterttv.net/3/cached/frankerfacez/emotes/global"),
-  ]);
-  extGlobal = mergeExt(stvEmotes(stv && stv.emotes), bttvEmotes(bttv), ffzEmotes(ffz));
+  extGlobalFailed = false;
+  await Promise.all([
+    extList("https://7tv.io/v3/emote-sets/global", (d) => stvEmotes(d.emotes)),
+    extList("https://api.betterttv.net/3/cached/emotes/global", bttvEmotes),
+    extList("https://api.betterttv.net/3/cached/frankerfacez/emotes/global", ffzEmotes),
+  ].map(async (p, i) => {
+    const list = await p;
+    if (!list) { extGlobalFailed = true; return; }
+    extGlobalLists[i] = list;
+    extGlobal = mergeExt(...extGlobalLists);
+  }));
 }
 
-async function loadExtChannel(twitchId) {
+function loadExtChannel(twitchId) {
   const id = encodeURIComponent(twitchId);
-  const [stv, bttv, ffz] = await Promise.all([
-    getJson("https://7tv.io/v3/users/twitch/" + id),
-    getJson("https://api.betterttv.net/3/cached/users/twitch/" + id),
-    getJson("https://api.betterttv.net/3/cached/frankerfacez/users/twitch/" + id),
-  ]);
-  return mergeExt(
-    stvEmotes(stv && stv.emote_set && stv.emote_set.emotes),
-    bttvEmotes(bttv ? [...(bttv.channelEmotes || []), ...(bttv.sharedEmotes || [])] : []),
-    ffzEmotes(ffz),
-  );
+  return [
+    extList("https://7tv.io/v3/users/twitch/" + id, (d) => stvEmotes(d.emote_set && d.emote_set.emotes)),
+    extList("https://api.betterttv.net/3/cached/users/twitch/" + id, (d) => bttvEmotes([...items(d.channelEmotes), ...items(d.sharedEmotes)])),
+    extList("https://api.betterttv.net/3/cached/frankerfacez/users/twitch/" + id, ffzEmotes),
+  ];
 }
 
 function findExt(tab, word) { return tab.ext.get(word) || extGlobal.get(word); }
@@ -1408,9 +1597,36 @@ function insertByTime(tab, node, ts) {
 
 /** Drops the oldest items past MAX_MESSAGES; scrolling up can load them again from history. */
 function trimList(tab) {
+  if (filterText && tab === active) return capList(tab, true); // a search keeps what it can find
+  if (tab.list.childElementCount > MAX_MESSAGES) dropOldest(tab, tab.list.childElementCount - MAX_MESSAGES);
+}
+
+// While you're scrolled up (or searching) nothing is dropped, but only up to here: a forgotten tab in a busy
+// channel would otherwise grow until the browser kills the page.
+let maxRows = 5000;
+const keepRows = () => Math.floor(maxRows * 0.9); // what's left after dropping some, so it doesn't happen for every message
+
+function capList(tab, searching) {
+  const list = tab.list, over = list.childElementCount;
+  if (over <= maxRows) return;
+  if (searching) { dropOldest(tab, over - keepRows()); return; }
+  // Never what you're reading, or anything below it.
+  const top = list.getBoundingClientRect().top;
+  let above = 0;
+  for (const n of list.children) { if (n.getBoundingClientRect().bottom > top) break; above++; }
+  if (above) keepScroll(tab, () => dropOldest(tab, Math.min(above, over - keepRows())));
+  // Thousands of messages behind and nothing left to drop above: you've gone. Back to the newest.
+  if (list.childElementCount > maxRows * 2) {
+    scrollToBottom(tab);
+    show("more", false);
+    trimList(tab);
+    sysLine(tab, "Chat went back to the newest messages: it was too far behind to keep holding still.");
+  }
+}
+
+function dropOldest(tab, count) {
   const list = tab.list;
-  if (list.childElementCount <= MAX_MESSAGES || filterText) return; // a search keeps what it can find
-  while (list.childElementCount > MAX_MESSAGES) {
+  while (count-- > 0) {
     const n = list.firstElementChild;
     if (n.dataset.id) tab.seen.delete(n.dataset.id); // so a reload from history isn't skipped
     n.remove();
@@ -1429,12 +1645,12 @@ function trimList(tab) {
 function append(tab, node, countsAsUnread) {
   const list = tab.list;
   const stick = sticking(tab);
-  if (!node.dataset.ts) node.dataset.ts = String(Date.now());
+  if (!node.dataset.ts) node.dataset.ts = String(serverNow());
   list.appendChild(node);
   stripe(node);
   if (tab === active && filterText) filterNode(node);
   // Only trim at the bottom, so history you've scrolled up to load stays put while you read it.
-  if (stick) trimList(tab);
+  if (stick) trimList(tab); else capList(tab);
   if (countsAsUnread && document.hidden) { hiddenUnread++; updateTitle(); }
   if (tab === active) {
     if (stick) scrollToBottom(tab);
@@ -1507,7 +1723,7 @@ function appendText(tab, parent, text, hasBits) {
   for (const part of words) {
     if (!part) continue;
     if (hasBits && !/\s/.test(part)) {
-      const m = /^([a-z]+)(\d+)$/i.exec(part);
+      const m = /^([a-z0-9]*[a-z])(\d+)$/i.exec(part); // (4Head100: a prefix can hold digits too)
       if (m && cheerFor(tab, m[1], Number(m[2]))) { appendCheer(tab, parent, m[1], Number(m[2]), part); continue; }
     }
     const e = /\s/.test(part) ? null : findExt(tab, part);
@@ -1771,6 +1987,38 @@ function actionButton(label, onClick, danger) {
   return b;
 }
 
+/** Remembers who has been talking and when, for @-name suggestions (most recent first). */
+function noteChatter(tab, ev) {
+  const login = ev.chatter_user_login, ts = ev.ts || Date.now();
+  if (!login) return;
+  const known = tab.chatters.get(login);
+  if (known && known.ts > ts) return; // history arrives out of order
+  tab.chatters.delete(login);
+  tab.chatters.set(login, { name: ev.chatter_user_name, ts });
+  if (tab.chatters.size > 1100) tab.chatters = new Map([...tab.chatters].sort((a, b) => b[1].ts - a[1].ts).slice(0, 1000).reverse());
+}
+
+/** Hides someone's words quoted outside their own message (a reply's quote, a resub message) if they'd be hidden there. Never yours. */
+function markHidden(node, ev, channel) {
+  node.dataset.user = ev.chatter_user_id || "";
+  if (me && ev.chatter_user_id === me.userId) return false;
+  if (isHidden(ev.chatter_user_id)) node.classList.add("ignored");
+  else if (isMuted(ev, channel)) { node.classList.add("ignored"); node.dataset.muted = "1"; }
+  return node.classList.contains("ignored");
+}
+
+// Messages that already alerted you, or that you were looking at: in a shared chat the same one arrives in every
+// channel taking part, under different ids but with the original's id as source_message_id.
+const alertedIds = new Set();
+function alertOnce(tab, ev, id) {
+  if (alertedIds.has(id)) return;
+  const readingSource = !document.hidden && active && active.broadcaster && active.broadcaster.id === ev.source_broadcaster_user_id;
+  // (Not remembered if this channel's alerts are off, so its copy in another channel can still alert you.)
+  if (!readingSource && !alertFor(tab, ev)) return;
+  alertedIds.add(id);
+  if (alertedIds.size > 500) alertedIds.delete(alertedIds.values().next().value);
+}
+
 function renderMessage(tab, ev, opts = {}) {
   // Your own badges say whether Twitch's duplicate-message rule applies to you here (VIPs, moderators and the broadcaster can repeat themselves).
   if (me && ev.chatter_user_id === me.userId && !opts.historical) tab.exemptDup = (ev.badges || []).some((b) => ["broadcaster", "moderator", "vip"].includes(b.set_id));
@@ -1786,11 +2034,14 @@ function renderMessage(tab, ev, opts = {}) {
   li.dataset.login = ev.chatter_user_login || "";
   if (isHidden(ev.chatter_user_id)) li.classList.add("ignored");
   else if (isMuted(ev, tab.login)) { li.classList.add("ignored"); li.dataset.muted = "1"; }
-  if (ev.chatter_user_login) tab.chatters.set(ev.chatter_user_login, ev.chatter_user_name);
-  if (tab.chatters.size > 1000) tab.chatters.delete(tab.chatters.keys().next().value);
+  noteChatter(tab, ev);
 
   if (ev.reply) {
-    li.appendChild(el("div", "reply-ctx", "↪ Replying to @" + ev.reply.parent_user_name + ": " + ev.reply.parent_message_body));
+    const r = ev.reply, ctx = el("div", "reply-ctx", "↪ Replying to @" + r.parent_user_name);
+    const quote = el("span", "quote", ": " + r.parent_message_body);
+    markHidden(quote, { chatter_user_id: r.parent_user_id, chatter_user_login: r.parent_user_login, message: { text: r.parent_message_body } }, tab.login);
+    ctx.appendChild(quote);
+    li.appendChild(ctx);
   }
   li.appendChild(el("span", "time", timeLabel(ev.ts)));
   for (const b of ev.badges || []) {
@@ -1825,11 +2076,12 @@ function renderMessage(tab, ev, opts = {}) {
   if (mentioned) li.classList.add("mentioned");
   const highlighted = !mentioned && !mine && matchesHighlight(ev);
   if (highlighted) li.classList.add("highlighted");
-  if ((mentioned || highlighted) && !mine && !opts.historical && !opts.merge && !li.classList.contains("ignored")) {
-    alertFor(tab, ev);
-    window.toolsMention?.(tab, ev, mentioned ? "mention" : "highlight");
+  const originalId = ev.source_message_id || ev.message_id; // the same for every copy in a shared chat
+  if ((mentioned || highlighted) && !mine && !opts.historical && !li.classList.contains("ignored")) {
+    if (!opts.merge) alertOnce(tab, ev, originalId);
+    window.toolsMention?.(tab, ev, mentioned ? "mention" : "highlight"); // (also those missed while disconnected)
   }
-  if (mine && !opts.historical && !opts.merge) maybeBumpColor(ev.message_id);
+  if (mine && !opts.historical && !opts.merge) maybeBumpColor(originalId);
 
   const actions = el("div", "actions");
   actions.appendChild(actionButton("Reply", () => setReply({ id: ev.message_id, user: ev.chatter_user_name, text: ev.message.text })));
@@ -1859,7 +2111,7 @@ function renderMessage(tab, ev, opts = {}) {
 
   if (opts.merge) {
     insertByTime(tab, li, ev.ts);
-    if (!opts.historical && !mine && tab !== active) { tab.unread++; updateTabEl(tab); }
+    if (!opts.historical && !mine && tab !== active && !li.classList.contains("ignored")) { tab.unread++; updateTabEl(tab); }
   } else {
     if (ev.ts) li.dataset.ts = String(ev.ts);
     append(tab, li, !li.classList.contains("ignored") && !mine);
@@ -1885,16 +2137,25 @@ function pointsLabel(ev) {
 function renderNotification(tab, ev) {
   const li = el("li", "notice");
   li.dataset.user = ev.chatter_user_id || "";
+  li.dataset.login = ev.chatter_user_login || "";
+  if (!ev.system_message) li.classList.add("bare"); // (an announcement: with its text hidden there is nothing left to show)
   li.appendChild(el("div", "sysmsg", ev.system_message || ev.notice_type));
+  let hidden = false;
   if (ev.message && ev.message.text) {
-    const body = el("div");
+    // The person's own words, hidden and moderated like a message; the rest of the notice is Twitch's.
+    const body = el("div", "user-text");
+    body.dataset.id = ev.message_id || "";
+    hidden = markHidden(body, ev, tab.login);
     body.appendChild(nameNode(ev));
     body.appendChild(document.createTextNode(": "));
     renderFragments(tab, body, ev.message.fragments, false);
     li.appendChild(body);
   }
-  append(tab, li, true);
+  append(tab, li, !hidden);
 }
+
+/** Messages, and the messages inside notices, narrowed by a [data-…] value. */
+const userTexts = (list, attr, value) => list.querySelectorAll([".msg", ".user-text"].map((c) => c + (attr ? "[" + attr + '="' + CSS.escape(value) + '"]' : "")).join());
 
 function handleEvent(type, ev, ts) {
   if (type === "user.whisper.message") return window.toolsHandleEvent?.(type, ev, null, ts);
@@ -1920,15 +2181,14 @@ function handleEvent(type, ev, ts) {
     case "channel.moderate":
     case "channel.unban_request.create": return window.toolsHandleEvent?.(type, ev, tab, ts);
     case "channel.chat.message_delete": {
-      const li = list.querySelector('.msg[data-id="' + CSS.escape(ev.message_id) + '"]');
-      if (li) addFlag(li, "deleted", "Deleted by a moderator");
+      userTexts(list, "data-id", ev.message_id).forEach((n) => addFlag(n, "deleted", "Deleted by a moderator"));
       return;
     }
     case "channel.chat.clear_user_messages":
-      list.querySelectorAll('.msg[data-user="' + CSS.escape(ev.target_user_id) + '"]').forEach((n) => addFlag(n, "deleted", "Removed: user timed out or banned"));
+      userTexts(list, "data-user", ev.target_user_id).forEach((n) => addFlag(n, "deleted", "Removed: user timed out or banned"));
       return sysLine(tab, ev.target_user_name + " was timed out or banned.");
     case "channel.chat.clear":
-      list.querySelectorAll(".msg").forEach((n) => addFlag(n, "deleted", "Removed: chat cleared"));
+      userTexts(list).forEach((n) => addFlag(n, "deleted", "Removed: chat cleared"));
       return sysLine(tab, "Chat was cleared by a moderator.");
   }
 }
@@ -2001,6 +2261,7 @@ $("chat").addEventListener("click", (e) => {
 const RAID_FOLLOW_SECONDS = 5;
 let raidTickMs = TEST_TIMING.raidTick || 1000;
 let raidTimer = null;
+let raidCleanup = null; // clears the running countdown's note and Stay button
 
 /** The channel in a tab raided out. Follow it (like Twitch does) if it's the one being watched. */
 function handleRaid(tab, ev) {
@@ -2025,14 +2286,17 @@ function handleRaid(tab, ev) {
 
   // Countdown, cancellable; switching tabs yourself also cancels.
   cancelRaidFollow();
+  raidCleanup = () => { note.textContent = ""; stay.remove(); };
   let left = RAID_FOLLOW_SECONDS;
   const tick = () => {
-    if (active !== tab) { cancelRaidFollow(); note.textContent = ""; stay.remove(); return; }
+    if (active !== tab) { cancelRaidFollow(); return; }
     if (left <= 0) {
-      raidTimer = null;
-      stay.remove();
-      note.textContent = "Followed the raid.";
-      openTab(target);
+      cancelRaidFollow();
+      // You didn't ask to switch, so what you're in the middle of must not move to (or be sent in) the other channel.
+      const busy = composer.getText().trim() ? "you have an unsent message." : replyTo ? "you're writing a reply." : repeater ? "your message is still being repeated." : "";
+      if (busy) { note.textContent = "Not following: " + busy; return; }
+      note.textContent = openTab(target) ? "Followed the raid."
+        : tabs.size >= MAX_TABS ? "Couldn't follow: " + MAX_TABS + " tabs are open. Close one, then use the button." : "Couldn't follow the raid.";
       return;
     }
     note.textContent = "Following in " + left + "s…";
@@ -2045,6 +2309,9 @@ function handleRaid(tab, ev) {
 function cancelRaidFollow() {
   clearTimeout(raidTimer);
   raidTimer = null;
+  const done = raidCleanup;
+  raidCleanup = null;
+  if (done) done();
 }
 
 // ---------- moderation ----------
@@ -2443,7 +2710,7 @@ function computeSuggestions(word) {
   if (word.startsWith("@")) {
     const q = word.slice(1).toLowerCase();
     const out = [];
-    for (const [login, name] of [...active.chatters].reverse()) {
+    for (const [login, { name }] of [...active.chatters].reverse().sort((a, b) => b[1].ts - a[1].ts)) {
       if (!login.startsWith(q) && !name.toLowerCase().startsWith(q)) continue;
       const n = mentionName(login, name);
       if (!out.includes(n)) out.push(n);
@@ -4087,7 +4354,7 @@ function filterNode(node) {
 /** "Search earlier" offers one more page of history while a search is open and there is more. */
 function updateSearchOlder() {
   const t = active;
-  show("search-older", !!(filterText && t && settings.history === true && !t.historyDone && t.historyBefore));
+  show("search-older", !!(filterText && t && settings.history === true && !t.historyDone && t.historyBefore && t.list.childElementCount < keepRows()));
 }
 
 function applyFilter() {
@@ -4330,11 +4597,16 @@ async function openUserCard(tab, u) {
 const blockedIds = new Set();   // your Twitch block list (filled by tools.js)
 function isHidden(id) { return settings.hidden.some((h) => h.id === id) || (settings.syncBlocks !== false && blockedIds.has(id)); }
 
+/** Re-applies the ignore and block lists to what's on screen (what a mute filter hid stays hidden). */
+function applyHidden() {
+  document.querySelectorAll(".msg[data-user], .user-text[data-user], .quote[data-user]").forEach((n) => n.classList.toggle("ignored", isHidden(n.dataset.user) || !!n.dataset.muted));
+}
+
 function setHidden(u, hide) {
   settings.hidden = settings.hidden.filter((h) => h.id !== u.id);
   if (hide) settings.hidden.push({ id: u.id, name: u.name });
   saveSettings();
-  document.querySelectorAll('.msg[data-user="' + CSS.escape(u.id) + '"]').forEach((n) => n.classList.toggle("ignored", hide));
+  applyHidden();
   if (active) sysLine(active, (hide ? "Ignoring " : "No longer ignoring ") + u.name + ".");
 }
 
@@ -4443,12 +4715,14 @@ function ping() {
 // Browsers only allow audio after a user gesture; unlock it on the first one.
 document.addEventListener("pointerdown", () => { if (settings.sound && !audioCtx) { try { audioCtx = new AudioContext(); } catch {} } }, { once: true });
 
+/** Returns whether you know now: you were looking at the channel, or were alerted. */
 function alertFor(tab, ev) {
   const away = document.hidden || tab !== active;
-  if (!away) return;
+  if (!away) return true;
   const cs = chanSetting(tab.login);
-  if (cs.sound === "on" || (cs.sound !== "off" && settings.sound)) ping();
-  if (!(cs.notify === "on" || (cs.notify !== "off" && settings.notify)) || typeof Notification === "undefined" || Notification.permission !== "granted") return;
+  const sound = cs.sound === "on" || (cs.sound !== "off" && settings.sound);
+  if (sound) ping();
+  if (!(cs.notify === "on" || (cs.notify !== "off" && settings.notify)) || typeof Notification === "undefined" || Notification.permission !== "granted") return sound;
   const title = ev.chatter_user_name + " in #" + (tab.broadcaster ? tab.broadcaster.name : tab.login);
   const opts = { body: ev.message.text, tag: ev.message_id, icon: "/icons/icon-192.png", data: { tab: tab.login } };
   // Android requires notifications to come from the service worker.
@@ -4457,6 +4731,7 @@ function alertFor(tab, ev) {
   } else {
     try { new Notification(title, opts).onclick = () => { window.focus(); openTab(tab.login); }; } catch {}
   }
+  return true;
 }
 
 if (navigator.serviceWorker) {

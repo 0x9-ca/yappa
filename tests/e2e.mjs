@@ -97,7 +97,7 @@ let sendCounter = 0;
 const cycle = { enabled: false, changes: 0, lastColor: "#30E51E" };
 let statusCalls = 0;
 let statusDown = false, slowSend = 0;
-const ids = { yappa: "999", otherchan: "888", targetchan: "777", alphachan: "666" };
+const ids = { yappa: "999", otherchan: "888", targetchan: "777", alphachan: "666", testuser: "111" }; // (testuser is the signed-in account)
 let followingMode = "ok";
 let followedExtra = false;
 let toolsScope = true;
@@ -119,6 +119,8 @@ const MASTER = ["#EXTM3U", '#EXT-X-TWITCH-INFO:NODE="x",USER-IP="1.2.3.4"',
   rendition("360p30", "360p", 640, 360, 30, 630000), rendition("160p30", "160p", 284, 160, 30, 230000),
   rendition("chunked", "1080p60 (source)", 1920, 1080, 60, 6890302),
   '#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="audio_only",NAME="audio_only",AUTOSELECT=NO,DEFAULT=NO\n#EXT-X-STREAM-INF:BANDWIDTH=160000,CODECS="mp4a.40.2",VIDEO="audio_only"\nhttps://use23.playlist.ttvnw.net/v1/playlist/audio_only.m3u8'].join("\n") + "\n";
+let subExtra = null; // per-call additions to the next /api/chat/subscribe answers
+let previewGate = null, previewsOpen = 0, previewsMost = 0, moreFollowed = false, moreTools = false, discoverRestart = false, unsubGate = null;
 const subFailures = []; // queued error messages for the next /api/chat/subscribe calls
 const svg = (h) => `<svg xmlns="http://www.w3.org/2000/svg" width="56" height="56"><circle cx="28" cy="28" r="26" fill="hsl(${h},70%,55%)"/></svg>`;
 await ctx.route("**/*", async (route) => {
@@ -144,6 +146,7 @@ await ctx.route("**/*", async (route) => {
       log.browse = [...(log.browse || []), u.pathname + u.search];
       if (browseFails) return route.fulfill({ status: 502, json: { ok: false, error: "Couldn't reach Twitch." } });
       const p = u.searchParams;
+      if (discoverRestart && p.get("after")) return route.fulfill({ status: 502, json: { ok: false, error: "Twitch didn't accept that request. Try loading the list again.", restart: true } });
       if (u.pathname === "/api/channel/clips") {
         if (p.get("period") === "week") return j({ ok: true, clips: [mkClip("WeekOne", "This week's best", 900)], cursor: null });
         if (p.get("after") === "c1") return j({ ok: true, clips: [mkClip("PageTwoA", "Second page A", 40), mkClip("PageTwoB", "Second page B", 30)], cursor: null });
@@ -169,12 +172,17 @@ await ctx.route("**/*", async (route) => {
     if (streamsFail && u.pathname === "/api/streams") return route.fulfill({ status: 502, json: { ok: false, error: "Couldn't reach Twitch." } });
     if (extrasFail && (u.pathname === "/api/chat/badges" || u.pathname === "/api/chat/cheermotes")) return route.fulfill({ status: 502, json: { ok: false, error: "Couldn't reach Twitch." } });
     if (u.pathname === "/api/chat/subscribe" && subFailures.length) { log.subs.push("failed:" + route.request().postDataJSON().channel); return route.fulfill({ status: 502, json: { ok: false, error: subFailures.shift() } }); }
+    if (previewGate && u.pathname.startsWith("/api/preview/")) {
+      previewsMost = Math.max(previewsMost, ++previewsOpen);
+      await previewGate;
+      previewsOpen--;
+    }
     if (u.pathname === "/api/following") {
       log.following = (log.following || 0) + 1;
       if (u.searchParams.has("fresh")) log.followingFresh = (log.followingFresh || 0) + 1;
       if (followingMode === "scope") return j({ ok: false, error: "Missing user:read:follows", needsScope: true });
       if (followingMode === "newlive") return j({ ok: true, live: [{ id: "4040", login: "newstreamer", name: "NewStreamer", title: "just started", game: "Chess", viewers: 5, startedAt: new Date().toISOString() }], channels: [{ id: "4040", login: "newstreamer", name: "NewStreamer" }] });
-      return j({ ok: true,
+      return j({ ok: true, more: moreFollowed,
         live: [{ id: "777", login: "targetchan", name: "TargetChan", title: "speedrun attempts", game: "Celeste", viewers: 4321, startedAt: new Date().toISOString() },
                { id: "999", login: "yappa", name: "Yappa", title: "Building a chat app", game: "Software and Game Development", viewers: 1234, startedAt: new Date().toISOString() }],
         channels: [{ id: "555", login: "zetachan", name: "ZetaChan" }, { id: "666", login: "alphachan", name: "AlphaChan" }, { id: "777", login: "targetchan", name: "TargetChan" }, { id: "999", login: "yappa", name: "Yappa" }, ...(followedExtra ? [{ id: ids.otherchan, login: "otherchan", name: "OtherChan" }] : [])] });
@@ -241,11 +249,11 @@ await ctx.route("**/*", async (route) => {
         case "/api/mod/announce": return j({ ok: true });
         case "/api/mod/shoutout": return j({ ok: true, target: "OtherChan" });
         case "/api/mod/warn": return j({ ok: true });
-        case "/api/mod/terms": if (m === "GET") return j({ ok: true, terms: tools.terms }); tools.terms.unshift({ id: "t" + (tools.terms.length + 1), text: b.text, createdAt: new Date().toISOString() }); return j({ ok: true, term: tools.terms[0] });
+        case "/api/mod/terms": if (m === "GET") return j({ ok: true, terms: tools.terms, more: moreTools }); tools.terms.unshift({ id: "t" + (tools.terms.length + 1), text: b.text, createdAt: new Date().toISOString() }); return j({ ok: true, term: tools.terms[0] });
         case "/api/mod/terms/remove": tools.terms = tools.terms.filter((t) => t.id !== b.id); return j({ ok: true });
         case "/api/mod/shield": if (m === "POST") tools.shield = b.active; return j({ ok: true, active: tools.shield });
         case "/api/mod/suspicious": return j({ ok: true });
-        case "/api/mod/unbans": if (m === "POST") { tools.unbans = tools.unbans.filter((r) => r.id !== b.id); return j({ ok: true }); } return j({ ok: true, requests: tools.unbans });
+        case "/api/mod/unbans": if (m === "POST") { tools.unbans = tools.unbans.filter((r) => r.id !== b.id); return j({ ok: true }); } return j({ ok: true, requests: tools.unbans, more: moreTools });
         case "/api/mod/banned": return j(u.searchParams.get("after") ? { ok: true, bans: [{ userId: "6003", login: "latecomer", name: "Latecomer", bannedAt: "2026-02-03T00:00:00Z", expiresAt: null, reason: "", by: "OldMod" }], cursor: null } : { ok: true, bans: [
           { userId: "6001", login: "troll", name: "Troll", bannedAt: "2026-01-01T00:00:00Z", expiresAt: null, reason: "spam links", by: "SomeMod" },
           { userId: "6002", login: "heated", name: "Heated", bannedAt: "2026-10-01T00:00:00Z", expiresAt: "2099-01-01T00:00:00Z", reason: "", by: "OtherMod" }], cursor: "page2" });
@@ -262,9 +270,10 @@ await ctx.route("**/*", async (route) => {
       if (u.pathname === "/api/discover/categories") return j({ ok: true, categories: [{ id: "509658", name: "Just Chatting", art: null }, { id: "27471", name: "Minecraft", art: null }] });
       if (u.pathname === "/api/discover/search") { const q = u.searchParams.get("q"); return j({ ok: true, channels: q === "otherchan" || q === "zzz" ? [] : [{ id: "321", login: "findable", name: "Findable", live: true, title: "found me", game: "Minecraft", startedAt: new Date().toISOString() }, { id: "322", login: "sleepy", name: "Sleepy", live: false, title: "", game: "", startedAt: null }], cursor: null }); }
       const gid = u.searchParams.get("game_id");
-      return j({ ok: true, streams: [{ id: "1", login: "topstreamer", name: "TopStreamer", title: gid ? "Minecraft run" : "Huge stream", game: gid ? "Minecraft" : "Fortnite", viewers: 45000, startedAt: new Date().toISOString(), thumbnail: "https://img.test/thumb-top.jpg", language: "en" }], cursor: null });
+      if (discoverRestart && u.searchParams.get("after")) return route.fulfill({ status: 502, json: { ok: false, error: "Twitch didn't accept that request. Try loading the list again.", restart: true } });
+      return j({ ok: true, streams: [{ id: "1", login: "topstreamer", name: "TopStreamer", title: gid ? "Minecraft run" : "Huge stream", game: gid ? "Minecraft" : "Fortnite", viewers: 45000, startedAt: new Date().toISOString(), thumbnail: "https://img.test/thumb-top.jpg", language: "en" }], cursor: discoverRestart ? "old" : null });
     }
-    if (u.pathname === "/api/chat/subscribe") { const b = body(); log.subs.push(b.channel + "@" + b.session_id); return j({ ok: true, broadcaster: { id: ids[b.channel], login: b.channel, name: { yappa: "Yappa", otherchan: "OtherChan", targetchan: "TargetChan", alphachan: "AlphaChan" }[b.channel] || b.channel }, isMod: b.channel === "yappa", subscriptionIds: [b.channel + "-s1", b.channel + "-s2"], automod: b.channel === "yappa", settings: b.channel === "yappa" ? chatSettings : null }); }
+    if (u.pathname === "/api/chat/subscribe") { const b = body(); log.subs.push(b.channel + "@" + b.session_id); log.subBodies = [...(log.subBodies || []), b]; const extra = subExtra ? subExtra(b) : {}; return j({ ok: true, broadcaster: { id: ids[b.channel], login: b.channel, name: { yappa: "Yappa", otherchan: "OtherChan", targetchan: "TargetChan", alphachan: "AlphaChan" }[b.channel] || b.channel }, isMod: b.channel === "yappa" || b.channel === "testuser", subscriptionIds: [b.channel + "-s1", b.channel + "-s2"], automod: b.channel === "yappa", settings: b.channel === "yappa" ? chatSettings : null, ...extra }); }
     if (u.pathname === "/api/streams") return j([{ user_id: "999", title: "Building a chat app", game_name: "Software and Game Development", viewer_count: 1234, started_at: yappaStartedAt }]);
     if (u.pathname === "/api/chat/settings") { const b = body(); log.settings.push(b); Object.assign(chatSettings, b); delete chatSettings.broadcaster_id; return j({ ok: true, settings: chatSettings }); }
     if (u.pathname === "/api/chat/user") return j({ ok: true, user: { id: u.searchParams.get("user_id"), login: "spammer", display_name: "Spammer", description: "I sell followers", profile_image_url: "https://img.test/a.png", broadcaster_type: "", created_at: "2020-01-02T00:00:00Z" }, followedAt: "2024-05-06T00:00:00Z" });
@@ -278,7 +287,7 @@ await ctx.route("**/*", async (route) => {
       return j({ ok: true, clip: { id, url: "https://clips.twitch.tv/" + id, title: id === "SecondSlug" ? "Second clip" : "An incredible play nobody saw coming and a very long title that wraps", broadcaster: "Yappa", creator: "Clipper", views: 12345, createdAt: new Date(Date.now() - 3 * 86400e3).toISOString(), thumbnail: "https://img.test/clip-" + id + ".jpg", duration: 27.4, game: "Just Chatting" } });
     }
     if (u.pathname === "/api/cycle/bump") { log.bumps++; log.bumpIds = [...(log.bumpIds || []), body().message_id]; return j({ ok: true, cycle }); }
-    if (u.pathname === "/api/chat/unsubscribe") { log.unsubs.push(...body().ids); return j({ ok: true }); }
+    if (u.pathname === "/api/chat/unsubscribe") { log.unsubs.push(...body().ids); if (unsubGate) await unsubGate; return j({ ok: true }); }
     if (u.pathname === "/api/chat/mod") {
       const b = body(); log.mods.push(b);
       return j({ ok: true, message: "did " + b.action });
@@ -674,7 +683,7 @@ await page.evaluate(() => composer.setText(""));
 
   await page.click("#modtools-btn");
   await page.waitForSelector(".modtools .modes-grid");
-  check("mod tools has Chat modes, Announce, Shoutout, Blocked terms, Banned, Shield Mode, Unbans, Chatters", JSON.stringify(await page.$$eval(".modtools .browse-tabs button", (b) => b.map((x) => x.textContent))) === '["Chat modes","Announce","Shoutout","Blocked terms","Banned","Shield Mode","Unbans","Chatters"]');
+  check("mod tools has Chat modes, Announce, Shoutout, Blocked terms, Shield Mode, Unbans, Chatters (and no Banned: it isn't your channel)", JSON.stringify(await page.$$eval(".modtools .browse-tabs button", (b) => b.map((x) => x.textContent))) === '["Chat modes","Announce","Shoutout","Blocked terms","Shield Mode","Unbans","Chatters"]');
   await page.click('.modtools .browse-tabs button:has-text("Announce")');
   await page.waitForSelector(".modtools .tool-body input[type=text]");
   await page.fill(".modtools .tool-body input", "Giveaway at the top of the hour");
@@ -847,6 +856,17 @@ await page.evaluate(() => composer.setText(""));
   await page.click('.discover .browse-tabs button:has-text("Minecraft")');
   await page.waitForSelector('.discover:has-text("Live in Minecraft")');
   check("choosing a category lists its live streams", log.discover.at(-1) === "/api/discover/top?game_id=27471" && (await page.textContent(".disc-row")).includes("Minecraft run"));
+  // A page cursor Twitch no longer takes: Try again starts the list over instead of repeating it.
+  discoverRestart = true;
+  await page.click('.discover button:has-text("All categories")');
+  await page.waitForSelector('.discover button:has-text("Load more")');
+  await page.click('.discover button:has-text("Load more")');
+  await page.waitForSelector(".discover .tool-msg.err");
+  check("a refused next page says so", /didn't accept/.test(await page.textContent(".discover .tool-msg.err")));
+  await page.click('.discover button:has-text("Try again")');
+  await page.waitForSelector('.discover button:has-text("Load more")');
+  check("...and Try again reloads the list from the start", log.discover.at(-1) === "/api/discover/top" && (await page.$$(".disc-row")).length === 1, log.discover.at(-1));
+  discoverRestart = false;
   await page.click('.discover .disc-row button:has-text("Open")');
   await page.waitForFunction(() => location.hash === "#topstreamer");
   check("Open opens the channel in a tab", true);
@@ -881,7 +901,7 @@ await page.evaluate(() => composer.setText(""));
   await page.fill(".modtools .tool-body input[type=text]", "hello");
   await page.click('.modtools button:has-text("Send announcement")');
   await page.waitForSelector('.modtools a[href="/auth/login"]');
-  check("a tool whose permission is missing shows a reconnect link, and the other tabs still work", (await page.textContent(".modtools")).includes("Reconnect Twitch") && (await page.$$(".modtools .browse-tabs button")).length === 8);
+  check("a tool whose permission is missing shows a reconnect link, and the other tabs still work", (await page.textContent(".modtools")).includes("Reconnect Twitch") && (await page.$$(".modtools .browse-tabs button")).length === 7);
   await page.click('.modtools .browse-tabs button:has-text("Chat modes")');
   await page.waitForSelector(".modtools .modes-grid");
   check("chat modes still work then", true);
@@ -1868,6 +1888,9 @@ followingMode = "ok";
   await page.waitForFunction(() => active && active.login === "otherchan" && active.broadcaster);
   await page.waitForFunction(() => !document.getElementById("follow-btn").classList.contains("on"));
   check("follow button is outline and offers Follow for a channel you don't follow", await page.$eval("#follow-btn", (b) => !b.hidden && b.getAttribute("aria-pressed") === "false" && /^Follow /.test(b.title)), await page.$eval("#follow-btn", (b) => b.title));
+  await page.evaluate(() => { following.more = true; renderFollowBtn(); });
+  check("when the list of followed channels was cut off, it doesn't claim you don't follow", await page.$eval("#follow-btn", (b) => b.getAttribute("aria-pressed") === "mixed" && /follow or unfollow/.test(b.title) && b.title === b.ariaLabel));
+  await page.evaluate(() => { following.more = false; renderFollowBtn(); });
   await page.evaluate(() => { window.__calls = []; launchers.window = (u, n) => { __calls.push(["window", u, n || ""]); return {}; }; });
   const fb = log.following;
   await page.tap("#follow-btn");
@@ -2132,6 +2155,48 @@ check("history marks messages deleted before they were loaded", await page.evalu
   check("a permanent join failure ('No Twitch channel…') is not retried", log.subs.slice(before2).length === 1 && !(await page.evaluate(() => tabs.get("nopechan").joined)), JSON.stringify(log.subs.slice(before2)));
   await page.evaluate(() => closeTab(tabs.get("nopechan")));
 
+  // Closing and quickly reopening a channel: the new join waits until the old subscriptions are gone.
+  ids.quickchan = "557";
+  await page.evaluate(() => openTab("quickchan", false));
+  await page.waitForFunction(() => tabs.get("quickchan").joined);
+  let unsubDone; unsubGate = new Promise((r) => { unsubDone = r; });
+  const quick = log.subs.length;
+  await page.evaluate(() => { closeTab(tabs.get("quickchan")); openTab("quickchan", false); });
+  await sleep(200);
+  const waited = log.subs.length === quick;
+  unsubDone(); unsubGate = null;
+  await page.waitForFunction(() => tabs.get("quickchan").joined);
+  check("reopening a channel at once waits for its unsubscribe, then joins", waited && log.subs.length === quick + 1);
+  await page.evaluate(() => closeTab(tabs.get("quickchan")));
+
+  // Twitch can't say whether you moderate the channel: asked again, for the moderator part.
+  ids.maybemod = "558";
+  subExtra = (b) => (b.mod_only ? { isMod: true, automod: true, subscriptionIds: ["mm-mod"] } : { isMod: null, modUnknown: true });
+  await page.evaluate(() => openTab("maybemod", false));
+  await page.waitForFunction(() => tabs.get("maybemod").isMod === true);
+  check("an unknown moderator status is looked up again after joining, and the feeds added", await page.evaluate(() => { const t = tabs.get("maybemod"); return t.automod && t.subIds.join() === "maybemod-s1,maybemod-s2,mm-mod" && t.list.textContent.includes("You're a moderator here"); }));
+  const only = log.subBodies.filter((b) => b.channel === "maybemod");
+  check("...without joining the chat twice", only.length === 2 && !only[0].mod_only && only[1].mod_only === true, JSON.stringify(only));
+  subExtra = () => ({ isMod: null, modUnknown: true });
+  await page.evaluate(() => { const t = tabs.get("maybemod"); t.joined = false; return subscribeTab(t); });
+  check("rejoining without an answer keeps what was known", await page.evaluate(() => tabs.get("maybemod").isMod === true));
+  await page.waitForFunction(() => /Couldn't check whether you moderate/.test(tabs.get("maybemod").list.textContent));
+  check("...and it says so when it gives up asking", log.subBodies.filter((b) => b.channel === "maybemod" && b.mod_only).length === 5);
+  await page.evaluate(() => closeTab(tabs.get("maybemod")));
+
+  // The moderator log was asked for, but Twitch didn't turn it on.
+  subExtra = () => ({ isMod: true, feeds: { suspicious: true, unbans: true, modLog: false } });
+  ids.logchan = "559";
+  const missingWas = await page.evaluate(() => { const m = status.twitch.missingOptionalScopes; status.twitch.missingOptionalScopes = ["moderator:read:vips"]; settings.modLog = true; openTab("logchan", false); return m; });
+  await page.waitForFunction(() => tabs.get("logchan").joined);
+  await page.evaluate(() => { const t = tabs.get("logchan"); t.joined = false; return subscribeTab(t); });
+  const off = await page.evaluate(() => [...tabs.get("logchan").list.querySelectorAll("li")].filter((l) => /Moderator actions can't be shown/.test(l.textContent)).map((l) => !!l.querySelector('a[href="/auth/login"]')));
+  check("a moderator log that couldn't start says so once, with a reconnect link when a permission is missing", JSON.stringify(off) === "[true]", JSON.stringify(off));
+  await page.evaluate((m) => { status.twitch.missingOptionalScopes = m; const t = tabs.get("logchan"); t.modLogNoted = false; t.joined = false; return subscribeTab(t); }, missingWas);
+  check("...and without one when reconnecting wouldn't help", await page.evaluate(() => { const l = [...tabs.get("logchan").list.querySelectorAll("li")].filter((x) => /Moderator actions can't be shown/.test(x.textContent)).at(-1); return /Twitch didn't turn them on/.test(l.textContent) && !l.querySelector("a"); }));
+  subExtra = null;
+  await page.evaluate(() => { settings.modLog = false; closeTab(tabs.get("logchan")); });
+
   // History auto-fill must never spin when its load returns early (history off, load in progress).
   const spun = await page.evaluate(async () => {
     const t = active;
@@ -2340,6 +2405,13 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await page.click("#browse-body .browse-note button");
   await page.waitForSelector("#browse-body .bcard");
   check("Try again works", (await page.$$("#browse-body .bcard")).length === 3);
+  discoverRestart = true;
+  await page.click("#browse-body .browse-more");
+  await page.waitForSelector("#browse-body .browse-note button");
+  await page.click("#browse-body .browse-note button");
+  await page.waitForSelector("#browse-body .browse-more");
+  discoverRestart = false;
+  check("after a refused page cursor, Try again starts the list over", !/after=/.test(log.browse.at(-1)) && (await page.$$("#browse-body .bcard")).length === 3, log.browse.at(-1));
   await page.keyboard.press("Escape");
   check("Escape closes the window", await page.$eval("#browse-modal", (m) => m.hidden));
 
@@ -3033,6 +3105,19 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await say("lp6", "vid https://x.com/someone/status/8004");
   await page.waitForSelector('li[data-id="lp6"] .x-card .xc-play');
   check("a video shows its still frame with a play mark", (await page.textContent('li[data-id="lp6"] .xc-play')) === "▶");
+  // A burst of links: three lookups at a time, and every one gets its card.
+  await page.evaluate(() => { settings.previews.images = true; });
+  let openGate; previewGate = new Promise((r) => { openGate = r; }); previewsMost = 0;
+  for (let i = 0; i < 4; i++) cur().send(chat(cid, "burst" + i, "Linker", "9801", `https://x.com/a/status/${8100 + i * 2} https://x.com/a/status/${8101 + i * 2}` + (i === 3 ? " https://imgur.com/a/Burst01" : "")));
+  await page.waitForSelector('li[data-id="burst3"]', { state: "attached" });
+  await sleep(200);
+  const held = previewsOpen;
+  openGate();
+  await page.waitForFunction(() => [0, 1, 2, 3].every((i) => document.querySelector(`li[data-id="burst${i}"] .x-card`)));
+  await settle(500);
+  previewGate = null;
+  check("many preview links at once are looked up three at a time, X and Imgur together", held === 3 && previewsMost === 3 && Array.from({ length: 8 }, (_, i) => String(8100 + i)).every((id) => log.xPreviews.includes(id)) && log.imgurPreviews.includes("Burst01"), JSON.stringify([held, previewsMost, log.xPreviews]));
+  await page.evaluate(() => { settings.previews.images = false; });
   // Settings
   await page.evaluate(() => { settings.previews.media = false; saveSettings(); });
   const picsBefore = log.pics.length;
@@ -3108,9 +3193,10 @@ check("history marks messages deleted before they were loaded", await page.evalu
 }
 
 
-// =============== Mod tools: banned users ===============
+// =============== Mod tools: banned users (your own channel only) ===============
 {
-  await page.evaluate(() => activate(tabs.get("yappa")));
+  await page.evaluate(() => openTab("testuser"));
+  await page.waitForFunction(() => active && active.login === "testuser" && active.joined);
   await page.click("#modtools-btn");
   await page.waitForSelector("#sheet [data-modtools]");
   await page.click('#sheet .browse-tabs button:has-text("Banned")');
@@ -3132,6 +3218,27 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await settle(300);
   check("Unban sends the unban for that user and drops the row", log.mods.length === modsBefore + 1 && /unban/.test(JSON.stringify(log.mods.at(-1))) && /6001/.test(JSON.stringify(log.mods.at(-1))) && (await page.$$eval("#ban-list .ban-row", (r) => r.length)) === 2, JSON.stringify(log.mods.at(-1)));
   await page.click("#sheet-close");
+  // The tab last used is remembered, but someone else's list can't be read.
+  await page.evaluate(() => activate(tabs.get("yappa")));
+  const toolsBefore = log.tools.filter((x) => x.includes("/banned")).length;
+  await page.click("#modtools-btn");
+  await page.waitForSelector(".modtools .modes-grid");
+  check("in a channel you only moderate there's no Banned tab, and nothing asks for the list", !(await page.$('.modtools .browse-tabs button:has-text("Banned")')) && log.tools.filter((x) => x.includes("/banned")).length === toolsBefore);
+  // Lists too long to fetch whole
+  moreTools = true;
+  await page.click('.modtools .browse-tabs button:has-text("Blocked terms")');
+  await page.waitForSelector(".modtools .tool-row");
+  check("a cut-off list of blocked terms says so", /More than \d+ blocked; only these are shown/.test(await page.textContent(".modtools .tool-body")));
+  const keep = tools.unbans;
+  tools.unbans = [{ id: "r9", userId: "7009", login: "waiter", name: "Waiter", text: "please", createdAt: new Date().toISOString(), status: "pending" }];
+  await page.click('.modtools .browse-tabs button:has-text("Unbans")');
+  await page.waitForSelector(".modtools .tool-card");
+  check("so does a cut-off list of unban requests", /Only the first 1 are shown/.test(await page.textContent(".modtools .tool-body")) && (await page.textContent(".modtools .browse-tabs")).includes("Unbans (1+)"));
+  tools.unbans = keep;
+  moreTools = false;
+  await page.click('.modtools .browse-tabs button:has-text("Chat modes")');
+  await page.click("#sheet-close");
+  await page.evaluate(() => { tabs.get("yappa").unbanCount = 0; closeTab(tabs.get("testuser")); renderInfo(); });
 }
 
 
@@ -3184,7 +3291,7 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await page.waitForSelector("#sheet .diag-grid");
   const d = await page.textContent("#sheet .diag");
   check("Diagnostics shows the server version, who you're signed in as and the token's state", /abc123de/.test(d) && /@testuser/.test(d) && /good for about \d+ more minutes/.test(d), d.slice(0, 300));
-  check("it counts the permissions and lists the missing ones with what they're for", /5 of 26 granted; 21 missing/.test(d) && /clips:edit/.test(d) && /creating clips/.test(d) && !!(await page.$('#sheet .diag a[href="/auth/login"]')), d.slice(0, 400));
+  check("it counts the permissions and lists the missing ones with what they're for", /5 of 28 granted; 23 missing/.test(d) && /clips:edit/.test(d) && /creating clips/.test(d) && !!(await page.$('#sheet .diag a[href="/auth/login"]')), d.slice(0, 400));
   check("recent problems lists a failed request", /\/api\/streams/.test(await page.textContent("#sheet .diag-errors")) && /502/.test(await page.textContent("#sheet .diag-errors")));
   await page.evaluate(() => { window.__clip = null; navigator.clipboard.writeText = async (t) => { window.__clip = t; }; });
   await page.click('#sheet button:has-text("Copy diagnostics")');

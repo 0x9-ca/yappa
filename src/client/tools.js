@@ -49,17 +49,22 @@ const FOLLOW_OPTIONS = [[-1, "Off"], [0, "Any follower"], [10, "10 min"], [30, "
 
 const mt = {
   channel: null, tab: "modes", err: "", note: "", busy: false, needs: {}, filter: "",
-  terms: null, shield: null, unbans: null, chatters: null, banned: null,
+  terms: null, moreTerms: false, shield: null, unbans: null, moreUnbans: false, chatters: null, banned: null,
   form: { announce: "", color: "primary", shout: "", term: "", unbanNote: "" },
 };
+
+/** Twitch only gives the list of banned users to the channel's owner. */
+const ownChannel = (tab) => !!me && tab.broadcaster.id === me.userId;
 
 function openMod() {
   const tab = active;
   if (!tab || !tab.isMod || !tab.broadcaster) return;
   mt.channel = tab;
+  if (mt.tab === "banned" && !ownChannel(tab)) mt.tab = "modes"; // (the tab last used is remembered)
   mt.err = mt.note = "";
   mt.needs = {};
   mt.terms = mt.shield = mt.unbans = mt.chatters = mt.banned = null;
+  mt.moreTerms = mt.moreUnbans = false;
   renderMod();
   loadMod(mt.tab);
 }
@@ -71,9 +76,9 @@ async function loadMod(which, after) {
   if (r.needsScope) mt.needs[which === "unbans" || which === "terms" || which === "shield" || which === "chatters" || which === "banned" ? mt.tab : which] = true;
   else if (!r.ok) mt.err = r.error;
   else if (which === "banned") mt.banned = { list: [...(after && mt.banned ? mt.banned.list : []), ...r.bans], cursor: r.cursor, q: (mt.banned && mt.banned.q) || "" };
-  else if (which === "terms") mt.terms = r.terms;
+  else if (which === "terms") { mt.terms = r.terms; mt.moreTerms = !!r.more; }
   else if (which === "shield") mt.shield = r.active;
-  else if (which === "unbans") { mt.unbans = r.requests; mt.channel.unbanCount = r.requests.length; window.toolsRenderInfo(active); }
+  else if (which === "unbans") { mt.unbans = r.requests; mt.moreUnbans = !!r.more; mt.channel.unbanCount = r.requests.length; window.toolsRenderInfo(active); }
   else mt.chatters = { total: r.total, names: r.names };
   if (sheetShows("modtools")) renderMod();
 }
@@ -120,6 +125,7 @@ function modesPanel(body) {
     el("span", null, "Emote-only"), toggle(st.emote_mode, (on) => update({ emote_mode: on })),
     el("span", null, "Unique chat (no repeats)"), toggle(st.unique_chat_mode, (on) => update({ unique_chat_mode: on })),
   );
+  for (const c of grid.querySelectorAll("select, input")) c.setAttribute("aria-label", c.previousElementSibling.textContent);
   body.appendChild(grid);
 }
 
@@ -146,7 +152,7 @@ function modPanel(body) {
   } else if (mt.tab === "terms") {
     if (mt.terms === null) { body.appendChild(el("div", "hint", "Loading…")); return; }
     body.append(
-      el("p", "hint", "Messages containing these words or phrases are held back. " + mt.terms.length + " blocked."),
+      el("p", "hint", "Messages containing these words or phrases are held back. " + (mt.moreTerms ? "More than " + mt.terms.length + " blocked; only these are shown." : mt.terms.length + " blocked.")),
       textBox(f.term, 500, "Add a word or phrase", (t) => { f.term = t; }),
       btn("Block this term", () => modDo("/api/mod/terms", { broadcaster_id: id, text: f.term }, (r) => { mt.terms.unshift(r.term); f.term = ""; mt.note = "Term blocked."; }), "small"),
     );
@@ -193,6 +199,7 @@ function modPanel(body) {
   } else if (mt.tab === "unbans") {
     if (mt.unbans === null) { body.appendChild(el("div", "hint", "Loading…")); return; }
     if (!mt.unbans.length) { body.appendChild(el("div", "hint", "No pending unban requests.")); return; }
+    if (mt.moreUnbans) body.appendChild(el("p", "hint", "Only the first " + mt.unbans.length + " are shown; there are more."));
     body.append(textBox(f.unbanNote, 500, "Note to send with your answer (optional)", (t) => { f.unbanNote = t; }));
     for (const r of mt.unbans) {
       const card = el("div", "tool-card");
@@ -238,7 +245,8 @@ function renderMod() {
   root.appendChild(el("h2", null, "Mod tools: #" + mt.channel.broadcaster.name));
   const tabs = el("div", "browse-tabs");
   const unbanN = mt.channel.unbanCount || 0;
-  for (const [id, label] of [["modes", "Chat modes"], ["announce", "Announce"], ["shout", "Shoutout"], ["terms", "Blocked terms"], ["banned", "Banned"], ["shield", "Shield Mode"], ["unbans", "Unbans" + (unbanN ? " (" + unbanN + ")" : "")], ["chatters", "Chatters"]]) {
+  for (const [id, label] of [["modes", "Chat modes"], ["announce", "Announce"], ["shout", "Shoutout"], ["terms", "Blocked terms"], ["banned", "Banned"], ["shield", "Shield Mode"], ["unbans", "Unbans" + (unbanN ? " (" + unbanN + (mt.moreUnbans ? "+" : "") + ")" : "")], ["chatters", "Chatters"]]) {
+    if (id === "banned" && !ownChannel(mt.channel)) continue;
     tabs.appendChild(btn(label, () => { mt.tab = id; mt.err = mt.note = ""; renderMod(); loadMod(id); }, mt.tab === id ? "on" : ""));
   }
   root.appendChild(tabs);
@@ -359,6 +367,18 @@ function suspiciousLabel(ev) {
   if ((ev.types || []).includes("banned_in_shared_channel")) bits.push("banned in a shared channel");
   return "Suspicious user" + (bits.length ? " (" + bits.join(", ") + ")" : "");
 }
+
+// The permissions Twitch wants, all of them, for a channel's moderator actions (canReadModLog in tools.ts).
+const MOD_LOG_SCOPES = ["moderator:manage:blocked_terms", "moderator:manage:chat_settings", "moderator:manage:unban_requests", "moderator:manage:banned_users",
+  "moderator:manage:chat_messages", "moderator:manage:warnings", "moderator:read:moderators", "moderator:read:vips"];
+
+window.toolsModLogOff = (tab) => {
+  const li = sysLine(tab, "Moderator actions can't be shown in this channel: ", "err");
+  if (MOD_LOG_SCOPES.every(hasScope)) { li.append("Twitch didn't turn them on. Close the tab and open it again to retry."); return; }
+  const a = el("a", null, "Reconnect Twitch");
+  a.href = "/auth/login";
+  li.append(a, " to grant the permissions they need.");
+};
 
 window.toolsHandleEvent = (type, ev, tab, ts) => {
   if (type === "channel.suspicious_user.message") {
@@ -611,12 +631,14 @@ async function loadDiscover(reset) {
     ]);
     if (req !== ds.req) return;
     ds.loading = false;
+    ds.restart = !!chans.restart;
     if (!chans.ok) ds.err = chans.error; else { ds.channels.push(...chans.channels); ds.cursor = chans.cursor; }
     if (cats && cats.ok) ds.cats = cats.categories;
   } else {
     const r = await api("/api/discover/top" + (ds.game || ds.cursor ? "?" : "") + [ds.game ? "game_id=" + ds.game : "", ds.cursor ? "after=" + encodeURIComponent(ds.cursor) : ""].filter(Boolean).join("&"));
     if (req !== ds.req) return;
     ds.loading = false;
+    ds.restart = !!r.restart;
     if (!r.ok) ds.err = r.error; else { ds.streams.push(...r.streams); ds.cursor = r.cursor; }
   }
   if (sheetShows("discover")) renderDiscover();
@@ -658,7 +680,7 @@ function renderDiscover() {
     root.appendChild(row);
   }
   if (ds.loading) root.appendChild(el("div", "hint", "Loading…"));
-  else if (ds.err) root.appendChild(el("div", "tool-msg err", ds.err));
+  else if (ds.err) root.append(el("div", "tool-msg err", ds.err), btn("Try again", () => loadDiscover(ds.restart || !rows.length), "small"));
   else if (!rows.length) root.appendChild(el("div", "hint", ds.mode === "search" ? "No channels found." : "Nothing live right now."));
   else if (ds.cursor) root.appendChild(btn("Load more", () => loadDiscover(false), "small ghost"));
   $("sheet-body").replaceChildren(root);
@@ -1359,10 +1381,25 @@ const X_LINK = /^https?:\/\/(?:www\.|mobile\.)?(?:x|twitter)\.com\/[A-Za-z0-9_]{
 const IMAGE_LINK = /\.(?:png|jpe?g|gif|webp)$/i;
 const xCards = new Map(); // post id -> promise of its card (null when unavailable)
 
+let previewLookups = 0;
+const previewQueue = [];
+
+/** At most three preview lookups at once: the services behind them ask not to be sent bursts, and a page of history can link many. */
+async function queuedPreview(path) {
+  if (previewLookups >= 3) await new Promise((r) => previewQueue.push(r)); // (whoever finishes hands over its place)
+  else previewLookups++;
+  try {
+    return await api(path);
+  } finally {
+    const next = previewQueue.shift();
+    if (next) next(); else previewLookups--;
+  }
+}
+
 function fetchXCard(id) {
   let p = xCards.get(id);
   if (!p) {
-    p = api("/api/preview/x?id=" + id).then((r) => (r && r.ok ? r.card : null));
+    p = queuedPreview("/api/preview/x?id=" + id).then((r) => (r && r.ok ? r.card : null));
     if (xCards.size > 100) xCards.delete(xCards.keys().next().value);
     xCards.set(id, p);
     p.then((c) => { if (!c) setTimeout(() => xCards.delete(id), 60000); }); // a failure is tried again later
@@ -1377,7 +1414,7 @@ const imgurCards = new Map(); // album id -> promise of its card (null when unav
 function fetchImgurCard(id) {
   let p = imgurCards.get(id);
   if (!p) {
-    p = api("/api/preview/imgur?id=" + id).then((r) => (r && r.ok ? r.card : null));
+    p = queuedPreview("/api/preview/imgur?id=" + id).then((r) => (r && r.ok ? r.card : null));
     if (imgurCards.size > 100) imgurCards.delete(imgurCards.keys().next().value);
     imgurCards.set(id, p);
     p.then((c) => { if (!c) setTimeout(() => imgurCards.delete(id), 60000); });
@@ -1518,6 +1555,7 @@ const SCOPE_INFO = {
   "moderator:manage:blocked_terms": "blocked terms", "moderator:manage:shield_mode": "Shield Mode",
   "moderator:read:suspicious_users": "suspicious-user flags", "moderator:manage:suspicious_users": "marking suspicious users",
   "moderator:manage:unban_requests": "unban requests", "moderator:read:chatters": "the chatters list",
+  "moderator:read:moderators": "the moderator log (moderator changes)", "moderator:read:vips": "the moderator log (VIP changes)",
 };
 
 window.toolsDiagnostics = () => {

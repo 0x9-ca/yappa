@@ -479,6 +479,7 @@ function activate(tab) {
   scrollToBottom(tab);
   show("more", false);
   if (prev) { setReply(null); closePicker(); closeSuggest(); }
+  show("send-error", false); // it was about the other channel
   $("channel").value = "";
   history.replaceState(null, "", "#" + tab.login);
   saveTabs();
@@ -2942,7 +2943,8 @@ const HOLD_MS = TEST_TIMING.holdMs || 700;
 const REPEAT_MS = TEST_TIMING.repeatMs || 31000;
 const REPEAT_FAST_MS = TEST_TIMING.repeatFastMs || 5000; // for VIPs, moderators and the broadcaster, who Twitch lets repeat themselves
 const REPEAT_MAX = 5;
-let holdTimer = null, repeater = null, firstSendFailed = false, swallowClick = false; // (firstSendFailed: the last normal send was refused)
+let holdTimer = null, repeater = null, firstSendFailed = false; // (firstSendFailed: the last normal send was refused)
+let press = null, pressTimer = null; // what the press on the button that is under way did: "tap" (nothing yet), "hold" (started a repeat) or "stop"
 
 function stopRepeat(why) {
   clearTimeout(holdTimer);
@@ -2968,6 +2970,7 @@ function startRepeat() {
   };
   const rep = (repeater = { stop: false, timer: null, n: 0, tab, last: Date.now() });
   firstSendFailed = false;
+  press = "hold";
   $("send-form").requestSubmit(); // the first send goes the normal way
   const label = () => {
     $("send").textContent = "Stop " + (rep.n + 1) + "/" + (REPEAT_MAX + 1);
@@ -2984,7 +2987,10 @@ function startRepeat() {
       if (firstSendFailed) return stopRepeat("Twitch refused the first one" + ($("send-error").textContent ? " (" + $("send-error").textContent + ")" : "") + ".");
       const r = await sendChat(tab, text);
       if (rep.stop) return;
-      if (!r.ok) { $("send-error").textContent = r.error; show("send-error", true); return stopRepeat(r.error); }
+      if (!r.ok) {
+        if (active === tab) { $("send-error").textContent = r.error; show("send-error", true); }
+        return stopRepeat(r.error);
+      }
       window.toolsSent?.(tab);
       rep.n++;
       rep.last = Date.now();
@@ -2998,19 +3004,32 @@ function startRepeat() {
 
 $("send").addEventListener("pointerdown", (e) => {
   if (e.button > 0) return;
-  if (repeater) { swallowClick = true; setTimeout(() => { swallowClick = false; }, 600); stopRepeat(); return; } // a tap while repeating stops it (and sends nothing)
+  clearTimeout(pressTimer);
+  press = repeater ? "stop" : "tap";
+  if (repeater) { stopRepeat(); return; } // a tap while repeating stops it (and sends nothing)
   if ($("send").disabled) return;
   clearTimeout(holdTimer);
   holdTimer = setTimeout(startRepeat, HOLD_MS);
 });
 // Letting go (anywhere: a disabled button can miss its own release) before the hold time is up is just a tap.
-for (const ev of ["pointerup", "pointercancel", "touchend", "touchcancel", "mouseup"]) document.addEventListener(ev, () => { clearTimeout(holdTimer); holdTimer = null; }, true);
+for (const ev of ["pointerup", "pointercancel", "touchend", "touchcancel", "mouseup"]) document.addEventListener(ev, () => {
+  clearTimeout(holdTimer);
+  holdTimer = null;
+  clearTimeout(pressTimer);
+  pressTimer = setTimeout(() => { press = null; }, 400); // (its click, if there is one, comes right after this)
+}, true);
+$("send").addEventListener("click", (e) => {
+  const did = press;
+  press = null;
+  if (did === "stop" || did === "hold") e.preventDefault(); // that press has done its work: don't send as well
+  else if (repeater) { e.preventDefault(); stopRepeat(); }  // the keyboard and screen readers only click
+});
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && repeater && !e.defaultPrevented) stopRepeat(); });
 $("send").addEventListener("contextmenu", (e) => e.preventDefault()); // a long press must not open the phone's menu
 document.addEventListener("visibilitychange", () => { if (document.hidden) stopRepeat("the page was hidden."); });
 
 $("send-form").addEventListener("submit", async (e) => {
   e.preventDefault();
-  if (swallowClick) { swallowClick = false; return; } // that tap only stopped a repeat
   const text = composer.getText().trim();
   const tab = active;
   // Enter calls requestSubmit(), which works even while the button is disabled.
@@ -3019,12 +3038,15 @@ $("send-form").addEventListener("submit", async (e) => {
   if (runCommand(tab, text)) {
     lastSent = text;
     composer.setText("");
+    composer.forgetUndo();
     return;
   }
   $("send").disabled = true;
   sending = true;
   show("send-error", false);
-  const r = await sendChat(tab, text, replyTo ? replyTo.id : undefined);
+  // By the time the answer is here you may be in another channel, replying to someone else or typing elsewhere.
+  const reply = replyTo, focused = document.activeElement;
+  const r = await sendChat(tab, text, reply ? reply.id : undefined);
   sending = false;
   firstSendFailed = !r.ok;
   updateComposer();
@@ -3032,14 +3054,15 @@ $("send-form").addEventListener("submit", async (e) => {
     lastSent = text;
     window.toolsSent?.(tab);
     if (composer.getText().trim() === text) composer.setText(""); // keep anything typed meanwhile
-    setReply(null);
-    closePicker();
+    composer.forgetUndo(); // undo shouldn't bring back what was sent
+    if (replyTo === reply) setReply(null);
+    if (active === tab) closePicker();
     if (status && status.cycle && status.cycle.enabled) refreshStatus(); // show the new color now
   } else if (active === tab) {
     $("send-error").textContent = r.error;
     show("send-error", true);
-  }
-  composer.focus();
+  } else sysLine(tab, "Your message wasn't sent: " + r.error, "err");
+  if ([null, document.body, composer.el, $("send"), focused].includes(document.activeElement)) composer.focus();
 });
 
 // ---------- live status ----------

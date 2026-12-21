@@ -1948,6 +1948,37 @@ slowSend = 0;
 check("no double send on repeated Enter", log.sent.length === sendsBefore + 1, JSON.stringify(log.sent.slice(sendsBefore)));
 check("text typed during a send is kept", (await page.evaluate(() => composer.getText())) === "next message");
 await page.evaluate(() => composer.setText(""));
+// A send that finishes after you've moved on leaves the new channel alone.
+{
+  const other = await page.evaluate(() => [...tabs.keys()].find((k) => k !== active.login));
+  const go = (n) => page.evaluate((n) => activate(tabs.get(n)), n);
+  const home = await page.evaluate(() => active.login);
+  slowSend = 400;
+  await page.evaluate(() => { composer.setText("slow one here"); composer.focus(); $("send-form").requestSubmit(); });
+  await go(other);
+  await page.evaluate(() => { setReply({ id: "r9", user: "Someone", text: "hi" }); $("search-btn").click(); $("search").focus(); });
+  await sleep(600);
+  const later = await page.evaluate(() => ({ reply: replyTo && replyTo.id, focus: document.activeElement.id, draft: composer.getText() }));
+  check("a late send keeps the reply you've started since, and the focus", later.reply === "r9" && later.focus === "search" && later.draft === "", JSON.stringify(later));
+  await page.evaluate(() => { setReply(null); $("search-close").click(); });
+  await go(home);
+  sendFailure = "You are banned from this channel.";
+  await page.evaluate(() => { composer.setText("refused later"); composer.focus(); $("send-form").requestSubmit(); });
+  await go(other);
+  await sleep(600);
+  const where = await page.evaluate((h) => ({ under: !$("send-error").hidden, there: tabs.get(h).list.textContent.includes("You are banned"), here: active.list.textContent.includes("You are banned") }), home);
+  check("a late refusal is reported in the channel it was for", !where.under && where.there && !where.here, JSON.stringify(where));
+  slowSend = 0;
+  await go(home);
+  await page.evaluate(() => { composer.setText("refused now"); $("send-form").requestSubmit(); });
+  await settle(200);
+  const shown = await page.$eval("#send-error", (n) => !n.hidden);
+  await go(other);
+  check("an error under the box goes when you switch channel", shown && await page.$eval("#send-error", (n) => n.hidden));
+  sendFailure = null;
+  await go(home);
+  await page.evaluate(() => composer.setText(""));
+}
 // Localized display names: mention by login.
 cur().send(chat("999", "kanji1", "テスト", "601", "こんにちは", { chatter_user_login: "tesuto_jp" }));
 await page.waitForSelector('li[data-id="kanji1"]');
@@ -2144,6 +2175,25 @@ followingMode = "ok";
   const label = await page.textContent("#send");
   await page.waitForTimeout(700);
   check("tapping the button stops it, sending nothing itself", label === "Chat" && sentOf("again and again") === before && (await page.evaluate(() => composer.getText())) === "", JSON.stringify([label, before, sentOf("again and again")]));
+  // The keyboard and screen readers only "click" the button.
+  const startOver = async (t) => { await page.evaluate((t) => composer.setText(t), t); await press(300); await page.waitForFunction(() => $("send").textContent.startsWith("Stop") && !$("send").disabled); };
+  for (const [key, on] of [["Enter", "#send"], ["Space", "#send"], ["Escape", "#message"]]) {
+    const t = "by " + key;
+    await startOver(t);
+    await page.evaluate(() => composer.setText("unfinished"));
+    await sleep(450); // (a click soon after the hold counts as its release)
+    await page.focus(on);
+    await page.keyboard.press(key);
+    const n = sentOf(t);
+    const ended = await page.evaluate(() => repeater === null && $("send").textContent === "Chat");
+    await page.waitForTimeout(500);
+    check(key + " stops a repeat and sends nothing", ended && sentOf(t) === n && sentOf("unfinished") === 0, JSON.stringify([ended, n, sentOf(t), sentOf("unfinished")]));
+  }
+  await startOver("slow stop");
+  await page.evaluate(() => composer.setText("my draft"));
+  await press(900);
+  await settle(200);
+  check("a slow press on Stop doesn't send the draft", sentOf("my draft") === 0 && (await page.textContent("#send")) === "Chat" && (await page.evaluate(() => composer.getText())) === "my draft");
   await page.evaluate(() => composer.setText("capped"));
   await press(300);
   await page.waitForFunction(() => document.getElementById("send").textContent === "Chat" && !document.getElementById("send").disabled, null, { timeout: 8000 });

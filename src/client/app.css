@@ -228,7 +228,7 @@ button.small, a.btn.small { padding: 3px 9px; font-size: 12px; }
 .sheet h2 { font-size: 16px; margin: 0 0 12px; }
 .sheet h3 { font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); margin: 16px 0 6px; }
 .sheet .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 6px 0; }
-.sheet .row label { flex: 1; }
+.sheet .row label, .sheet .row .row-text { flex: 1; }
 .sheet .hint { font-size: 12px; color: var(--muted); }
 .sheet .seg { display: flex; gap: 4px; }
 .sheet .seg button.on { background: var(--accent); color: #fff; }
@@ -444,6 +444,10 @@ button.small, a.btn.small { padding: 3px 9px; font-size: 12px; }
 #modtools-btn .count { position: absolute; top: -2px; right: -3px; min-width: 15px; height: 15px; padding: 0 3px; border-radius: 8px; background: #eb0400; color: #fff; font-size: 10px; font-weight: 700; line-height: 15px; text-align: center; }
 .modes-grid { display: grid; grid-template-columns: 1fr auto; gap: 10px 12px; align-items: center; font-size: 14px; }
 .modes-grid select { font: inherit; padding: 4px 6px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--text); }
+/* iOS zooms the page in when you tap into a field with text under 16px. */
+@media (pointer: coarse) {
+  :root input, :root select, :root textarea, .composer { font-size: 16px; }
+}
 
 /* Mentions, combined feed, stream stats, slow-mode note, shortcuts */
 #slow-note { color: var(--muted); font-size: 12px; margin-top: 6px; }

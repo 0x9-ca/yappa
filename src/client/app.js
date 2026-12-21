@@ -4723,19 +4723,31 @@ function backupControls() {
 let settingsRowIds = 0;
 let settingsGroup = null; // the section that was open last time, so Settings reopens where you were
 
+/**
+ * One setting: its name and hint (text or a node) beside its control. For a checkbox or a list the text is a
+ * real label, so tapping it works too; its name is the title, with the hint as the description.
+ */
+function settingRow(title, control, hint) {
+  const r = el("div", "row");
+  const field = control.matches("input, select");
+  const text = el(field ? "label" : "div", "row-text");
+  const name = el("div", null, title);
+  text.append(name);
+  const about = hint ? el("div", "hint") : null;
+  if (about) { about.append(hint); text.append(about); }
+  if (field) {
+    const id = "set-" + (++settingsRowIds);
+    control.id = text.htmlFor = id;
+    name.id = id + "-name";
+    control.setAttribute("aria-labelledby", name.id);
+    if (about) { about.id = id + "-hint"; control.setAttribute("aria-describedby", about.id); }
+  }
+  r.append(text, control);
+  return r;
+}
+
 function openSettings(wantGroup) {
-  const row = (labelText, control, hint) => {
-    const r = el("div", "row");
-    const l = el("label");
-    const name = el("div", null, labelText);
-    name.id = "set-" + (++settingsRowIds);
-    l.append(name);
-    if (hint) l.appendChild(el("div", "hint", hint));
-    // The label sits beside the control rather than around it, so tie them together for screen readers.
-    if (control.matches && control.matches("input, select")) control.setAttribute("aria-labelledby", name.id);
-    r.append(l, control);
-    return r;
-  };
+  const row = settingRow;
   const checkbox = (checked, onChange) => {
     const c = document.createElement("input");
     c.type = "checkbox";
@@ -4767,7 +4779,7 @@ function openSettings(wantGroup) {
     rulesList.replaceChildren();
     if (!settings.rules.length) { rulesList.appendChild(el("div", "hint", "No rules yet.")); return; }
     settings.rules.forEach((r, i) => {
-      const desc = el("label");
+      const desc = el("div", "row-text");
       desc.appendChild(el("div", null, r.phrase ? "“" + r.phrase + "”" : "Every message"));
       desc.appendChild(el("div", "hint", r.user ? "only from @" + normLogin(r.user) : "from anyone"));
       const line = el("div", "row");
@@ -4802,7 +4814,7 @@ function openSettings(wantGroup) {
     if (!words.length) { muteList.appendChild(el("div", "hint", "No muted words yet.")); return; }
     words.forEach((w, i) => {
       const line = el("div", "row");
-      const desc = el("label");
+      const desc = el("div", "row-text");
       desc.appendChild(el("div", null, w));
       line.append(desc, btn("Remove", () => { settings.mute.words.splice(i, 1); saveSettings(); renderMute(); }, "ghost small"));
       muteList.appendChild(line);
@@ -4894,7 +4906,7 @@ function openSettings(wantGroup) {
     const reasons = el("div", "rules");
     for (const [i, r] of p.reasons.entries()) {
       const line = el("div", "row");
-      line.append(el("label", null, r), btn("Remove", () => savePresets({ reasons: p.reasons.filter((_, j) => j !== i) }), "ghost small"));
+      line.append(el("div", "row-text", r), btn("Remove", () => savePresets({ reasons: p.reasons.filter((_, j) => j !== i) }), "ghost small"));
       reasons.appendChild(line);
     }
     const reasonIn = document.createElement("input");
@@ -4929,7 +4941,7 @@ function openSettings(wantGroup) {
   renderHidden();
 
   const account = el("div", "row");
-  const who = el("label");
+  const who = el("div", "row-text");
   who.append(el("div", null, "Signed in to Twitch as " + (me ? me.login : "—")));
   who.appendChild(el("div", "hint", "Reconnect to grant new permissions after an update."));
   const acctBtns = el("div", "seg");
@@ -4938,18 +4950,10 @@ function openSettings(wantGroup) {
   acctBtns.append(reconnect, btn("Disconnect", () => { if (confirm("Disconnect your Twitch account?")) { closeSheet(); logout(); } }, "stop"));
   account.append(who, acctBtns);
 
-  const historyRow = el("div", "row");
-  const historyLabel = el("label");
-  const historyName = el("div", null, "Load chat history");
-  historyName.id = "set-history";
-  historyLabel.append(historyName, el("div", "hint"));
-  historyLabel.lastChild.appendChild(historyInfo());
-  const historyBox = checkbox(settings.history === true, (c) => setHistory(c.checked));
-  historyBox.setAttribute("aria-labelledby", historyName.id);
-  historyRow.append(historyLabel, historyBox);
+  const historyRow = row("Load chat history", checkbox(settings.history === true, (c) => setHistory(c.checked)), historyInfo());
 
   const color = el("div", "row");
-  const colorLabel = el("label");
+  const colorLabel = el("div", "row-text");
   colorLabel.append(el("div", null, "Change my color every message"), el("div", "hint", "A new random color for each message you send. Shows your current color and how many times it has changed."));
   color.append(colorLabel);
 
@@ -5100,10 +5104,16 @@ function openSettings(wantGroup) {
 const vv = window.visualViewport;
 if (vv) {
   const app = document.querySelector(".app");
+  let height = "", shift = "";
   const fit = () => {
+    // Pinch zoom shrinks the visual viewport too, but must magnify the app, not squeeze it into what's left:
+    // undo it in the height, and leave the offset alone (that's you panning around).
+    const h = Math.round(vv.height * vv.scale) + "px";
+    const t = vv.offsetTop && vv.scale < 1.01 ? "translateY(" + vv.offsetTop + "px)" : "";
+    if (h === height && t === shift) return;
     const stick = active && sticking(active);
-    app.style.setProperty("--app-height", vv.height + "px");
-    app.style.transform = vv.offsetTop ? "translateY(" + vv.offsetTop + "px)" : "";
+    app.style.setProperty("--app-height", (height = h));
+    app.style.transform = shift = t;
     if (stick) scrollToBottom(active);
   };
   vv.addEventListener("resize", fit);

@@ -2952,6 +2952,8 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await page.click("#profile-btn");
   await page.click('#account-menu button:has-text("Settings for #")');
   await page.waitForSelector("#sheet [data-chansettings]");
+  const chanSound = await page.evaluate(() => { const l = [...document.querySelectorAll("#sheet .row label")].find((x) => x.textContent.startsWith("Sound")); return !!l && l.control === document.querySelectorAll("#sheet select")[1]; });
+  check("its rows are labels of their controls", chanSound);
   await page.fill('#sheet input[placeholder="Word, phrase or /pattern/"]', "blahword");
   await page.click('#sheet button:has-text("Mute here")');
   const firstId = await idOf(first);
@@ -3200,6 +3202,21 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await page.click("#sheet-close");
   await openSettingsUI({ expand: false });
   check("Settings reopens on the section you were in", JSON.stringify(await page.$$eval("#sheet details.set-group[open]", (g) => g.map((d) => d.dataset.group))) === '["alerts"]');
+
+  // Tapping the words of a setting works its checkbox.
+  await page.click('#sheet summary:has-text("Appearance")');
+  const times0 = await page.evaluate(() => settings.showTime !== false);
+  await page.click('#sheet .row div:text-is("Show times")');
+  const times1 = await page.evaluate(() => settings.showTime !== false);
+  await page.click('#sheet .row div:text-is("Show times")');
+  check("tapping a setting's name toggles it", times1 === !times0 && (await page.evaluate(() => settings.showTime !== false)) === times0, times0 + " " + times1);
+  check("a setting is named by its title and described by its hint; text beside buttons is no label", await page.evaluate(() => {
+    const boxes = [...document.querySelectorAll("#sheet .row > input[type=checkbox], #sheet .row > select")];
+    const text = (n, a) => (document.getElementById(n.getAttribute(a)) || {}).textContent;
+    const compact = boxes.find((b) => text(b, "aria-labelledby") === "Compact");
+    return boxes.length > 10 && boxes.every((b) => b.labels.length === 1) && !!compact && text(compact, "aria-describedby") === "Tighter spacing between messages." && [...document.querySelectorAll("#sheet label")].every((l) => l.control);
+  }));
+  await page.click('#sheet summary:has-text("Alerts and highlights")');
 
   // Search.
   await page.fill("#sheet .set-find", "sound");
@@ -3732,6 +3749,26 @@ check("history marks messages deleted before they were loaded", await page.evalu
   check("Settings shows where startup time went", /Startup timings/.test(await page.textContent("#sheet")) && /signed in \d/.test(await page.textContent("#sheet")));
   await page.keyboard.press("Escape");
   await page.evaluate((t) => localStorage.setItem("tabs", JSON.stringify(t)), saved);
+}
+
+// =============== pinch zoom magnifies the app instead of squeezing it ===============
+{
+  const cdp = await ctx.newCDPSession(page);
+  const size = () => page.evaluate(() => ({ scale: Math.round(visualViewport.scale * 10) / 10, app: document.querySelector(".app").offsetHeight, list: active.list.offsetHeight, moved: document.querySelector(".app").style.transform }));
+  const flat = await size();
+  await cdp.send("Emulation.setPageScaleFactor", { pageScaleFactor: 2 });
+  await happens(() => visualViewport.scale > 1.9);
+  await settle(300);
+  const zoomed = await size();
+  check("zoomed in to 2x, the app and the chat keep their size", zoomed.scale === 2 && zoomed.app === flat.app && zoomed.list === flat.list && zoomed.moved === "", JSON.stringify([flat, zoomed]));
+  await cdp.send("Emulation.setPageScaleFactor", { pageScaleFactor: 1 });
+  await happens(() => visualViewport.scale < 1.1);
+  // A keyboard still shrinks it (a smaller window stands in for one).
+  await page.setViewportSize({ width: 390, height: 460 });
+  check("with a keyboard open the app shrinks to what's left", await happens(() => document.querySelector(".app").offsetHeight === 460), JSON.stringify(await size()));
+  await page.setViewportSize({ width: 390, height: 760 });
+  await settle(200);
+  check("text fields are 16px on a touch screen, so iOS doesn't zoom in on them", await page.evaluate(() => { openSettings(); const small = [...document.querySelectorAll("input:not([type=checkbox]):not([type=file]), select, textarea, .composer")].filter((n) => parseFloat(getComputedStyle(n).fontSize) < 16).map((n) => n.id || n.className || n.placeholder); closeSheet(); return small.length === 0; }));
 }
 
 // =============== log out (last: it closes every tab) ===============

@@ -1007,21 +1007,11 @@ function setChan(login, patch) {
   saveSettings();
 }
 
-let chanRowIds = 0;
 function openChannelSettings(tab) {
   if (!tab) return;
   const login = tab.login;
   const name = tab.broadcaster ? tab.broadcaster.name : login;
-  const row = (label, hint, control) => {
-    const r = el("div", "row");
-    const l = el("label");
-    const name = el("div", null, label);
-    name.id = "chan-set-" + (++chanRowIds);
-    l.append(name, el("div", "hint", hint));
-    if (control.matches && control.matches("input, select")) control.setAttribute("aria-labelledby", name.id);
-    r.append(l, control);
-    return r;
-  };
+  const row = (label, hint, control) => settingRow(label, control, hint);
   const cs = settings.channels[login] || {};
   const words = el("div", "rules");
   const renderWords = () => {
@@ -1030,7 +1020,7 @@ function openChannelSettings(tab) {
     if (!list.length) words.appendChild(el("div", "hint", "None."));
     list.forEach((w, i) => {
       const line = el("div", "row");
-      line.append(el("label", null, w), btn("Remove", () => { setChan(login, { muteWords: list.filter((_, j) => j !== i) }); renderWords(); }, "ghost small"));
+      line.append(el("div", "row-text", w), btn("Remove", () => { setChan(login, { muteWords: list.filter((_, j) => j !== i) }); renderWords(); }, "ghost small"));
       words.appendChild(line);
     });
   };

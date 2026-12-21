@@ -32,27 +32,74 @@ const sentIds = new Set();     // message ids sent from this app (for color cycl
 const inflightSends = new Set();
 let sending = false;
 
-// Arriving from the app's old address with that browser's data (see src/moved.ts). Only
-// fills a fresh browser, so a crafted link can't overwrite what's already here.
-(() => {
-  const m = /^#import=(.*)$/.exec(location.hash);
-  if (!m) return;
-  try {
-    const data = JSON.parse(decodeURIComponent(m[1]));
-    if (safeGet("settings") == null && safeGet("tabs") == null) {
-      for (const k of ["settings", "tabs", "lastChannel", "recentEmotes"]) {
-        if (typeof data[k] === "string" && data[k].length < 100000) safeSet(k, data[k]);
-      }
-    }
-  } catch {}
-  history.replaceState(null, "", "/" + location.search);
-})();
-
 // history: null until the user answers the opt-in prompt (the service's guidelines ask for consent).
 const DEFAULT_SETTINGS = { notify: false, sound: false, rules: [], fontSize: 14, hidden: [], video: true, followRaids: true, history: null, theme: "dark", player: "embed", bitsButton: "twitch", gifs: true, nativeQuality: "auto", postClips: true, modLog: false, liveAlerts: false, streamChanges: true, syncBlocks: true, mute: { words: [], bots: false, commands: false }, channels: {}, notes: {}, snippets: [], favEmotes: [], bookmarks: [],
   showTime: true, showBadges: true, compact: false, zebra: false, chatFont: "default",
   previews: { x: true, media: true, images: false }, announce: true,
   modPresets: { timeouts: [60, 600, 3600, 86400], messageTimeout: 600, reasons: [] } };
+
+/**
+ * What may be taken over from the old address, ready to store. The link could have been made by anyone,
+ * so everything is checked down to the list entries, the opt-ins for contacting other sites (history,
+ * pictures from links) are left out, and emote pictures only come from the emote services.
+ */
+function checkedImport(data) {
+  const isObj = (v) => !!v && typeof v === "object" && !Array.isArray(v);
+  const strs = (v, ...keys) => isObj(v) && keys.every((k) => typeof v[k] === "string");
+  const isChan = (v) => typeof v === "string" && /^[a-z0-9_]{1,25}$/.test(v);
+  const isEmote = (e) => strs(e, "name", "url") && /^https:\/\/([a-z0-9-]+\.)*(jtvnw\.net|7tv\.app|betterttv\.net|frankerfacez\.com)\//.test(e.url);
+  const words = (v) => (Array.isArray(v) ? v.filter((w) => typeof w === "string") : []);
+  const read = (k) => { try { return typeof data[k] === "string" && data[k].length < 100000 ? JSON.parse(data[k]) : null; } catch { return null; } };
+  const entries = {
+    rules: (r) => strs(r, "phrase", "user"), hidden: (h) => strs(h, "id", "name"), snippets: (s) => strs(s, "label", "text"),
+    favEmotes: isEmote, bookmarks: (b) => strs(b, "id", "login", "user", "text"),
+    notes: (n) => isObj(n) && /^(#[0-9a-f]{6})?$/i.test(n.color || ""),
+    channels: (c) => isObj(c) && (!("muteWords" in c) || (Array.isArray(c.muteWords) && words(c.muteWords).length === c.muteWords.length)),
+  };
+  const out = {};
+  const old = read("settings");
+  if (isObj(old)) {
+    const next = {};
+    for (const [k, def] of Object.entries(DEFAULT_SETTINGS)) {
+      const v = old[k], ok = entries[k];
+      if (def === null) continue; // history: asked again here
+      if (Array.isArray(def)) { if (Array.isArray(v)) next[k] = v.filter(ok); }
+      else if (isObj(def)) { if (isObj(v)) next[k] = ok ? Object.fromEntries(Object.entries(v).filter(([, x]) => ok(x))) : { ...def, ...v }; }
+      else if (typeof v === typeof def) next[k] = v;
+    }
+    if (next.mute) next.mute.words = words(next.mute.words);
+    if (next.previews) next.previews.images = false;
+    if (old.sync === false) next.sync = false;
+    if (typeof old.highlights === "string") next.highlights = old.highlights; // converted by loadSettings
+    out.settings = JSON.stringify(next);
+  }
+  const list = read("tabs"), recent = read("recentEmotes");
+  if (Array.isArray(list)) out.tabs = JSON.stringify(list.filter(isChan).slice(0, MAX_TABS));
+  if (isChan(data.lastChannel)) out.lastChannel = data.lastChannel;
+  if (Array.isArray(recent)) out.recentEmotes = JSON.stringify(recent.filter(isEmote).slice(0, 24));
+  return out;
+}
+
+// Arriving from the app's old address with that browser's data (see src/moved.ts), possibly by way of the
+// sign-in page, which puts the #import or #channel aside in sessionStorage (see theme.js). The data only
+// fills a fresh browser, and only if you agree, since anyone could make such a link.
+(() => {
+  const take = (k) => { try { const v = sessionStorage.getItem(k); sessionStorage.removeItem(k); return v; } catch { return null; } };
+  const stashed = take("arrivedImport"), channel = take("arrivedChannel");
+  const here = location.hash.startsWith("#import=");
+  const link = here ? location.hash : stashed;
+  if (here || (!location.hash && channel)) history.replaceState(null, "", "/" + location.search + (channel || ""));
+  if (!link || safeGet("settings") != null || safeGet("tabs") != null) return;
+  try {
+    const data = checkedImport(JSON.parse(decodeURIComponent(link.slice("#import=".length))));
+    if (!Object.keys(data).length) return;
+    const noSync = data.settings && JSON.parse(data.settings).sync === false;
+    if (!confirm("Bring over your tabs and settings from Yappa's old address? Choose Cancel if you didn't just come from there." +
+      (noSync ? " Syncing between devices is switched off in them." : ""))) return;
+    for (const [k, v] of Object.entries(data)) safeSet(k, v);
+  } catch {}
+})();
+
 let settings = loadSettings();
 function loadSettings() {
   let s;
@@ -233,7 +280,7 @@ const SIGN_IN_ERRORS = {
   cancelled: "Sign-in was cancelled.",
 };
 const qsError = new URLSearchParams(location.search).get("error");
-if (qsError) { setError(SIGN_IN_ERRORS[qsError] || ""); history.replaceState(null, "", "/" + location.hash); }
+if (qsError) { setError(Object.hasOwn(SIGN_IN_ERRORS, qsError) ? SIGN_IN_ERRORS[qsError] : ""); history.replaceState(null, "", "/" + location.hash); }
 
 function normalizeChannel(v) {
   return String(v || "").trim().replace(/^https?:\/\/(www\.)?twitch\.tv\//i, "").replace(/^[#@]/, "").split(/[/?#]/)[0].toLowerCase();
@@ -311,15 +358,17 @@ cycleBtn.addEventListener("click", async () => {
 });
 
 /** Navigation seam (the tests replace it). */
-const nav = { home: () => location.replace("/"), reload: () => location.reload() };
+const nav = { home: (code) => location.replace("/" + (code ? "?error=" + code : "")), reload: () => location.reload() };
 
 async function logout() {
+  // First, because if this fails you're still signed in and everything should stay as it is.
+  const r = await api("/auth/logout", {});
+  if (!r.ok) { setError("Couldn't log you out, so you're still signed in. " + (r.error || "Try again.")); return; }
   for (const t of [...tabs.values()]) closeTab(t, { keepSaved: true });
   hideChatEmbed(); // (closing each tab already dropped its loaded chat)
   dropSocket();
-  await api("/auth/logout", {});
-  nav.home(); // the sign-in cookie is gone: the front page now offers to sign in
-
+  // The sign-in cookie is gone: the front page now offers to sign in (and says so if Twitch is still connected).
+  nav.home(r.disconnected === false ? "connected" : undefined);
 }
 
 // ---------- tabs ----------
@@ -2271,7 +2320,7 @@ function insertEmote(name) {
   const start = composer.caret();
   const before = v.slice(0, start), after = v.slice(start);
   const text = (before && !/\s$/.test(before) ? " " : "") + name + (/^\s/.test(after) ? "" : " ");
-  if ((before + text + after).length > 500) return;
+  if ([...before, ...text, ...after].length > 500) return;
   const pos = before.length + text.length;
   composer.setText(before + text + after, pos);
   if (!coarse) composer.focus();
@@ -2600,6 +2649,8 @@ document.addEventListener("pointerdown", (e) => {
 const composer = (() => {
   const box = $("message");
   const MAX = 500;
+  /** Cut to the limit in whole characters: an emoji is one, though JavaScript counts it as two. */
+  const fitted = (t) => (t.length > MAX ? [...t].slice(0, MAX).join("") : t);
   let composing = false;
   let pendingCaret = null; // where the caret goes when the box next gets focus
 
@@ -2705,7 +2756,7 @@ const composer = (() => {
   function render(force) {
     let text = getText();
     let pos = caret();
-    if (text.length > MAX) { text = text.slice(0, MAX); pos = Math.min(pos, MAX); force = true; }
+    if (fitted(text) !== text) { text = fitted(text); pos = Math.min(pos, text.length); force = true; }
     const want = tokens(text);
     const have = [...box.childNodes];
     let i = 0;
@@ -2718,9 +2769,10 @@ const composer = (() => {
   }
 
   function setText(text, pos) {
-    box.replaceChildren(document.createTextNode(text.slice(0, MAX)));
+    text = fitted(text);
+    box.replaceChildren(document.createTextNode(text));
     render(true);
-    const at = Math.min(pos == null ? text.length : pos, MAX);
+    const at = Math.min(pos == null ? text.length : pos, text.length);
     // Don't grab focus (on phones that would pop the keyboard); remember the spot instead.
     if (document.activeElement === box) placeCaret(at);
     else pendingCaret = at;
@@ -4537,7 +4589,7 @@ function toggleAccountMenu() {
     item("Settings", openSettings),
     item("Your clips", () => openBrowse({ mine: true })),
     ...(window.toolsAccountItems?.(item) || []),
-    item("Log out", () => { if (confirm("Log out? This disconnects your Twitch account from Yappa.")) logout(); }, "danger"),
+    item("Log out", () => { if (confirm("Log out? This disconnects your Twitch account from Yappa and signs you out on all your devices.")) logout(); }, "danger"),
   );
   show("account-menu", true);
   $("profile-btn").setAttribute("aria-expanded", "true");
@@ -4828,7 +4880,7 @@ function openSettings(wantGroup) {
   const acctBtns = el("div", "seg");
   const reconnect = el("a", "btn", "Reconnect");
   reconnect.href = "/auth/login";
-  acctBtns.append(reconnect, btn("Disconnect", () => { if (confirm("Disconnect your Twitch account?")) { closeSheet(); logout(); } }, "stop"));
+  acctBtns.append(reconnect, btn("Disconnect", () => { if (confirm("Disconnect your Twitch account? This also signs you out on all your devices.")) { closeSheet(); logout(); } }, "stop"));
   account.append(who, acctBtns);
 
   const historyRow = el("div", "row");

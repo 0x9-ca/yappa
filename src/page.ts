@@ -29,6 +29,7 @@ const LOGIN_MESSAGES: Record<string, string> = {
   connected: "You're logged out here, but your Twitch account couldn't be disconnected. Sign in and log out again to finish, or remove the app at twitch.tv/settings/connections.",
   disconnect: "Couldn't disconnect your Twitch account. Try again.",
   disconnected: "Your Twitch account is disconnected and its stored sign-in is deleted.",
+  ended: "This browser's sign-in had already ended, so nothing was disconnected. If your Twitch account is still connected, use the button in the browser you last signed in with, or remove the app at twitch.tv/settings/connections.",
 };
 
 /** What signed-out visitors see: no app, no data, just the way in. `error` is one of LOGIN_MESSAGES' keys.

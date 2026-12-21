@@ -462,6 +462,12 @@ const MASTER = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6890302,RESOLUTION=1920x108
   check("...and opening the app with it doesn't turn it into a valid one", (await get("/api/status", cookieOf(await get("/", sess)))).status === 401 && (await get("/api/status", cookieOf(await get("/", again)))).status === 200);
   await post("/auth/logout", sess);
   check("logging out with an ended sign-in leaves the new one alone", calls.disconnected.length === 1 && (await get("/api/status", again)).status === 200);
+  r = await pressDisconnect();
+  check("Disconnect Twitch with an ended sign-in doesn't claim to have deleted anything", r.status === 303 && r.headers.get("Location") === "/?error=ended" && calls.disconnected.length === 1 && /__Host-yappa_session=;[^]*Max-Age=0/.test(r.headers.get("Set-Cookie") || ""));
+  body = await (await get("/?error=ended")).text();
+  check("...and the page says what to do instead", /already ended, so nothing was disconnected/.test(body) && /settings\/connections/.test(body) && !/stored sign-in is deleted/.test(body));
+  r = await at("https://app.test/auth/disconnect", { method: "POST", headers: { Origin: "https://app.test" } }, without);
+  check("...nor without any sign-in", r.headers.get("Location") === "/?error=ended" && calls.disconnected.length === 1);
   r = await post("/auth/logout", sess, "https://evil.test");
   check("logging out from another origin is refused", r.status === 403);
   globalThis.fetch = realFetch;

@@ -113,16 +113,16 @@ async function handle(request: Request, env: Env): Promise<Response> {
   if (request.method === "GET" && url.pathname === "/auth/callback") return handleCallback(request, env, url, redirectUri);
   if (request.method === "POST" && url.pathname === "/auth/logout") {
     // This browser is signed out whatever happens; the page says so if Twitch is still connected.
-    const disconnected = await disconnect(env, await readSession(request, env));
+    const disconnected = (await disconnect(env, await readSession(request, env))) !== "failed";
     return new Response(JSON.stringify({ ok: true, disconnected }), {
       headers: { "Content-Type": "application/json", "Cache-Control": "no-store", "Set-Cookie": clearSessionCookie },
     });
   }
   // The sign-in page's button for someone taken off the allowlist, who can't reach Log out any more.
   if (request.method === "POST" && url.pathname === "/auth/disconnect") {
-    const done = await disconnect(env, await readSession(request, env));
-    const headers = new Headers({ Location: done ? "/?error=disconnected" : "/?error=disconnect" });
-    if (done) headers.set("Set-Cookie", clearSessionCookie); // else keep it, to try again
+    const result = await disconnect(env, await readSession(request, env));
+    const headers = new Headers({ Location: `/?error=${{ done: "disconnected", ended: "ended", failed: "disconnect" }[result]}` });
+    if (result !== "failed") headers.set("Set-Cookie", clearSessionCookie); // else keep it, to try again
     return new Response(null, { status: 303, headers });
   }
 
@@ -524,17 +524,18 @@ function sessionStub<T extends object>(stub: T, gen: number): T {
   });
 }
 
-/** Deletes the account's stored Twitch connection and ends its sign-ins. False if that didn't work. */
-async function disconnect(env: Env, session: Session | null): Promise<boolean> {
-  if (!session) return true;
+/** Deletes the account's stored Twitch connection and ends its sign-ins.
+ * "ended": this sign-in was over already, so nothing was deleted (a later sign-in may still be connected). */
+async function disconnect(env: Env, session: Session | null): Promise<"done" | "ended" | "failed"> {
+  if (!session) return "ended";
   try {
     await sessionStub(await currentStub(env, session.uid, false), session.gen).disconnectTwitch();
   } catch (err) {
-    if (err instanceof SessionEnded) return true; // logged out elsewhere already
+    if (err instanceof SessionEnded) return "ended"; // logged out elsewhere
     console.error("disconnecting failed", (err as Error).message);
-    return false;
+    return "failed";
   }
-  return true;
+  return "done";
 }
 
 /** Back to the front page with a short error code (never free text: it's shown on the page). */

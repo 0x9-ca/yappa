@@ -148,6 +148,20 @@ export class ColorLoop extends DurableObject<Env> {
     }
   }
 
+  /** Which generation of sign-in cookies is current: logging out moves on to the next, ending all earlier ones. */
+  private async sessionGen(): Promise<number> {
+    return (await this.ctx.storage.get<number>("sessionGen")) ?? 0;
+  }
+
+  /** Runs one of this object's methods for a sign-in cookie of generation `gen`, unless that sign-in was ended. One round trip. */
+  async asSession(gen: number, method: string, args: unknown[]): Promise<{ ended: true } | { value: unknown }> {
+    if (gen !== (await this.sessionGen())) return { ended: true };
+    const fn = (this as unknown as Record<string, unknown>)[method];
+    // Worded like the runtime's own error, which the Worker answers with "updating, try again".
+    if (typeof fn !== "function") throw new Error(`This Durable Object does not implement the method "${method}"`);
+    return { value: await fn.apply(this, args) };
+  }
+
   /** What the Diagnostics section shows about the Twitch connection. Never the tokens themselves. */
   async diag(): Promise<{ login: string; userId: string; scopes: string[]; expiresAt: number; validatedAt: number } | null> {
     const t = await this.getTokens();
@@ -187,8 +201,8 @@ export class ColorLoop extends DurableObject<Env> {
     }
   }
 
-  /** Keeps the tokens from a completed sign-in (the Worker already exchanged the code and validated them). */
-  async storeTokens(tok: { access_token: string; refresh_token: string; expires_in: number }, info: { user_id: string; login: string; scopes: string[] }): Promise<void> {
+  /** Keeps the tokens from a completed sign-in (the Worker already exchanged the code and validated them). Returns the generation for the new cookie. */
+  async storeTokens(tok: { access_token: string; refresh_token: string; expires_in: number }, info: { user_id: string; login: string; scopes: string[] }): Promise<number> {
     this.moderated = undefined;
     this.following = undefined;
     await this.ctx.storage.put<Tokens>("tokens", {
@@ -200,6 +214,7 @@ export class ColorLoop extends DurableObject<Env> {
       login: info.login,
       scopes: info.scopes,
     });
+    return this.sessionGen();
   }
 
   /**
@@ -718,6 +733,7 @@ export class ColorLoop extends DurableObject<Env> {
     return { ok: true, stored: true, current: blob };
   }
 
+  /** Logging out: forgets the Twitch connection and ends every sign-in cookie issued so far, on all devices. */
   async disconnectTwitch(): Promise<void> {
     await this.ctx.storage.delete("profile");
     this.following = undefined;
@@ -725,6 +741,7 @@ export class ColorLoop extends DurableObject<Env> {
     await this.setCycle(false);
     const tokens = await this.getTokens();
     await this.ctx.storage.delete("tokens");
+    await this.ctx.storage.put("sessionGen", (await this.sessionGen()) + 1);
     if (tokens) await revokeToken(this.env, tokens.accessToken).catch(() => {});
   }
 

@@ -49,6 +49,15 @@ export function versioned(path: keyof typeof icons | keyof typeof scripts | "/ap
   return v;
 }
 
+/**
+ * Cache-Control for one of staticFiles: a year only for exactly the version being served. During a
+ * deploy, a new page's ?v= can reach a Worker still on the old files; caching that would pin them.
+ */
+export function cacheFor(url: URL): string {
+  const { cache } = staticFiles[url.pathname];
+  return cache !== IMMUTABLE || url.pathname + url.search === versioned(url.pathname as Parameters<typeof versioned>[0]) ? cache : "no-store";
+}
+
 const manifest = JSON.stringify({
   id: "/",
   name: APP_NAME,

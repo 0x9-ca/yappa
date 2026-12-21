@@ -759,7 +759,7 @@ function socketLost(ws, gen, migrating) {
   sessionId = null;
   sessions.clear();
   for (const t of tabs.values()) {
-    t.gapFrom ??= t.lastTs; // where the missed part starts; kept until it has really been fetched
+    t.gapFrom ||= t.lastTs; // where the missed part starts; kept until it has really been fetched (0: nothing had been seen yet, so not a start to keep)
     t.drops = (t.drops || 0) + 1;
     t.joined = false;
     t.subIds = []; // subscriptions die with the session

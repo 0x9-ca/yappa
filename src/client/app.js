@@ -1403,7 +1403,7 @@ function insertByTime(tab, node, ts) {
   for (let n = tab.list.lastElementChild; n && Number(n.dataset.ts || 0) > ts; n = n.previousElementSibling) ref = n;
   tab.list.insertBefore(node, ref);
   stripe(node);
-  if (tab === active && filterText) filterNode(node);
+  if (tab === active && filterText) { filterNode(node); updateSearchCount(); }
 }
 
 /** Drops the oldest items past MAX_MESSAGES; scrolling up can load them again from history. */
@@ -1432,7 +1432,7 @@ function append(tab, node, countsAsUnread) {
   if (!node.dataset.ts) node.dataset.ts = String(Date.now());
   list.appendChild(node);
   stripe(node);
-  if (tab === active && filterText) filterNode(node);
+  if (tab === active && filterText) { filterNode(node); updateSearchCount(); }
   // Only trim at the bottom, so history you've scrolled up to load stays put while you read it.
   if (stick) trimList(tab);
   if (countsAsUnread && document.hidden) { hiddenUnread++; updateTitle(); }
@@ -1784,8 +1784,8 @@ function renderMessage(tab, ev, opts = {}) {
   li.dataset.id = ev.message_id;
   li.dataset.user = ev.chatter_user_id;
   li.dataset.login = ev.chatter_user_login || "";
-  if (isHidden(ev.chatter_user_id)) li.classList.add("ignored");
-  else if (isMuted(ev, tab.login)) { li.classList.add("ignored"); li.dataset.muted = "1"; }
+  if (isMuted(ev, tab.login)) li.dataset.muted = "1"; // (noted for ignored people too, so unignoring them doesn't reveal it)
+  if (li.dataset.muted || isHidden(ev.chatter_user_id)) li.classList.add("ignored");
   if (ev.chatter_user_login) tab.chatters.set(ev.chatter_user_login, ev.chatter_user_name);
   if (tab.chatters.size > 1000) tab.chatters.delete(tab.chatters.keys().next().value);
 
@@ -4121,11 +4121,21 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("brow
 
 let filterText = "";
 
+/** What a search looks through: the line's text and its emotes' names, not the buttons every line carries. */
+function searchText(node) {
+  if (node.nodeType === Node.TEXT_NODE) return node.data;
+  if (node.nodeType !== Node.ELEMENT_NODE || node.matches(".actions, .raid-actions, .am-actions")) return "";
+  if (node.matches(".emote-wrap img")) return node.alt;
+  let text = "";
+  for (const n of node.childNodes) text += searchText(n);
+  return text;
+}
+
 function filterNode(node) {
   if (!filterText) { node.classList.remove("filtered"); return; }
   const from = /^from:@?(\S+)\s*(.*)$/i.exec(filterText);
   const login = (node.dataset && node.dataset.login) || "";
-  const text = node.textContent.toLowerCase();
+  const text = searchText(node).toLowerCase();
   let ok;
   if (from) ok = login.startsWith(from[1].toLowerCase()) && (!from[2] || text.includes(from[2].toLowerCase()));
   else ok = text.includes(filterText.toLowerCase());
@@ -4138,18 +4148,33 @@ function updateSearchOlder() {
   show("search-older", !!(filterText && t && settings.history === true && !t.historyDone && t.historyBefore));
 }
 
+/** Says how many lines you can see. */
+function countMatches() {
+  clearTimeout(searchCountTimer);
+  searchCountTimer = 0;
+  if (!active || !filterText) { $("search-count").textContent = ""; return; }
+  let shown = 0;
+  for (const n of active.list.children) if (!n.matches(".filtered, .ignored, .history-divider, .history-loading")) shown++;
+  $("search-count").textContent = shown + " match" + (shown === 1 ? "" : "es");
+}
+
+let searchCountTimer = 0;
+/** Lines came, went or were hidden while a search is open: count again shortly (at most a few times a second). */
+function updateSearchCount() {
+  if (filterText && !searchCountTimer) searchCountTimer = setTimeout(countMatches, 250);
+}
+
 function applyFilter() {
   // Only the visible list: another tab re-filters itself when it's activated.
   if (!active || !filterText) {
     if (active) for (const n of active.list.children) n.classList.remove("filtered");
-    $("search-count").textContent = "";
+    countMatches();
     updateSearchOlder();
     return;
   }
   updateSearchOlder();
-  let shown = 0;
-  for (const n of active.list.children) { filterNode(n); if (!n.classList.contains("filtered")) shown++; }
-  $("search-count").textContent = shown + " match" + (shown === 1 ? "" : "es");
+  for (const n of active.list.children) filterNode(n);
+  countMatches();
   scrollToBottom(active);
 }
 
@@ -4165,7 +4190,9 @@ $("search-older").addEventListener("click", async () => {
   $("search-older").disabled = true;
   await loadOlder(t);
   $("search-older").disabled = false;
-  applyFilter();
+  // The older lines were filtered as they were added; don't scroll away from them.
+  updateSearchOlder();
+  countMatches();
 });
 $("search").addEventListener("input", () => { filterText = $("search").value.trim(); applyFilter(); });
 $("search").addEventListener("keydown", (e) => { if (e.key === "Escape") $("search-close").click(); });
@@ -4314,8 +4341,9 @@ async function openUserCard(tab, u) {
 
   const actions = el("div", "card-actions");
   actions.appendChild(btn("@ Mention", () => { closeSheet(); insertEmote("@" + mentionName(u.login, u.name)); }));
-  const hidden = isHidden(u.id);
-  actions.appendChild(btn(hidden ? "Unignore" : "Ignore", () => { setHidden(u, !hidden); closeSheet(); }));
+  // Someone hidden only by your Twitch block list has the Unblock button instead: ignoring changes nothing for them.
+  const ignored = settings.hidden.some((h) => h.id === u.id);
+  if (ignored || !isHidden(u.id)) actions.appendChild(btn(ignored ? "Unignore" : "Ignore", () => { setHidden(u, !ignored); closeSheet(); }));
   const login = u.login || u.name;
   const hl = userRule(login);
   actions.appendChild(btn(hl ? "Stop highlighting" : "Highlight", () => {
@@ -4382,8 +4410,14 @@ function setHidden(u, hide) {
   settings.hidden = settings.hidden.filter((h) => h.id !== u.id);
   if (hide) settings.hidden.push({ id: u.id, name: u.name });
   saveSettings();
-  document.querySelectorAll('.msg[data-user="' + CSS.escape(u.id) + '"]').forEach((n) => n.classList.toggle("ignored", hide));
-  if (active) sysLine(active, (hide ? "Ignoring " : "No longer ignoring ") + u.name + ".");
+  refreshHidden('.msg[data-user="' + CSS.escape(u.id) + '"]');
+  if (active) sysLine(active, (hide ? "Ignoring " : "No longer ignoring ") + u.name + (!hide && isHidden(u.id) ? ", but they stay hidden because they're on your Twitch block list." : "."));
+}
+
+/** Shows or hides messages already on screen after the ignore or block list changed. Muted ones stay hidden. */
+function refreshHidden(selector) {
+  document.querySelectorAll(selector).forEach((n) => n.classList.toggle("ignored", isHidden(n.dataset.user) || !!n.dataset.muted));
+  updateSearchCount();
 }
 
 // ---------- highlights, notifications, sound ----------

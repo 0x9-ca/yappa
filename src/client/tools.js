@@ -496,7 +496,7 @@ window.toolsOnSession = (sid) => {
 // ---------- your Twitch block list ----------
 
 function applyBlocked() {
-  document.querySelectorAll(".msg[data-user]").forEach((n) => n.classList.toggle("ignored", isHidden(n.dataset.user) || !!n.dataset.muted));
+  refreshHidden(".msg[data-user]");
 }
 
 async function loadBlocks() {

@@ -1081,6 +1081,20 @@ check("search from:user filters", vis.join(",") === "card1,u2b" && (await page.t
 await page.fill("#search", "spicy");
 await settle(50);
 check("search by text includes AutoMod items", (await page.textContent("#search-count")) === "1 match");
+const shownIds = () => page.$$eval(".messages:not([hidden]) > li", (ls) => ls.filter((l) => getComputedStyle(l).display !== "none").map((l) => l.dataset.id || l.textContent));
+await page.fill("#search", "translate");
+const byButton = await shownIds();
+await page.fill("#search", "timeout");
+byButton.push(...(await shownIds()));
+check("search ignores the buttons every message carries", byButton.every((x) => /translate|timeout/i.test(x)), JSON.stringify(byButton));
+await page.fill("#search", "omegalul");
+check("search finds an emote by its name", (await shownIds()).join() === "ext1", (await shownIds()).join());
+await page.fill("#search", "from:spam");
+cur().send(chat("999", "u2c", "Spammer", "333", "spam while searching"));
+check("the match count grows with a new match", await happens(() => document.getElementById("search-count").textContent === "3 matches"), await page.textContent("#search-count"));
+await page.evaluate(() => setHidden({ id: "333", name: "Spammer" }, true));
+check("...and doesn't count messages you can't see", await happens(() => document.getElementById("search-count").textContent === "0 matches"), await page.textContent("#search-count"));
+await page.evaluate(() => { setHidden({ id: "333", name: "Spammer" }, false); document.querySelector('li[data-id="u2c"]').remove(); });
 await page.click("#search-close");
 check("closing search restores all", await page.$$eval(".messages:not([hidden]) > li.filtered", (ls) => ls.length) === 0);
 // Highlights + font size
@@ -1969,9 +1983,14 @@ followingMode = "ok";
   await settle(100);
   const c1 = await page.textContent("#search-count");
   check("search offers earlier history while there is more", await page.isVisible("#search-older"), c1);
+  await page.evaluate(() => { active.list.scrollTop = 600; }); // (reading up in the results)
+  await settle(100);
+  const reading = await page.evaluate(() => { const top = active.list.getBoundingClientRect().top; const n = [...active.list.children].find((x) => x.getBoundingClientRect().bottom > top); return { id: n.dataset.id, y: n.getBoundingClientRect().top }; });
   await page.click("#search-older");
   await page.waitForFunction(() => active.list.querySelectorAll(".msg").length === 200, null, { timeout: 5000 });
-  await settle(100);
+  await settle(400);
+  const moved = await page.evaluate((x) => active.list.querySelector('[data-id="' + x.id + '"]').getBoundingClientRect().top - x.y, reading);
+  check("Search earlier keeps your place instead of jumping to the bottom", Math.abs(moved) < 3, String(moved));
   const c2 = await page.textContent("#search-count");
   check("searching earlier history adds matches from the older page", parseInt(c2) > parseInt(c1), c1 + " -> " + c2);
   await page.click("#search-older");

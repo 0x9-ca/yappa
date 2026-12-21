@@ -4,7 +4,7 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev",
+    "dev": "wrangler dev --infer-origin-from-routes=false",
     "deploy": "wrangler deploy",
     "types": "wrangler types",
     "check": "tsc --noEmit",

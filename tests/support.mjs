@@ -13,13 +13,14 @@ export async function loadBundles() {
   await build({
     stdin: {
       contents: [
-        'export { renderPage, PAGE_HEADERS } from "./src/page.ts";',
-        'export { renderMoved } from "./src/moved.ts";',
+        'export { renderPage, renderLogin, PAGE_HEADERS } from "./src/page.ts";',
+        'export { renderMoved, movedHeaders } from "./src/moved.ts";',
         'export * as toolsLib from "./src/tools.ts";',
         'export { relayMaster } from "./src/usher.ts";',
         'export { parseClipsQuery, parseVideosQuery, parseCreateClip, parseDuration, videoThumb, slimClip, slimVideo, clipFailure } from "./src/browse.ts";',
         'export { staticFiles } from "./src/static.ts";',
-        'export { slimPost, parseXId, twimgUrl, mbedfxMediaUrl } from "./src/previews.ts";',
+        'export { slimPost, parseXId, twimgUrl, mbedfxMediaUrl, fetchX } from "./src/previews.ts";',
+        'export { fetchImgur } from "./src/imgur.ts";',
       ].join("\n"),
       resolveDir: root, sourcefile: "entry.ts", loader: "ts",
     },
@@ -28,12 +29,12 @@ export async function loadBundles() {
   });
   // The Worker itself (sign-in, sessions, allowlist), with the Durable Object runtime faked so it runs in Node.
   await build({
-    stdin: { contents: 'export { default } from "./src/index.ts"; export { signSession, isAllowed } from "./src/session.ts";', resolveDir: root, loader: "ts" },
+    stdin: { contents: 'export { default, ColorLoop } from "./src/index.ts"; export { signSession, isAllowed } from "./src/session.ts";', resolveDir: root, loader: "ts" },
     bundle: true, format: "esm", outfile: outDir + "/worker.bundle.mjs", logLevel: "warning",
     loader: { ".css": "text", ".js": "text", ".png": "base64" },
     plugins: [{ name: "fake-cloudflare-workers", setup(b) {
       b.onResolve({ filter: /^cloudflare:workers$/ }, () => ({ path: "cf-workers", namespace: "fake" }));
-      b.onLoad({ filter: /.*/, namespace: "fake" }, () => ({ contents: "export class DurableObject {}", loader: "js" }));
+      b.onLoad({ filter: /.*/, namespace: "fake" }, () => ({ contents: "export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }", loader: "js" }));
     } }],
   });
   const stamp = "?" + Date.now();

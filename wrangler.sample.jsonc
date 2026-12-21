@@ -15,7 +15,7 @@
   "preview_urls": false,
   "vars": {
     // Who may sign in: Twitch logins and/or numeric Twitch user ids, separated by commas or spaces.
-    // An id can't be claimed by someone who later takes over a renamed login. Empty = nobody.
+    // An id can't be claimed by someone who later takes over a renamed login. All-digit entries are always ids. Empty = nobody.
     "ALLOWED_LOGINS": "your_twitch_login",
     // Client ID of your Twitch app (the client secret is a Worker secret, below)
     "TWITCH_CLIENT_ID": "YOUR-TWITCH-CLIENT-ID",

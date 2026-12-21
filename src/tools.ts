@@ -15,12 +15,22 @@ export const TOOL_SCOPES = [
   "moderator:read:suspicious_users",
   "moderator:manage:unban_requests",
   "moderator:read:chatters",
+  "moderator:read:moderators",
+  "moderator:read:vips",
   "user:read:subscriptions",
   "user:read:blocked_users",
   "user:manage:blocked_users",
   "user:manage:whispers",
   "user:read:whispers",
 ] as const;
+
+/** What Twitch asks for to follow a channel's moderator actions (channel.moderate v2): one of each group, all groups. */
+const MOD_LOG_SCOPES = [
+  ...["blocked_terms", "chat_settings", "unban_requests", "banned_users", "chat_messages", "warnings"].map((x) => [`moderator:read:${x}`, `moderator:manage:${x}`]),
+  ["moderator:read:moderators"],
+  ["moderator:read:vips"],
+];
+export const canReadModLog = (scopes: string[] = []): boolean => MOD_LOG_SCOPES.every((group) => group.some((s) => scopes.includes(s)));
 
 const NUM = /^\d{1,20}$/;
 const TOKEN = /^[A-Za-z0-9-]{1,64}$/;
@@ -124,13 +134,23 @@ export function parseSearch(p: URLSearchParams): SearchQuery | string {
   return { q, liveOnly: p.get("live") === "1", after };
 }
 
+/** The part of one of our Twitch errors worth showing: "Warn User failed (400): detail" becomes "detail". */
+export const errorDetail = (message: string): string => message.replace(/^[^:]*? failed \(\d+\)(?:: ?|$)/, "");
+
+const PHONE = /phone/i;
+/** Whether reconnecting could help: not when Twitch's 401 is about something other than the permission. */
+export const needsReconnect = (status: number, detail: string): boolean => status === 401 && !PHONE.test(detail) && !/broadcaster_id/.test(detail);
+
 /** Twitch's refusal of a moderator tool, in words someone can act on. */
 export function toolFailure(what: string, status: number, detail: string): string {
-  if (status === 401) return "Twitch rejected the permission. Reconnect Twitch and try again.";
+  if (status === 401 && PHONE.test(detail)) return `Twitch needs a verified phone number on your account to ${what}. You can add one in your Twitch settings.`;
+  if (status === 401 && !needsReconnect(status, detail)) return `Twitch won't let you ${what} here: ${detail}`;
+  if (status === 401) return `Twitch rejected the permission${detail ? " (" + detail.replace(/\.$/, "") + ")" : ""}. Reconnect Twitch and try again.`;
   if (status === 403) return `Twitch won't let you ${what} here${detail ? ": " + detail : ". You may not be a moderator of this channel, or lack the permission."}`;
   if (status === 404) return "Twitch couldn't find that.";
-  if (status === 409) return `That ${what} conflicts with something already set${detail ? " (" + detail + ")" : ""}.`;
+  if (status === 409) return `Couldn't ${what}: it conflicts with something already set or another change in progress${detail ? " (" + detail + ")" : ""}.`;
   if (status === 429) return "Twitch is rate limiting this. Wait a moment and try again.";
+  if (status === 504 && detail.startsWith("Twitch didn't answer")) return detail;
   return `Couldn't ${what}${detail ? " (" + detail + ")" : "."}`;
 }
 

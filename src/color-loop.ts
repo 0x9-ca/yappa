@@ -44,12 +44,15 @@ import {
   validateToken,
 } from "./twitch";
 import { clipFailure } from "./browse";
-import { slimBan, slimTerm, slimUnban, toolFailure } from "./tools";
+import { canReadModLog, errorDetail, needsReconnect, slimBan, slimTerm, slimUnban, toolFailure } from "./tools";
 import type { Ban, SubStatus, Term, UnbanRequest } from "./tools";
 import type { SyncBlob } from "./sync";
 
 // Twitch requires apps to re-validate held tokens at least hourly.
 const VALIDATE_EVERY_MS = 55 * 60_000;
+const VALIDATE_RETRY_MS = 60_000;
+/** Why the object restarts itself; the Worker recognizes it and asks the page to try again. */
+export const RESTART_REASON = "A newer Worker version is deployed";
 const CHAT_EVENTS = [
   "channel.chat.message",
   "channel.chat.notification",
@@ -103,6 +106,8 @@ const PROFILE_TTL_MS = 24 * 3600_000;
 const MAX_CLIP_HISTORY = 500;
 
 interface Following {
+  /** The list of channels is longer than what was fetched. */
+  more: boolean;
   channels: { id: string; login: string; name: string }[];
   live: { id: string; login: string; name: string; title: string; game: string; viewers: number; startedAt: string }[];
 }
@@ -120,11 +125,17 @@ export class ColorLoop extends DurableObject<Env> {
   /** Twitch emote lists per channel, kept briefly (and shared by concurrent requests): the list is paged and slow. */
   private emoteCache = new Map<string, { at: number; value: Awaited<ReturnType<ColorLoop["loadEmotes"]>> }>();
   private emotePending = new Map<string, Promise<Awaited<ReturnType<ColorLoop["loadEmotes"]>>>>();
-  private followingPending: Promise<unknown> | undefined;
+  private followingPending: Promise<Following> | undefined;
   private moderatedPending: Promise<string[]> | undefined;
   private moderated: { at: number; ids: Set<string> } | undefined;
   /** The refresh in progress, shared so concurrent requests don't spend the refresh token twice. */
   private refreshing: Promise<Tokens> | undefined;
+  /** The hourly check in progress, shared by the requests using that same token. */
+  private validating: { accessToken: string; run: Promise<Tokens> } | undefined;
+  /** After a check Twitch couldn't answer: when to try again. */
+  private validateAfter = 0;
+  /** Color changes run one after another, without the message that caused them waiting. */
+  private colorQueue: Promise<void> = Promise.resolve();
   /** Recent message ids that already advanced the color (from any device running the app). */
   private colored = new Set<string>();
   /** Followed channels, briefly cached: the list is fetched whenever the channel box is focused. */
@@ -144,7 +155,10 @@ export class ColorLoop extends DurableObject<Env> {
    */
   async syncVersion(callerTimestamp: string): Promise<void> {
     if (Date.parse(callerTimestamp) > Date.parse(this.env.CF_VERSION_METADATA.timestamp)) {
-      this.ctx.abort("A newer Worker version is deployed");
+      // A refresh under way may have spent the refresh token already: get the new one onto the disk first.
+      await Promise.race([this.refreshing?.catch(() => {}), new Promise((r) => setTimeout(r, 3000))]);
+      await this.ctx.storage.sync();
+      this.ctx.abort(RESTART_REASON);
     }
   }
 
@@ -155,8 +169,11 @@ export class ColorLoop extends DurableObject<Env> {
   }
 
   async status(): Promise<Status> {
-    const [tokens, cycle] = await Promise.all([this.getTokens(), this.getCycle()]);
-    const profile = tokens ? await this.getProfile(tokens) : null;
+    await this.colorQueue; // the page asks right after sending, to show the new color
+    const [before, cycle] = await Promise.all([this.getTokens(), this.getCycle()]);
+    const profile = before ? await this.getProfile(before) : null;
+    // Looking up the profile can find out that the grant is gone (or renew it).
+    const tokens = before && (await this.getTokens());
     return {
       twitch: tokens
         ? {
@@ -191,6 +208,7 @@ export class ColorLoop extends DurableObject<Env> {
   async storeTokens(tok: { access_token: string; refresh_token: string; expires_in: number }, info: { user_id: string; login: string; scopes: string[] }): Promise<void> {
     this.moderated = undefined;
     this.following = undefined;
+    this.followingPending = undefined;
     await this.ctx.storage.put<Tokens>("tokens", {
       accessToken: tok.access_token,
       refreshToken: tok.refresh_token,
@@ -204,17 +222,19 @@ export class ColorLoop extends DurableObject<Env> {
 
   /**
    * Subscribes the browser's EventSub WebSocket session to a channel's chat events.
-   * isMod is null when we lack the scope to find out.
+   * isMod is null when we lack the scope to find out, or (modUnknown) when Twitch couldn't say just
+   * now: the page asks again later with modOnly, which adds only the moderator feeds.
    */
   async chatSubscribe(
     channel: string,
     sessionId: string,
-    opts: { modLog?: boolean } = {},
+    opts: { modLog?: boolean; modOnly?: boolean } = {},
   ): Promise<
     | {
         ok: true;
         broadcaster: { id: string; login: string; name: string };
         isMod: boolean | null;
+        modUnknown?: true;
         subscriptionIds: string[];
         automod: boolean;
         settings: unknown;
@@ -235,10 +255,10 @@ export class ColorLoop extends DurableObject<Env> {
 
         // Everything is requested at once; the moderator-only extras start as soon as we know the
         // account moderates here (usually instantly, from the cached list), not after the rest.
-        const chatP = Promise.allSettled(CHAT_EVENTS.map((type) => make(type, condition)));
+        const chatP = Promise.allSettled((opts.modOnly ? [] : CHAT_EVENTS).map((type) => make(type, condition)));
         // Outgoing raids from this channel (no special permission needed); best effort.
-        const raidP = make("channel.raid", { from_broadcaster_user_id: user.id }).then((id) => [id], () => [] as string[]);
-        const settingsP = getChatSettings(this.env, t.accessToken, user.id).catch(() => null);
+        const raidP = opts.modOnly ? [] : make("channel.raid", { from_broadcaster_user_id: user.id }).then((id) => [id], () => [] as string[]);
+        const settingsP = opts.modOnly ? null : getChatSettings(this.env, t.accessToken, user.id).catch(() => null);
         const feeds = { suspicious: false, unbans: false, modLog: false };
         let automod = false;
         const modP = isModP.then(async (isMod) => {
@@ -247,9 +267,10 @@ export class ColorLoop extends DurableObject<Env> {
           const best = async (type: string, version: string): Promise<string | null> => {
             try { const id = await make(type, modCondition, version); ids.push(id); return id; } catch { return null; }
           };
-          const feed = async (key: keyof typeof feeds, type: string, scopes: string[]) => {
-            if (scopes.some((sc) => t.scopes?.includes(sc))) feeds[key] = (await best(type, key === "modLog" ? "2" : "1")) !== null;
+          const feed = async (key: keyof typeof feeds, type: string, allowed: boolean) => {
+            if (allowed) feeds[key] = (await best(type, key === "modLog" ? "2" : "1")) !== null;
           };
+          const has = (scope: string) => !!t.scopes?.includes(scope);
           await Promise.all([
             // AutoMod queue (an old token may lack the scope)
             (async () => {
@@ -257,15 +278,15 @@ export class ColorLoop extends DurableObject<Env> {
               const results = await Promise.all(AUTOMOD_EVENTS.map((type) => best(type, "2")));
               automod = results.every((r) => r !== null);
             })(),
-            feed("suspicious", "channel.suspicious_user.message", ["moderator:read:suspicious_users", "moderator:manage:suspicious_users"]),
-            feed("unbans", "channel.unban_request.create", ["moderator:manage:unban_requests"]),
-            ...(opts.modLog ? [feed("modLog", "channel.moderate", ["moderator:manage:banned_users", "moderator:manage:chat_messages", "moderator:manage:chat_settings"])] : []),
+            feed("suspicious", "channel.suspicious_user.message", has("moderator:read:suspicious_users") || has("moderator:manage:suspicious_users")),
+            feed("unbans", "channel.unban_request.create", has("moderator:manage:unban_requests")),
+            ...(opts.modLog ? [feed("modLog", "channel.moderate", canReadModLog(t.scopes))] : []),
           ]);
           return ids;
         });
 
         const [created, raidIds, isMod, settings, modIds] = await Promise.all([chatP, raidP, isModP, settingsP, modP]);
-        const subscriptionIds = [...created.flatMap((r) => (r.status === "fulfilled" ? [r.value] : [])), ...raidIds, ...modIds];
+        const subscriptionIds = [...created.flatMap((r) => (r.status === "fulfilled" ? [r.value] : [])), ...raidIds, ...modIds].filter(Boolean);
         const failed = created.find((r) => r.status === "rejected");
         if (failed) {
           // Don't leave half a channel subscribed (they count against the session's limit).
@@ -275,7 +296,8 @@ export class ColorLoop extends DurableObject<Env> {
         return {
           ok: true as const,
           broadcaster: { id: user.id, login: user.login, name: user.display_name },
-          isMod,
+          isMod: isMod ?? null,
+          ...(isMod === undefined ? { modUnknown: true as const } : {}),
           subscriptionIds,
           automod,
           settings,
@@ -305,13 +327,14 @@ export class ColorLoop extends DurableObject<Env> {
     if (!tokens?.scopes?.includes("user:read:whispers")) return { ok: false };
     try {
       const id = await this.withToken((t) => createWebSocketSubscription(this.env, t.accessToken, "user.whisper.message", { user_id: t.userId }, sessionId));
-      return { ok: true, id };
+      return { ok: true, id: id || undefined };
     } catch {
       return { ok: false };
     }
   }
 
-  private async isModerator(t: Tokens, broadcasterId: string): Promise<boolean | null> {
+  /** null: we lack the scope to find out. undefined: Twitch couldn't say (and we've no earlier list to go by). */
+  private async isModerator(t: Tokens, broadcasterId: string): Promise<boolean | null | undefined> {
     if (broadcasterId === t.userId) return true;
     if (!t.scopes?.includes("user:read:moderated_channels")) return null;
     if (!this.moderated || Date.now() - this.moderated.at > 5 * 60_000) {
@@ -320,11 +343,11 @@ export class ColorLoop extends DurableObject<Env> {
         this.moderatedPending ??= getModeratedChannelIds(this.env, t.accessToken, t.userId).finally(() => { this.moderatedPending = undefined; });
         const ids = await this.moderatedPending;
         this.moderated = { at: Date.now(), ids: new Set(ids) };
-      } catch {
-        return null;
+      } catch (err) {
+        console.error("moderated channels lookup failed", (err as Error).message);
       }
     }
-    return this.moderated.ids.has(broadcasterId);
+    return this.moderated?.ids.has(broadcasterId);
   }
 
   async chatUnsubscribe(ids: string[]): Promise<void> {
@@ -383,7 +406,7 @@ export class ColorLoop extends DurableObject<Env> {
       );
       if (!res.is_sent) return { ok: false, error: res.drop_reason?.message ?? "Message was not sent." };
       // Pick the next color now, so Twitch has applied it well before the next message.
-      if (this.markColored(res.message_id) && (await this.getCycle()).enabled) await this.changeColor();
+      if (this.markColored(res.message_id)) this.ctx.waitUntil(this.queueColor());
       return { ok: true, messageId: res.message_id };
     } catch (err) {
       return { ok: false, error: (err as Error).message };
@@ -396,8 +419,9 @@ export class ColorLoop extends DurableObject<Env> {
     if (hit && Date.now() - hit.at < 5 * 60_000) return hit.value;
     let pending = this.emotePending.get(broadcasterId);
     if (!pending) {
-      pending = this.loadEmotes(broadcasterId).then((value) => {
-        if (value.ok) {
+      let complete = true;
+      pending = this.loadEmotes(broadcasterId, () => { complete = false; }).then((value) => {
+        if (value.ok && complete) {
           if (this.emoteCache.size > 30) this.emoteCache.clear();
           this.emoteCache.set(broadcasterId, { at: Date.now(), value });
         }
@@ -408,8 +432,10 @@ export class ColorLoop extends DurableObject<Env> {
     return pending;
   }
 
+  /** `incomplete` is called when the list is usable but some owners' names couldn't be looked up. */
   private async loadEmotes(
     broadcasterId: string,
+    incomplete: () => void,
   ): Promise<{ ok: true; emotes: { id: string; name: string; group: string; animated: boolean; owner?: string }[] } | { ok: false; error: string; needsScope?: boolean }> {
     const tokens = await this.getTokens();
     if (!tokens?.scopes?.includes("user:read:emotes")) return { ok: false, error: "Missing user:read:emotes", needsScope: true };
@@ -433,7 +459,7 @@ export class ColorLoop extends DurableObject<Env> {
       // Other channels' emotes are listed per channel, so look up whose they are (names rarely change: remembered).
       const unknown = [...new Set(emotes.map((e) => e.owner).filter((o): o is string => !!o && !this.ownerNames.has(o)))];
       if (unknown.length) {
-        const names = await this.withToken((t) => getDisplayNames(this.env, t.accessToken, unknown)).catch(() => new Map<string, string>());
+        const names = await this.withToken((t) => getDisplayNames(this.env, t.accessToken, unknown)).catch(() => { incomplete(); return new Map<string, string>(); });
         for (const [id, name] of names) this.ownerNames.set(id, name);
       }
       return { ok: true, emotes: emotes.map((e) => (e.owner ? { ...e, owner: this.ownerNames.get(e.owner) ?? "" } : e)) };
@@ -488,7 +514,8 @@ export class ColorLoop extends DurableObject<Env> {
    * Every open copy of the app reports the same message, so each id only counts once.
    */
   async cycleBump(messageId?: string): Promise<Cycle> {
-    if ((!messageId || this.markColored(messageId)) && (await this.getCycle()).enabled) await this.changeColor();
+    if (!messageId || this.markColored(messageId)) this.queueColor();
+    await this.colorQueue; // (the change for a message sent from here may still be on its way)
     return this.getCycle();
   }
 
@@ -518,8 +545,7 @@ export class ColorLoop extends DurableObject<Env> {
       return { ok: true, id: r.id, editUrl: r.edit_url };
     } catch (err) {
       if (err instanceof TwitchError) {
-        // The message is "Create Clip failed (404): detail"; keep only the detail.
-        return { ok: false, error: clipFailure(err.status, err.message.replace(/^[^:]*(?:\(\d+\))?:?\s*/, "")) };
+        return { ok: false, error: clipFailure(err.status, errorDetail(err.message)) };
       }
       return { ok: false, error: (err as Error).message };
     }
@@ -541,7 +567,8 @@ export class ColorLoop extends DurableObject<Env> {
       return { ok: true, ...(await this.withToken(fn)) };
     } catch (err) {
       if (err instanceof TwitchError) {
-        return { ok: false, error: toolFailure(what, err.status, err.message.replace(/^[^:]*(?:\(\d+\))?:?\s*/, "")), needsScope: err.status === 401 || undefined };
+        const detail = errorDetail(err.message);
+        return { ok: false, error: toolFailure(what, err.status, detail), needsScope: needsReconnect(err.status, detail) || undefined };
       }
       return { ok: false, error: (err as Error).message };
     }
@@ -570,7 +597,10 @@ export class ColorLoop extends DurableObject<Env> {
     });
   }
 
-  bannedUsers(broadcasterId: string, after?: string) {
+  async bannedUsers(broadcasterId: string, after?: string) {
+    // Twitch answers a moderator's request with a 401, which would look like a permission problem.
+    const tokens = await this.getTokens();
+    if (tokens && tokens.userId !== broadcasterId) return { ok: false as const, error: "Twitch only shows this list to the channel's owner." };
     return this.tool("load the banned users", "moderator:manage:banned_users", async (t): Promise<{ bans: Ban[]; cursor: string | null }> => {
       const page = await getBannedUsers(this.env, t.accessToken, broadcasterId, after);
       return { bans: page.data.map(slimBan), cursor: page.cursor };
@@ -578,9 +608,10 @@ export class ColorLoop extends DurableObject<Env> {
   }
 
   blockedTerms(broadcasterId: string) {
-    return this.tool("load the blocked terms", "moderator:manage:blocked_terms", async (t): Promise<{ terms: Term[] }> => ({
-      terms: (await getBlockedTerms(this.env, t.accessToken, broadcasterId, t.userId)).map(slimTerm),
-    }));
+    return this.tool("load the blocked terms", "moderator:manage:blocked_terms", async (t): Promise<{ terms: Term[]; more: boolean }> => {
+      const { items, more } = await getBlockedTerms(this.env, t.accessToken, broadcasterId, t.userId);
+      return { terms: items.map(slimTerm), more };
+    });
   }
 
   addTerm(broadcasterId: string, text: string) {
@@ -616,9 +647,10 @@ export class ColorLoop extends DurableObject<Env> {
   }
 
   unbanRequests(broadcasterId: string) {
-    return this.tool("load unban requests", "moderator:manage:unban_requests", async (t): Promise<{ requests: UnbanRequest[] }> => ({
-      requests: (await getUnbanRequests(this.env, t.accessToken, broadcasterId, t.userId)).map(slimUnban),
-    }));
+    return this.tool("load unban requests", "moderator:manage:unban_requests", async (t): Promise<{ requests: UnbanRequest[]; more: boolean }> => {
+      const { items, more } = await getUnbanRequests(this.env, t.accessToken, broadcasterId, t.userId);
+      return { requests: items.map(slimUnban), more };
+    });
   }
 
   resolveUnban(broadcasterId: string, id: string, status: "approved" | "denied", text?: string) {
@@ -641,9 +673,10 @@ export class ColorLoop extends DurableObject<Env> {
   }
 
   blockedUsers() {
-    return this.tool("load your block list", "user:read:blocked_users", async (t): Promise<{ users: { id: string; login: string; name: string }[] }> => ({
-      users: (await getBlockedUsers(this.env, t.accessToken, t.userId)).map((u) => ({ id: u.user_id, login: u.user_login, name: u.display_name })),
-    }));
+    return this.tool("load your block list", "user:read:blocked_users", async (t): Promise<{ users: { id: string; login: string; name: string }[]; more: boolean }> => {
+      const { items, more } = await getBlockedUsers(this.env, t.accessToken, t.userId);
+      return { users: items.map((u) => ({ id: u.user_id, login: u.user_login, name: u.display_name })), more };
+    });
   }
 
   block(userId: string, block: boolean) {
@@ -678,28 +711,39 @@ export class ColorLoop extends DurableObject<Env> {
     const tokens = await this.getTokens();
     if (!tokens?.scopes?.includes("user:read:follows")) return { ok: false, error: "Missing user:read:follows", needsScope: true };
     if (!fresh && this.following && Date.now() - this.following.at < 2 * 60_000) return { ok: true, ...this.following.data };
+    const askedAt = Date.now();
     try {
       // Concurrent callers (the channel box, the heart button, the go-live poll) share one fetch of the whole list.
       if (!this.followingPending || fresh) {
-        const run = this.withToken(async (t) => {
+        const run: Promise<Following> = this.withToken(async (t) => {
           const [channels, live] = await Promise.all([
             getFollowedChannels(this.env, t.accessToken, t.userId),
             getFollowedStreams(this.env, t.accessToken, t.userId),
           ]);
           return {
-            channels: channels.map((c) => ({ id: c.broadcaster_id, login: c.broadcaster_login, name: c.broadcaster_name })),
-            live: live.map((s) => ({
+            more: channels.more,
+            channels: channels.items.map((c) => ({ id: c.broadcaster_id, login: c.broadcaster_login, name: c.broadcaster_name })),
+            live: live.items.map((s) => ({
               id: s.user_id, login: s.user_login, name: s.user_name, title: s.title, game: s.game_name,
               viewers: s.viewer_count, startedAt: s.started_at,
             })),
           };
         });
         this.followingPending = run;
-        run.then(() => { if (this.followingPending === run) this.followingPending = undefined; }, () => { if (this.followingPending === run) this.followingPending = undefined; });
+        // Only the newest fetch counts: an older one finishing late must not bring back an old list.
+        run.then((data) => {
+          if (this.followingPending !== run) return;
+          this.following = { at: Date.now(), data };
+          this.followingPending = undefined;
+        }, () => { if (this.followingPending === run) this.followingPending = undefined; });
       }
-      const data = (await this.followingPending) as Following;
-      this.following = { at: Date.now(), data };
-      return { ok: true, ...data };
+      // If a fresh fetch takes over while we wait, answer with that one.
+      let run: Promise<Following>, data: Following;
+      do {
+        run = this.followingPending!;
+        data = await run;
+      } while (this.followingPending && this.followingPending !== run);
+      return { ok: true, ...(this.following && this.following.at >= askedAt ? this.following.data : data) };
     } catch (err) {
       return { ok: false, error: (err as Error).message };
     }
@@ -721,6 +765,7 @@ export class ColorLoop extends DurableObject<Env> {
   async disconnectTwitch(): Promise<void> {
     await this.ctx.storage.delete("profile");
     this.following = undefined;
+    this.followingPending = undefined;
     this.moderated = undefined;
     await this.setCycle(false);
     const tokens = await this.getTokens();
@@ -732,8 +777,16 @@ export class ColorLoop extends DurableObject<Env> {
   async setCycle(enabled: boolean): Promise<Cycle> {
     const cycle = { ...(await this.getCycle()), enabled, lastError: undefined };
     await this.ctx.storage.put("cycle", cycle);
-    if (enabled) await this.changeColor();
+    if (enabled) await this.queueColor();
     return this.getCycle();
+  }
+
+  /** The next color, if cycling is (still) on when its turn comes. Never fails. */
+  private queueColor(): Promise<void> {
+    this.colorQueue = this.colorQueue.then(async () => {
+      if ((await this.getCycle()).enabled) await this.changeColor();
+    }).catch((err) => console.error("color change failed", (err as Error).message));
+    return this.colorQueue;
   }
 
   private async changeColor(): Promise<void> {
@@ -771,15 +824,8 @@ export class ColorLoop extends DurableObject<Env> {
 
     if (tokens.expiresAt - Date.now() < 60_000) {
       tokens = await this.refresh(tokens);
-    } else if (Date.now() - tokens.validatedAt > VALIDATE_EVERY_MS) {
-      try {
-        await validateToken(tokens.accessToken);
-        tokens = { ...tokens, validatedAt: Date.now() };
-        await this.ctx.storage.put("tokens", tokens);
-      } catch (err) {
-        if (!(err instanceof TwitchError && err.status === 401)) throw err;
-        tokens = await this.refresh(tokens);
-      }
+    } else if (Date.now() - tokens.validatedAt > VALIDATE_EVERY_MS && Date.now() >= this.validateAfter) {
+      tokens = await this.validate(tokens);
     }
 
     try {
@@ -788,6 +834,45 @@ export class ColorLoop extends DurableObject<Env> {
       if (!(err instanceof TwitchError && err.status === 401)) throw err;
       return fn(await this.refresh(tokens));
     }
+  }
+
+  /** The hourly check. Single-flight per token, so a new sign-in never gets an older token's result. */
+  private validate(tokens: Tokens): Promise<Tokens> {
+    if (this.validating?.accessToken !== tokens.accessToken) {
+      const run = this.doValidate(tokens).finally(() => {
+        if (this.validating?.run === run) this.validating = undefined;
+      });
+      this.validating = { accessToken: tokens.accessToken, run };
+    }
+    return this.validating.run;
+  }
+
+  private async doValidate(tokens: Tokens): Promise<Tokens> {
+    let info;
+    try {
+      info = await validateToken(tokens.accessToken);
+    } catch (err) {
+      if (err instanceof TwitchError && err.status === 401) return this.refresh(tokens);
+      // Twitch couldn't answer: that says nothing about the token, so carry on with it and check again soon.
+      this.validateAfter = Date.now() + VALIDATE_RETRY_MS;
+      return tokens;
+    }
+    // The login changes when the account is renamed.
+    const known = info.user_id === tokens.userId ? { login: info.login || tokens.login, scopes: info.scopes ?? tokens.scopes } : {};
+    return this.replaceTokens("accessToken", tokens, { ...known, validatedAt: Date.now() });
+  }
+
+  /**
+   * Stores the outcome of a request to Twitch that started from `from`, unless the tokens were replaced
+   * (a sign-in, a refresh) or removed (logging out) meanwhile: those win.
+   */
+  private async replaceTokens(key: "accessToken" | "refreshToken", from: Tokens, changes: Partial<Tokens>): Promise<Tokens> {
+    const stored = await this.getTokens();
+    if (!stored) throw new TwitchError(401, "Twitch account not connected");
+    if (stored[key] !== from[key]) return stored;
+    const next = { ...stored, ...changes };
+    await this.ctx.storage.put("tokens", next);
+    return next;
   }
 
   /** Single-flight: requests that need a refresh at the same time share one. */
@@ -801,8 +886,9 @@ export class ColorLoop extends DurableObject<Env> {
   private async doRefresh(tokens: Tokens): Promise<Tokens> {
     // Another request may already have refreshed since `tokens` was read.
     const stored = await this.getTokens();
-    if (stored && stored.accessToken !== tokens.accessToken && stored.expiresAt - Date.now() > 60_000) return stored;
-    tokens = stored ?? tokens;
+    if (!stored) throw new TwitchError(401, "Twitch account not connected"); // logged out meanwhile
+    if (stored.accessToken !== tokens.accessToken && stored.expiresAt - Date.now() > 60_000) return stored;
+    tokens = stored;
     let tok;
     try {
       tok = await refreshToken(this.env, tokens.refreshToken);
@@ -814,14 +900,16 @@ export class ColorLoop extends DurableObject<Env> {
       }
       throw err;
     }
-    const next: Tokens = {
-      ...tokens,
-      accessToken: tok.access_token,
-      refreshToken: tok.refresh_token,
-      expiresAt: Date.now() + tok.expires_in * 1000,
-      validatedAt: Date.now(),
-    };
-    await this.ctx.storage.put("tokens", next);
-    return next;
+    try {
+      return await this.replaceTokens("refreshToken", tokens, {
+        accessToken: tok.access_token,
+        refreshToken: tok.refresh_token,
+        expiresAt: Date.now() + tok.expires_in * 1000,
+        validatedAt: Date.now(),
+      });
+    } catch (err) {
+      await revokeToken(this.env, tok.access_token).catch(() => {}); // logged out meanwhile: leave no grant behind
+      throw err;
+    }
   }
 }

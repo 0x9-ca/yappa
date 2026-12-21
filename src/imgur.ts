@@ -51,6 +51,9 @@ export function slimImgur(id: string, body: unknown): ImgurCard | null {
 const TTL_OK = 15 * 60_000;
 const TTL_FAIL = 2 * 60_000;
 const cache = new Map<string, { at: number; value: ImgurAnswer }>();
+/** After Imgur says "too many requests", nothing is asked of it for a little while. */
+const PAUSE = 30_000;
+let pausedUntil = 0;
 export type ImgurAnswer = { ok: true; card: ImgurCard } | { ok: false; error: string; status: number };
 
 const get = (path: string) =>
@@ -59,10 +62,16 @@ const get = (path: string) =>
 export async function fetchImgur(id: string, now = Date.now()): Promise<ImgurAnswer> {
   const hit = cache.get(id);
   if (hit && now - hit.at < (hit.value.ok ? TTL_OK : TTL_FAIL)) return hit.value;
+  const busy: ImgurAnswer = { ok: false, error: "Imgur is limiting requests. Try again in a minute.", status: 502 };
+  if (now < pausedUntil) return busy;
   let value: ImgurAnswer;
   try {
     let res = await get(`/album/${id}`);
     if (res.status === 404) res = await get(`/image/${id}`); // a gallery link can be a single picture
+    if (res.status === 429) {
+      pausedUntil = now + PAUSE; // says nothing about this album, so it isn't remembered for it
+      return busy;
+    }
     if (res.status === 404) value = { ok: false, error: "That album isn't available.", status: 404 };
     else if (!res.ok) value = { ok: false, error: `Imgur answered ${res.status}.`, status: 502 };
     else {
@@ -78,4 +87,4 @@ export async function fetchImgur(id: string, now = Date.now()): Promise<ImgurAns
 }
 
 /** For tests: forget remembered answers. */
-export const clearImgurCache = () => cache.clear();
+export const clearImgurCache = () => { cache.clear(); pausedUntil = 0; };

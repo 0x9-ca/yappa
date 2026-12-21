@@ -2,7 +2,8 @@ import { PAGE_SIZE, slimClip, slimVideo } from "./browse";
 import type { ClipsQuery, VideosQuery } from "./browse";
 import { slimCategory, slimChannel, slimChannelDetails, slimSegment, slimStreamRow } from "./tools";
 import type { SearchQuery } from "./tools";
-import { TwitchError, getChannelInfo, getProfileByLogin, getUserById, getSchedule, getTopStreams, searchCategories, searchChannels, getBadges, getCheermotes, getClip, getClipsByIds, getClipsPage, getGameName, getGameNames, getStreamsByIds, getVideosPage } from "./twitch";
+import type { Clip } from "./twitch";
+import { TwitchError, getChannelInfo, getProfileByLogin, getUserById, getSchedule, getTopStreams, searchCategories, searchChannels, getBadges, getCheermotes, getClip, getClipsByIds, getClipsPage, getGameName, getGameNames, getStreamsByIds, getVideosPage, twitchFetch } from "./twitch";
 
 /**
  * Public Twitch lookups (live status, clips, badges, cheermotes) don't need the user's own
@@ -14,18 +15,20 @@ import { TwitchError, getChannelInfo, getProfileByLogin, getUserById, getSchedul
 const CACHE_PATH = "/__internal/twitch-app-token";
 let memo: { token: string; expiresAt: number } | undefined;
 
-async function appToken(env: Env, origin: string, force = false): Promise<string> {
+/** `rejected`: a token Twitch just refused. Another request may already have replaced it, so only that very one is passed over. */
+async function appToken(env: Env, origin: string, rejected?: string): Promise<string> {
   const key = origin + CACHE_PATH;
-  if (!force && memo && memo.expiresAt - Date.now() > 60_000) return memo.token;
+  const usable = (m: typeof memo) => !!m && m.token !== rejected && m.expiresAt - Date.now() > 60_000;
+  if (memo && usable(memo)) return memo.token;
   const cache = caches.default;
-  if (!force) {
-    const hit = await cache.match(key);
-    if (hit) {
-      memo = await hit.json();
-      if (memo && memo.expiresAt - Date.now() > 60_000) return memo.token;
-    }
+  const hit = (await (await cache.match(key))?.json()) as typeof memo;
+  if (hit && usable(hit)) {
+    memo = hit;
+    return hit.token;
   }
-  const res = await fetch("https://id.twitch.tv/oauth2/token", {
+  // (Requests that find no token at the same moment each get one: Twitch allows that, and sharing a
+  // pending promise between requests isn't safe in a Worker.)
+  const res = await twitchFetch("https://id.twitch.tv/oauth2/token", {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({
@@ -45,24 +48,39 @@ async function appToken(env: Env, origin: string, force = false): Promise<string
 
 /** Runs fn with the app token, minting a new one once if Twitch rejects it. */
 async function withAppToken<T>(env: Env, origin: string, fn: (token: string) => Promise<T>): Promise<T> {
+  const token = await appToken(env, origin);
   try {
-    return await fn(await appToken(env, origin));
+    return await fn(token);
   } catch (err) {
     if (!(err instanceof TwitchError && err.status === 401)) throw err;
-    return fn(await appToken(env, origin, true));
+    return fn(await appToken(env, origin, token));
+  }
+}
+
+/** What went wrong with a lookup, in words, and the HTTP status to answer with. `restart`: a list's page cursor is no longer good. */
+export class LookupFailure {
+  readonly error: string;
+  readonly status: number;
+  readonly restart: boolean;
+  constructor(twitchStatus?: number) {
+    this.restart = twitchStatus === 400;
+    this.status = twitchStatus === 429 ? 429 : 502;
+    this.error = twitchStatus === 429 ? "Twitch is rate limiting this. Wait a moment and try again."
+      : twitchStatus === 400 ? "Twitch didn't accept that request. Try loading the list again."
+      : "Couldn't reach Twitch.";
   }
 }
 
 /**
- * These return null when Twitch can't be reached, which callers must not confuse with a real
- * empty answer: "no live streams" would mark every channel offline and pause the video.
+ * These return a LookupFailure when Twitch can't be reached or refuses, which callers must not confuse
+ * with a real empty answer: "no live streams" would mark every channel offline and pause the video.
  */
-async function lookup<T>(env: Env, origin: string, fn: (token: string) => Promise<T>): Promise<T | null> {
+async function lookup<T>(env: Env, origin: string, fn: (token: string) => Promise<T>): Promise<T | LookupFailure> {
   try {
     return await withAppToken(env, origin, fn);
   } catch (err) {
     console.error("app-token lookup failed", (err as Error).message);
-    return null;
+    return new LookupFailure(err instanceof TwitchError ? err.status : undefined);
   }
 }
 
@@ -93,37 +111,41 @@ export async function clip(env: Env, origin: string, id: string): Promise<{ ok: 
 
 const gameNames = new Map<string, string>(); // category names rarely change; remembered per isolate
 
-/** A page of a channel's clips with category names filled in, or null if Twitch can't be reached. */
+/** Clips as the page needs them, with their category names. */
+async function withCategories(env: Env, token: string, clips: Clip[]) {
+  const names = new Map(clips.map((c) => [c.game_id, gameNames.get(c.game_id)]));
+  const missing = [...names].filter(([id, name]) => id && !name).map(([id]) => id);
+  for (const [id, name] of await getGameNames(env, token, missing).catch(() => new Map<string, string>())) {
+    names.set(id, name);
+    if (gameNames.size >= 2000) gameNames.clear(); // (this page's names are kept apart)
+    gameNames.set(id, name);
+  }
+  return clips.map((c) => slimClip(c, names.get(c.game_id) ?? null));
+}
+
+/** A page of a channel's clips with category names filled in, or a LookupFailure. */
 export const clipsPage = (env: Env, origin: string, q: ClipsQuery) =>
   lookup(env, origin, async (t) => {
     const page = await getClipsPage(env, t, q.broadcasterId, { startedAt: q.startedAt, endedAt: q.endedAt, after: q.after, first: PAGE_SIZE });
-    const missing = [...new Set(page.clips.map((c) => c.game_id).filter((id) => id && !gameNames.has(id)))];
-    for (const [id, name] of await getGameNames(env, t, missing).catch(() => new Map<string, string>())) gameNames.set(id, name);
-    if (gameNames.size > 2000) gameNames.clear();
-    return { ok: true as const, clips: page.clips.map((c) => slimClip(c, gameNames.get(c.game_id) ?? null)), cursor: page.cursor };
+    return { ok: true as const, clips: await withCategories(env, t, page.clips), cursor: page.cursor };
   });
 
-/** A page of a channel's past broadcasts, highlights or uploads, or null if Twitch can't be reached. */
+/** A page of a channel's past broadcasts, highlights or uploads, or a LookupFailure. */
 export const videosPage = (env: Env, origin: string, q: VideosQuery) =>
   lookup(env, origin, async (t) => {
     const page = await getVideosPage(env, t, q.userId, { type: q.type, sort: q.sort, after: q.after, first: PAGE_SIZE });
     return { ok: true as const, videos: page.videos.map(slimVideo), cursor: page.cursor };
   });
 
-/** Details for specific clips, in the order of `ids` (deleted ones drop out), or null if Twitch can't be reached. */
+/** Details for specific clips, in the order of `ids` (deleted ones drop out), or a LookupFailure. */
 export const clipsByIds = (env: Env, origin: string, ids: string[]) =>
   lookup(env, origin, async (t) => {
     const found = await getClipsByIds(env, t, ids);
-    const missing = [...new Set(found.map((c) => c.game_id).filter((id) => id && !gameNames.has(id)))];
-    for (const [id, name] of await getGameNames(env, t, missing).catch(() => new Map<string, string>())) gameNames.set(id, name);
     const byId = new Map(found.map((c) => [c.id, c]));
-    return ids.flatMap((id) => {
-      const c = byId.get(id);
-      return c ? [slimClip(c, gameNames.get(c.game_id) ?? null)] : [];
-    });
+    return withCategories(env, t, ids.flatMap((id) => byId.get(id) ?? []));
   });
 
-/** Channel search (live ones first), or null if Twitch can't be reached. */
+/** Channel search (live ones first), or a LookupFailure. */
 export const searchChannelsFor = (env: Env, origin: string, q: SearchQuery) =>
   lookup(env, origin, async (t) => {
     const r = await searchChannels(env, t, q.q, q.liveOnly, q.after);
@@ -150,7 +172,7 @@ export const channelInfoFor = (env: Env, origin: string, broadcasterId: string) 
     return d ? { ok: true as const, channel: d } : { ok: false as const, error: "No such channel." };
   });
 
-/** Anyone's public profile by login (the /user command), or null if Twitch can't be reached. */
+/** Anyone's public profile by login (the /user command), or a LookupFailure. */
 export const userByLoginFor = (env: Env, origin: string, login: string) =>
   lookup(env, origin, async (t) => {
     const u = await getProfileByLogin(env, t, login);

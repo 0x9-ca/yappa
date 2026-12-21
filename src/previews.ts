@@ -121,14 +121,8 @@ const cache = new Map<string, { at: number; value: XAnswer }>();
 
 export type XAnswer = { ok: true; card: XCard } | { ok: false; error: string; status: number };
 
-// A chat can link many posts at once; the service asks callers to space distinct requests out.
-let running = 0;
-const waiting: (() => void)[] = [];
-async function slot<T>(fn: () => Promise<T>): Promise<T> {
-  if (running >= 3) await new Promise<void>((r) => waiting.push(r));
-  running++;
-  try { return await fn(); } finally { running--; waiting.shift()?.(); }
-}
+// The service asks callers to space distinct requests out; the page does that (queuedPreview in
+// tools.js). It can't be done here: a Worker request that waits for another request's promise is killed.
 
 const WHY: Record<string, string> = {
   private: "That post is private.",
@@ -139,7 +133,7 @@ const WHY: Record<string, string> = {
 export async function fetchX(id: string, now = Date.now()): Promise<XAnswer> {
   const hit = cache.get(id);
   if (hit && now - hit.at < (hit.value.ok ? TTL_OK : TTL_FAIL)) return hit.value;
-  const value = await slot(async (): Promise<XAnswer> => {
+  const value = await (async (): Promise<XAnswer> => {
     try {
       // The post's own handle isn't needed: X resolves any /i/status/<id> link.
       const res = await fetch(`${API}?url=${encodeURIComponent(`https://x.com/i/status/${id}`)}`, { headers: UA, signal: AbortSignal.timeout(12000) });
@@ -161,7 +155,7 @@ export async function fetchX(id: string, now = Date.now()): Promise<XAnswer> {
     } catch {
       return { ok: false, error: "Couldn't reach the preview service.", status: 502 };
     }
-  });
+  })();
   if (cache.size >= 200) cache.delete(cache.keys().next().value as string);
   cache.set(id, { at: now, value });
   return value;

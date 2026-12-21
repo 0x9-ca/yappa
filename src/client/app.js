@@ -978,12 +978,18 @@ document.addEventListener("pointerdown", (e) => {
 $("join-form").addEventListener("submit", () => closeFollowList());
 
 // Keyboard: Alt+1..9 switches tabs, Ctrl+W-like close isn't available in browsers, so Alt+W closes.
+// On a Mac, Option+1 is "¡" and Option+W is "∑", so the physical key counts too, unless that would eat something
+// being typed: several layouts have [ ] | { } or a currency sign (€ on a British Mac) on Option+digit. (Ctrl+Alt is AltGr, which types characters as well.)
+const onMac = () => /^(Mac|iP)/.test(navigator.platform || "");
 document.addEventListener("keydown", (e) => {
-  if (!e.altKey) return;
-  if (/^[1-9]$/.test(e.key)) {
-    const t = [...tabs.values()][Number(e.key) - 1];
+  if (!e.altKey || e.ctrlKey) return;
+  const typing = !!(e.target.closest && e.target.closest("input, textarea, [contenteditable='true']"));
+  const byCode = (/^Digit([1-9])$/.exec(e.code) || [])[1];
+  const digit = /^[1-9]$/.test(e.key) ? e.key : byCode && !(typing && /^[!-~€£¥¢]$/.test(e.key)) ? byCode : null;
+  if (digit) {
+    const t = [...tabs.values()][Number(digit) - 1];
     if (t) { activate(t); e.preventDefault(); }
-  } else if (e.key === "w" && active) {
+  } else if ((e.key === "w" || (e.code === "KeyW" && !/^[a-z]$/i.test(e.key) && !(typing && onMac()))) && active) {
     closeTab(active);
     e.preventDefault();
   }
@@ -2170,11 +2176,12 @@ function queuedClipLookup(id) {
       clipLookups++;
       api("/api/chat/clip?id=" + encodeURIComponent(id)).then(resolve).finally(() => {
         clipLookups--;
-        const next = clipQueue.shift();
-        if (next) next();
+        clipQueue.shift()?.run();
       });
     };
-    if (clipLookups < 4) run(); else clipQueue.push(run);
+    if (clipLookups < 4) { run(); return; }
+    clipQueue.push({ run, drop: () => resolve({ dropped: true }) });
+    if (clipQueue.length > 40) clipQueue.shift().drop(); // link spam: the oldest gives up its place
   });
 }
 
@@ -2183,6 +2190,7 @@ async function lookupClip(id) {
   for (let attempt = 0; ; attempt++) {
     const r = await queuedClipLookup(id);
     if (r.ok) return r.clip;
+    if (r.dropped) return undefined;
     if (attempt >= CLIP_RETRY_MS.length) return undefined;
     await new Promise((res) => setTimeout(res, CLIP_RETRY_MS[attempt]));
   }
@@ -2473,7 +2481,10 @@ function renderMessage(tab, ev, opts = {}) {
   const points = pointsLabel(ev);
   if (points) addFlag(li, "points", points);
   const sus = tab.suspicious && tab.suspicious.get(ev.message_id);
-  if (sus) addFlag(li, "suspicious", sus);
+  if (sus) {
+    addFlag(li, "suspicious", sus);
+    tab.list.querySelector('.withheld[data-id="' + CSS.escape(ev.message_id) + '"]')?.remove(); // (shown to moderators only until now)
+  }
 
   if (opts.merge) {
     insertByTime(tab, li, ev.ts);
@@ -2545,16 +2556,20 @@ function handleEvent(type, ev, ts) {
     case "channel.chat.notification": return renderNotification(tab, ev);
     case "channel.suspicious_user.message":
     case "channel.moderate":
-    case "channel.unban_request.create": return window.toolsHandleEvent?.(type, ev, tab, ts);
+    case "channel.unban_request.create":
+    case "channel.unban_request.resolve": return window.toolsHandleEvent?.(type, ev, tab, ts);
     case "channel.chat.message_delete": {
       userTexts(list, "data-id", ev.message_id).forEach((n) => addFlag(n, "deleted", "Deleted by a moderator"));
+      window.toolsFlag?.(tab, '.msg[data-id="' + CSS.escape(ev.message_id) + '"]', "Deleted by a moderator");
       return;
     }
     case "channel.chat.clear_user_messages":
       userTexts(list, "data-user", ev.target_user_id).forEach((n) => addFlag(n, "deleted", "Removed: user timed out or banned"));
+      window.toolsFlag?.(tab, '.msg[data-user="' + CSS.escape(ev.target_user_id) + '"]', "Removed: user timed out or banned");
       return sysLine(tab, ev.target_user_name + " was timed out or banned.");
     case "channel.chat.clear":
       userTexts(list).forEach((n) => addFlag(n, "deleted", "Removed: chat cleared"));
+      window.toolsFlag?.(tab, ".msg", "Removed: chat cleared");
       return sysLine(tab, "Chat was cleared by a moderator.");
   }
 }
@@ -3228,11 +3243,10 @@ $("message").addEventListener("input", (e) => {
 });
 $("message").addEventListener("click", updateSuggest);
 $("message").addEventListener("blur", () => setTimeout(() => { if (document.activeElement !== $("message")) closeSuggest(); }, 150));
-$("suggest").addEventListener("pointerdown", (e) => {
+$("suggest").addEventListener("mousedown", (e) => e.preventDefault()); // keep focus (and the mobile keyboard) on the input
+$("suggest").addEventListener("click", (e) => { // (not pointerdown: that's also how scrolling the list starts)
   const row = e.target.closest(".row");
-  if (!row) return;
-  e.preventDefault(); // keep focus (and the mobile keyboard) on the input
-  acceptSuggestion(Number(row.dataset.index));
+  if (row) acceptSuggestion(Number(row.dataset.index));
 });
 
 $("message").addEventListener("keydown", (e) => {
@@ -5233,9 +5247,14 @@ async function openUserCard(tab, u) {
   if (badgeBox) badgeBox.append(el("h3", null, "Badges"), ...badgeRows(tab, u.badges));
   openSheet(head, meta, ...(badgeBox ? [badgeBox] : []), desc, actions, el("h3", null, "Recent messages here (" + theirs.length + ")"), theirs.length ? msgs : el("div", "hint", "None in this session."));
 
-  const r = await api("/api/chat/user?broadcaster_id=" + encodeURIComponent(tab.broadcaster.id) + "&user_id=" + encodeURIComponent(u.id));
+  let r;
+  if (tab.broadcaster) r = await api("/api/chat/user?broadcaster_id=" + encodeURIComponent(tab.broadcaster.id) + "&user_id=" + encodeURIComponent(u.id));
+  else { // the channel hasn't joined (yet), so only what's public about them
+    r = u.profile ? { ok: true, user: u.profile } : await api("/api/lookup/user?login=" + encodeURIComponent(login));
+    if (r.ok) r.user = { profile_image_url: r.user.avatar, created_at: r.user.createdAt, broadcaster_type: r.user.type, description: r.user.about };
+  }
   if (!r.ok) { meta.textContent = r.error; return; }
-  avatar.src = r.user.profile_image_url;
+  if (r.user.profile_image_url) avatar.src = r.user.profile_image_url;
   meta.replaceChildren(el("div", null, "Account created " + new Date(r.user.created_at).toLocaleDateString() + " (" + since(r.user.created_at) + " ago)"));
   if (r.followedAt) meta.appendChild(el("div", null, "Following since " + new Date(r.followedAt).toLocaleDateString() + " (" + since(r.followedAt) + ")"));
   else if (r.followedAt === null) meta.appendChild(el("div", null, "Not following"));
@@ -5600,7 +5619,7 @@ function openSettings(wantGroup) {
 
   const notifyHint = typeof Notification === "undefined" ? "Not supported in this browser." :
     Notification.permission === "denied" ? "Blocked in your browser settings for this site." :
-    "For @mentions, highlight words and AutoMod while you're in another tab or app.";
+    "For @mentions, highlight words, AutoMod, whispers and unban requests while you're in another tab or app.";
   const notify = checkbox(settings.notify && typeof Notification !== "undefined" && Notification.permission === "granted", async (c) => {
     if (c.checked && typeof Notification !== "undefined" && Notification.permission !== "granted") {
       const p = await Notification.requestPermission();
@@ -5849,7 +5868,7 @@ function openSettings(wantGroup) {
       row("Notifications", notify, notifyHint),
       row("Sound", sound, "A short chime for mentions, highlights and AutoMod holds when you're looking elsewhere."),
       row("Tell me when followed channels go live", checkbox(!!settings.liveAlerts, (c) => { settings.liveAlerts = c.checked; saveSettings(); window.toolsLiveSettingChanged?.(); }),
-        "A notification and a line in chat while Yappa is open (it can't notify when the app is closed). Allow notifications when asked."),
+        "A notification and a line in chat while Yappa is open (it can't notify when the app is closed). Allow notifications when asked. Whispers and mentions only notify with Notifications above on."),
       row("Note stream title and category changes", checkbox(settings.streamChanges !== false, (c) => { settings.streamChanges = c.checked; saveSettings(); }),
         "Add a line to a channel's chat when its title or category changes.")),
     item("Highlight rules",

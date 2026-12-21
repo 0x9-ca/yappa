@@ -48,7 +48,8 @@ const SLOW_OPTIONS = [0, 3, 5, 10, 20, 30, 60, 120];
 const FOLLOW_OPTIONS = [[-1, "Off"], [0, "Any follower"], [10, "10 min"], [30, "30 min"], [60, "1 hour"], [1440, "1 day"], [10080, "1 week"], [43200, "1 month"], [129600, "3 months"]];
 
 const mt = {
-  channel: null, tab: "modes", err: "", note: "", busy: false, needs: {}, filter: "",
+  channel: null, tab: "modes", err: "", note: "", busy: null, needs: {}, filter: "",
+  open: 0, loading: {}, failed: {}, // which opening of the sheet this is; per tab: the request it waits for, and why its last load failed
   terms: null, moreTerms: false, shield: null, unbans: null, moreUnbans: false, chatters: null, banned: null,
   form: { announce: "", color: "primary", shout: "", term: "", unbanNote: "" },
 };
@@ -62,7 +63,9 @@ function openMod() {
   mt.channel = tab;
   if (mt.tab === "banned" && !ownChannel(tab)) mt.tab = "modes"; // (the tab last used is remembered)
   mt.err = mt.note = "";
-  mt.needs = {};
+  mt.open++; // answers meant for an earlier opening (maybe another channel) are ignored from here on
+  mt.busy = null;
+  mt.needs = {}; mt.loading = {}; mt.failed = {};
   mt.terms = mt.shield = mt.unbans = mt.chatters = mt.banned = null;
   mt.moreTerms = mt.moreUnbans = false;
   renderMod();
@@ -72,30 +75,68 @@ function openMod() {
 async function loadMod(which, after) {
   const path = { terms: "/api/mod/terms", shield: "/api/mod/shield", unbans: "/api/mod/unbans", chatters: "/api/mod/chatters", banned: "/api/mod/banned" }[which];
   if (!path || !mt.channel) return;
-  const r = await api(path + "?broadcaster_id=" + encodeURIComponent(mt.channel.broadcaster.id) + (after ? "&after=" + encodeURIComponent(after) : ""));
-  if (r.needsScope) mt.needs[which === "unbans" || which === "terms" || which === "shield" || which === "chatters" || which === "banned" ? mt.tab : which] = true;
-  else if (!r.ok) mt.err = r.error;
-  else if (which === "banned") mt.banned = { list: [...(after && mt.banned ? mt.banned.list : []), ...r.bans], cursor: r.cursor, q: (mt.banned && mt.banned.q) || "" };
-  else if (which === "terms") { mt.terms = r.terms; mt.moreTerms = !!r.more; }
+  const ch = mt.channel, req = {};
+  mt.loading[which] = req; // (a newer request for the same tab, or a new opening, replaces this one)
+  if (mt.failed[which]) { delete mt.failed[which]; if (which === mt.tab) renderMod(); }
+  const r = await api(path + "?broadcaster_id=" + encodeURIComponent(ch.broadcaster.id) + (after ? "&after=" + encodeURIComponent(after) : ""));
+  if (mt.loading[which] !== req) return;
+  delete mt.loading[which];
+  if (r.needsScope) mt.needs[which] = true;
+  else if (!r.ok) mt.failed[which] = r.error;
+  else if (which === "banned") {
+    const had = after && mt.banned ? mt.banned.list : [], known = new Set(had.map((x) => x.userId));
+    mt.banned = { list: [...had, ...r.bans.filter((x) => !known.has(x.userId))], cursor: r.cursor, q: (mt.banned && mt.banned.q) || "" };
+  } else if (which === "terms") { mt.terms = r.terms; mt.moreTerms = !!r.more; }
   else if (which === "shield") mt.shield = r.active;
-  else if (which === "unbans") { mt.unbans = r.requests; mt.moreUnbans = !!r.more; mt.channel.unbanCount = r.requests.length; window.toolsRenderInfo(active); }
+  else if (which === "unbans") { mt.unbans = r.requests; mt.moreUnbans = !!r.more; setUnbanIds(ch, r.requests.map((x) => x.id)); }
   else mt.chatters = { total: r.total, names: r.names };
-  if (sheetShows("modtools")) renderMod();
+  if (!sheetShows("modtools")) return;
+  if (which === "unbans" && r.ok) refreshUnbans();
+  else if (which === mt.tab) renderMod(); // (another tab may have text being typed in it)
 }
 
-/** Runs one request, then shows what came of it. */
-async function modDo(path, body, after) {
+/** Runs one request, then shows what came of it. `always` runs on success even if the sheet has moved on to another channel. */
+async function modDo(path, body, after, always) {
   if (mt.busy) return;
-  mt.busy = true;
+  const run = mt.busy = {}, open = mt.open, tab = mt.tab;
   mt.err = mt.note = "";
   renderMod();
   const r = await api(path, body);
-  mt.busy = false;
-  if (r.needsScope) mt.needs[mt.tab] = true;
+  if (mt.busy === run) mt.busy = null;
+  if (r.ok && always) always();
+  if (open !== mt.open) return;
+  if (r.needsScope) mt.needs[tab] = true;
   else if (!r.ok) mt.err = r.error;
   else after(r);
   if (sheetShows("modtools")) renderMod();
 }
+
+/** Which unban requests a channel is waiting on. Ids rather than a count: an answer given here also comes back as an event. */
+function setUnbanIds(tab, ids) {
+  tab.unbanIds = new Set(ids);
+  tab.unbanCount = tab.unbanIds.size;
+  if (tab === active) window.toolsRenderInfo(tab);
+}
+
+/** The Unbans tab's name, with how many are waiting ("+": Twitch has more than were fetched). */
+const unbansLabel = () => { const n = mt.channel.unbanCount || 0; return "Unbans" + (n ? " (" + n + (mt.moreUnbans ? "+" : "") + ")" : ""); };
+
+/** Redraws the unban requests in place, so the note being typed (and a phone's keyboard) stays put. */
+function refreshUnbans() {
+  const tabBtn = $("mod-unbans-tab"), list = $("unban-list");
+  if (tabBtn) tabBtn.textContent = unbansLabel();
+  if (mt.tab !== "unbans") return;
+  if (list && mt.unbans && mt.unbans.length) renderUnbanList(list); else renderMod();
+}
+
+const modPending = (body) => {
+  if (mt.failed[mt.tab]) body.appendChild(btn("Try again", () => loadMod(mt.tab), "small"));
+  else body.appendChild(el("div", "hint", "Loading…"));
+};
+
+/** A dropdown's choices, plus the value in use when it isn't one of them (set with a Twitch command, say). */
+const withCurrent = (options, value, label) => (options.some(([v]) => v === value) ? options : [...options, [value, label]].sort((a, b) => a[0] - b[0]));
+const fmtFollowMins = (n) => { const [k, unit] = n % 1440 === 0 ? [n / 1440, "day"] : n % 60 === 0 ? [n / 60, "hour"] : [n, "min"]; return k + " " + unit + (unit !== "min" && k !== 1 ? "s" : ""); };
 
 /** Chat modes: the same switches as Twitch's own chat settings. */
 function modesPanel(body) {
@@ -108,19 +149,22 @@ function modesPanel(body) {
     c.addEventListener("change", () => onChange(c.checked));
     return c;
   };
+  const open = mt.open;
   const update = async (patch) => {
     const r = await api("/api/chat/settings", { broadcaster_id: tab.broadcaster.id, ...patch });
-    if (r.ok) { if (r.settings) tab.settings = r.settings; mt.err = ""; }
-    else mt.err = "Couldn't change chat modes: " + r.error;
+    if (r.ok && r.settings) tab.settings = r.settings;
     if (tab === active) renderInfo();
+    if (open !== mt.open) return;
+    mt.err = r.ok ? "" : "Couldn't change chat modes: " + r.error;
     if (sheetShows("modtools")) renderMod();
   };
+  const slow = st.slow_mode ? st.slow_mode_wait_time || 30 : 0, follow = st.follower_mode ? st.follower_mode_duration || 0 : -1;
   const grid = el("div", "modes-grid");
   grid.append(
     el("span", null, "Slow mode"),
-    select(SLOW_OPTIONS.map((v) => [v, v ? v + "s" : "Off"]), st.slow_mode ? st.slow_mode_wait_time || 30 : 0, (v) => update(v ? { slow_mode: true, slow_mode_wait_time: v } : { slow_mode: false })),
+    select(withCurrent(SLOW_OPTIONS.map((v) => [v, v ? v + "s" : "Off"]), slow, slow + "s"), slow, (v) => update(v ? { slow_mode: true, slow_mode_wait_time: v } : { slow_mode: false })),
     el("span", null, "Followers-only"),
-    select(FOLLOW_OPTIONS, st.follower_mode ? st.follower_mode_duration || 0 : -1, (v) => update(v < 0 ? { follower_mode: false } : { follower_mode: true, follower_mode_duration: v })),
+    select(withCurrent(FOLLOW_OPTIONS, follow, fmtFollowMins(follow)), follow, (v) => update(v < 0 ? { follower_mode: false } : { follower_mode: true, follower_mode_duration: v })),
     el("span", null, "Subscribers-only"), toggle(st.subscriber_mode, (on) => update({ subscriber_mode: on })),
     el("span", null, "Emote-only"), toggle(st.emote_mode, (on) => update({ emote_mode: on })),
     el("span", null, "Unique chat (no repeats)"), toggle(st.unique_chat_mode, (on) => update({ unique_chat_mode: on })),
@@ -150,7 +194,7 @@ function modPanel(body) {
       btn("Send shoutout", () => modDo("/api/mod/shoutout", { broadcaster_id: id, to_login: f.shout }, (r) => { f.shout = ""; mt.note = "Shouted out " + r.target + "."; }), "small"),
     );
   } else if (mt.tab === "terms") {
-    if (mt.terms === null) { body.appendChild(el("div", "hint", "Loading…")); return; }
+    if (mt.terms === null) return modPending(body);
     body.append(
       el("p", "hint", "Messages containing these words or phrases are held back. " + (mt.moreTerms ? "More than " + mt.terms.length + " blocked; only these are shown." : mt.terms.length + " blocked.")),
       textBox(f.term, 500, "Add a word or phrase", (t) => { f.term = t; }),
@@ -164,7 +208,7 @@ function modPanel(body) {
     }
     body.appendChild(list);
   } else if (mt.tab === "banned") {
-    if (mt.banned === null) { body.appendChild(el("div", "hint", "Loading…")); return; }
+    if (mt.banned === null) return modPending(body);
     const b = mt.banned;
     body.appendChild(el("p", "hint", b.list.length + " banned or timed out" + (b.cursor ? " so far (more to load)" : "") + ". Timeouts drop off by themselves when they run out."));
     const find = textBox(b.q, 50, "Find someone in the list", (v) => { b.q = v; renderBanList(); });
@@ -183,41 +227,34 @@ function modPanel(body) {
         const until = x.expiresAt ? "Timed out until " + new Date(x.expiresAt).toLocaleString() : "Banned";
         info.appendChild(el("div", "hint", until + (x.by ? " by " + x.by : "") + " · " + new Date(x.bannedAt).toLocaleDateString()));
         if (x.reason) info.appendChild(el("div", "hint", "“" + x.reason + "”"));
-        row.append(info, btn("Unban", () => modDo("/api/chat/mod", { broadcaster_id: id, action: "unban", user_id: x.userId, login: x.login }, () => { b.list = b.list.filter((y) => y.userId !== x.userId); mt.note = "Unbanned " + x.name + "."; }), "small"));
+        row.append(info, btn("Unban", () => modDo("/api/chat/mod", { broadcaster_id: id, action: "unban", user_id: x.userId, login: x.login }, () => { mt.banned.list = mt.banned.list.filter((y) => y.userId !== x.userId); mt.note = "Unbanned " + x.name + "."; }), "small"));
         return row;
       }) : [el("div", "hint", b.list.length ? "Nobody in the list matches." : "Nobody is banned.")]));
     };
     renderBanList();
-    if (b.cursor) body.appendChild(btn("Load more", () => loadMod("banned", b.cursor), "small ghost"));
+    if (b.cursor) {
+      const more = btn("Load more", () => { more.disabled = true; loadMod("banned", b.cursor); }, "small ghost"); // (drawn anew when the answer, or a failure, arrives)
+      more.disabled = !!mt.loading.banned;
+      body.appendChild(more);
+    }
   } else if (mt.tab === "shield") {
-    if (mt.shield === null) { body.appendChild(el("div", "hint", "Loading…")); return; }
+    if (mt.shield === null) return modPending(body);
     body.append(
       el("p", "hint", "Shield Mode applies the channel's pre-set restrictions at once (for raids of trolls and the like)."),
       el("p", null, "Shield Mode is " + (mt.shield ? "ON" : "off") + "."),
       btn(mt.shield ? "Turn Shield Mode off" : "Turn Shield Mode on", () => modDo("/api/mod/shield", { broadcaster_id: id, active: !mt.shield }, (r) => { mt.shield = r.active; mt.note = r.active ? "Shield Mode is on." : "Shield Mode is off."; }), mt.shield ? "small" : "small stop"),
     );
   } else if (mt.tab === "unbans") {
-    if (mt.unbans === null) { body.appendChild(el("div", "hint", "Loading…")); return; }
+    if (mt.unbans === null) return modPending(body);
     if (!mt.unbans.length) { body.appendChild(el("div", "hint", "No pending unban requests.")); return; }
     if (mt.moreUnbans) body.appendChild(el("p", "hint", "Only the first " + mt.unbans.length + " are shown; there are more."));
     body.append(textBox(f.unbanNote, 500, "Note to send with your answer (optional)", (t) => { f.unbanNote = t; }));
-    for (const r of mt.unbans) {
-      const card = el("div", "tool-card");
-      card.append(el("b", null, r.name), el("span", "hint", " · " + since(r.createdAt) + " ago"), el("div", null, r.text || "(no message)"));
-      const row = el("div", "tool-actions");
-      for (const [status, label] of [["approved", "Unban"], ["denied", "Deny"]]) {
-        row.appendChild(btn(label, () => modDo("/api/mod/unbans", { broadcaster_id: id, id: r.id, status, text: f.unbanNote }, () => {
-          mt.unbans = mt.unbans.filter((x) => x.id !== r.id);
-          mt.channel.unbanCount = mt.unbans.length;
-          mt.note = status === "approved" ? r.name + " was unbanned." : "Request denied.";
-          window.toolsRenderInfo(active);
-        }), status === "denied" ? "small stop" : "small"));
-      }
-      card.appendChild(row);
-      body.appendChild(card);
-    }
+    const list = el("div");
+    list.id = "unban-list";
+    body.appendChild(list);
+    renderUnbanList(list);
   } else if (mt.tab === "chatters") {
-    if (mt.chatters === null) { body.appendChild(el("div", "hint", "Loading…")); return; }
+    if (mt.chatters === null) return modPending(body);
     const q = mt.filter.toLowerCase();
     const names = mt.chatters.names.filter((n) => !q || n.toLowerCase().includes(q));
     body.append(
@@ -229,6 +266,31 @@ function modPanel(body) {
     body.appendChild(list);
     renderChatterList(body);
   }
+}
+
+/** The unban request cards. */
+function renderUnbanList(list) {
+  const ch = mt.channel, id = ch.broadcaster.id, f = mt.form;
+  list.replaceChildren(...mt.unbans.map((r) => {
+    const card = el("div", "tool-card");
+    card.append(el("b", null, r.name), el("span", "hint", " · " + since(r.createdAt) + " ago"), el("div", null, r.text || "(no message)"));
+    const row = el("div", "tool-actions");
+    for (const [status, label] of [["approved", "Unban"], ["denied", "Deny"]]) {
+      const b = btn(label, () => modDo("/api/mod/unbans", { broadcaster_id: id, id: r.id, status, text: f.unbanNote }, () => {
+        mt.note = status === "approved" ? r.name + " was unbanned." : "Request denied.";
+      }, () => unbanAnswered(ch, r.id)), status === "denied" ? "small stop" : "small");
+      b.disabled = !!mt.busy;
+      row.appendChild(b);
+    }
+    card.appendChild(row);
+    return card;
+  }));
+}
+
+/** A request was answered, here or by someone else. */
+function unbanAnswered(tab, id) {
+  if (tab.unbanIds && tab.unbanIds.delete(id)) setUnbanIds(tab, tab.unbanIds);
+  if (tab === mt.channel && mt.unbans) mt.unbans = mt.unbans.filter((x) => x.id !== id);
 }
 
 function renderChatterList(scope) {
@@ -244,13 +306,14 @@ function renderMod() {
   root.dataset.modtools = "1";
   root.appendChild(el("h2", null, "Mod tools: #" + mt.channel.broadcaster.name));
   const tabs = el("div", "browse-tabs");
-  const unbanN = mt.channel.unbanCount || 0;
-  for (const [id, label] of [["modes", "Chat modes"], ["announce", "Announce"], ["shout", "Shoutout"], ["terms", "Blocked terms"], ["banned", "Banned"], ["shield", "Shield Mode"], ["unbans", "Unbans" + (unbanN ? " (" + unbanN + (mt.moreUnbans ? "+" : "") + ")" : "")], ["chatters", "Chatters"]]) {
+  for (const [id, label] of [["modes", "Chat modes"], ["announce", "Announce"], ["shout", "Shoutout"], ["terms", "Blocked terms"], ["banned", "Banned"], ["shield", "Shield Mode"], ["unbans", unbansLabel()], ["chatters", "Chatters"]]) {
     if (id === "banned" && !ownChannel(mt.channel)) continue;
-    tabs.appendChild(btn(label, () => { mt.tab = id; mt.err = mt.note = ""; renderMod(); loadMod(id); }, mt.tab === id ? "on" : ""));
+    const b = btn(label, () => { mt.tab = id; mt.err = mt.note = ""; renderMod(); loadMod(id); }, mt.tab === id ? "on" : "");
+    if (id === "unbans") b.id = "mod-unbans-tab";
+    tabs.appendChild(b);
   }
   root.appendChild(tabs);
-  if (mt.err) root.appendChild(el("div", "tool-msg err", mt.err));
+  if (mt.err || mt.failed[mt.tab]) root.appendChild(el("div", "tool-msg err", mt.err || mt.failed[mt.tab]));
   else if (mt.note) root.appendChild(el("div", "tool-msg", mt.note));
   const body = el("div", "tool-body");
   if (mt.needs[mt.tab]) body.appendChild(reconnectNote("this moderator tool"));
@@ -319,18 +382,24 @@ window.toolsUserCardActions = (tab, u) => {
 
 // ---------- feeds from EventSub ----------
 
-const fmtSecs = (n) => (n >= 86400 ? Math.round(n / 86400) + "d" : n >= 3600 ? Math.round(n / 3600) + "h" : n >= 60 ? Math.round(n / 60) + "m" : n + "s");
+/** "45s", "1h 30m", "14d": a length worked out from an end time, so it's rounded to the minute. */
+function fmtSecs(n) {
+  if (n < 60) return n + "s";
+  const m = Math.round(n / 60);
+  return [[Math.floor(m / 1440), "d"], [Math.floor(m / 60) % 24, "h"], [m % 60, "m"]].filter(([v]) => v).map(([v, unit]) => v + unit).join(" ");
+}
 
 function describeMod(ev) {
   const who = ev.moderator_user_name || ev.moderator_user_login || "A moderator";
-  const a = ev.action;
-  const o = ev[a] || {};
-  const target = o.user_name || o.user_login || "someone";
-  switch (a) {
+  const a = String(ev.action || "");
+  const shared = a.startsWith("shared_chat_"); // done in another channel of a shared chat
+  const o = ev[a] || (/_unban_request$/.test(a) ? ev.unban_request : null) || {};
+  const target = (o.user_name || o.user_login || "someone") + (shared && a !== "shared_chat_untimeout" ? " in shared chat" : "");
+  switch (shared ? a.slice(12) : a) {
     case "ban": return who + " banned " + target + (o.reason ? ": " + o.reason : "");
-    case "timeout": return who + " timed out " + target + (o.expires_at ? " for " + fmtSecs(Math.max(1, Math.round((Date.parse(o.expires_at) - Date.now()) / 1000))) : "") + (o.reason ? ": " + o.reason : "");
+    case "timeout": return who + " timed out " + target + (o.expires_at ? " for " + fmtSecs(Math.max(1, Math.round((Date.parse(o.expires_at) - (ev.ts || serverNow())) / 1000))) : "") + (o.reason ? ": " + o.reason : "");
     case "unban": return who + " unbanned " + target;
-    case "untimeout": return who + " ended " + target + "'s timeout";
+    case "untimeout": return who + " ended " + target + "'s timeout" + (shared ? " in shared chat" : "");
     case "delete": return who + " deleted a message from " + target + (o.message_body ? ": “" + o.message_body.slice(0, 100) + "”" : "");
     case "clear": return who + " cleared the chat";
     case "warn": return who + " warned " + target + (o.reason ? ": " + o.reason : "");
@@ -352,19 +421,27 @@ function describeMod(ev) {
     case "uniquechatoff": return who + " turned off unique chat";
     case "approve_unban_request": return who + " approved an unban request" + (o.user_name ? " from " + o.user_name : "");
     case "deny_unban_request": return who + " denied an unban request" + (o.user_name ? " from " + o.user_name : "");
-    case "add_blocked_term": case "add_permitted_term": case "remove_blocked_term": case "remove_permitted_term": return who + ": " + String(a).replace(/_/g, " ");
-    default: return a ? who + ": " + String(a).replace(/_/g, " ") : "";
+    case "add_blocked_term": case "add_permitted_term": case "remove_blocked_term": case "remove_permitted_term": {
+      const terms = (ev.automod_terms && ev.automod_terms.terms) || [];
+      const names = terms.slice(0, 5).map((t) => "“" + String(t).slice(0, 60) + "”").join(", ") + (terms.length > 5 ? " and " + (terms.length - 5) + " more" : "");
+      return who + (a.startsWith("add") ? " added a " : " removed a ") + (a.includes("blocked") ? "blocked" : "permitted") + " term" + (names ? ": " + names : "");
+    }
+    default: return a ? who + ": " + a.replace(/_/g, " ") : "";
   }
 }
 
 const SUSPICIOUS_WORDS = { active_monitoring: "monitored", restricted: "restricted" };
 
-function suspiciousLabel(ev) {
+function suspiciousReasons(ev) {
   const bits = [];
-  if (SUSPICIOUS_WORDS[ev.low_trust_status]) bits.push(SUSPICIOUS_WORDS[ev.low_trust_status]);
   if (ev.ban_evasion_evaluation === "likely") bits.push("likely ban evader");
   else if (ev.ban_evasion_evaluation === "possible") bits.push("possible ban evader");
   if ((ev.types || []).includes("banned_in_shared_channel")) bits.push("banned in a shared channel");
+  return bits;
+}
+
+function suspiciousLabel(ev) {
+  const bits = [...(SUSPICIOUS_WORDS[ev.low_trust_status] ? [SUSPICIOUS_WORDS[ev.low_trust_status]] : []), ...suspiciousReasons(ev)];
   return "Suspicious user" + (bits.length ? " (" + bits.join(", ") + ")" : "");
 }
 
@@ -379,6 +456,38 @@ window.toolsModLogOff = (tab) => {
   a.href = "/auth/login";
   li.append(a, " to grant the permissions they need.");
 };
+/**
+ * A restricted person's message never reaches chat; Twitch only sends it to moderators, as a suspicious-user
+ * event. So it gets a line of its own, without the buttons that need a real chat message. If the message does
+ * turn up in chat later, renderMessage puts it in this line's place.
+ */
+function showWithheld(tab, ev) {
+  const m = ev.message, id = m.message_id;
+  if (tabs.get(tab.login) !== tab || tab.seen.has(id) || tab.list.querySelector('.msg[data-id="' + CSS.escape(id) + '"]')) return;
+  const line = {
+    message_id: id, chatter_user_id: ev.user_id, chatter_user_login: ev.user_login, chatter_user_name: ev.user_name || ev.user_login, color: "",
+    message: { text: m.text || "", fragments: m.fragments && m.fragments.length ? m.fragments : [{ type: "text", text: m.text || "" }] }, ts: ev.ts || serverNow(),
+  };
+  const li = el("li", "msg withheld");
+  li.dataset.id = id;
+  li.dataset.login = ev.user_login || "";
+  li.dataset.ts = String(line.ts);
+  markHidden(li, line, tab.login);
+  const name = nameNode(line);
+  name.addEventListener("click", (e) => { e.stopPropagation(); openUserCard(tab, { id: ev.user_id, login: ev.user_login, name: line.chatter_user_name, color: name.style.color, badges: [] }); });
+  const tag = userTag(ev.user_id), body = el("span", "body");
+  renderFragments(tab, body, line.message.fragments, false);
+  li.append(el("span", "time", timeLabel(line.ts)), name, ...(tag ? [tag] : []), document.createTextNode(": "), body);
+  const why = suspiciousReasons(ev);
+  addFlag(li, "suspicious", "Restricted: only moderators see this" + (why.length ? " (" + why.join(", ") + ")" : ""));
+  const counts = !li.classList.contains("ignored"), last = tab.list.lastElementChild;
+  if (last && Number(last.dataset.ts || 0) > line.ts) { // (chat has moved on since: put it where it belongs)
+    if (tab === active && sticking(tab)) { insertByTime(tab, li, line.ts); scrollToBottom(tab); }
+    else keepScroll(tab, () => insertByTime(tab, li, line.ts));
+    if (counts && tab !== active) { tab.unread++; updateTabEl(tab); }
+  } else append(tab, li, counts);
+  if (counts) window.toolsMirror(tab, li, null);
+}
 
 window.toolsHandleEvent = (type, ev, tab, ts) => {
   if (type === "channel.suspicious_user.message") {
@@ -390,13 +499,21 @@ window.toolsHandleEvent = (type, ev, tab, ts) => {
     if (tab.suspicious.size > 200) tab.suspicious.delete(tab.suspicious.keys().next().value);
     const li = tab.list.querySelector('.msg[data-id="' + CSS.escape(id) + '"]');
     if (li) addFlag(li, "suspicious", label);
+    else if (ev.low_trust_status === "restricted") setTimeout(() => showWithheld(tab, ev), TEST_TIMING.withheld || 1500); // (the chat message may still be on its way)
   } else if (type === "channel.moderate") {
     if (settings.modLog) { const text = describeMod(ev); if (text) sysLine(tab, text, "modlog"); }
   } else if (type === "channel.unban_request.create") {
-    tab.unbanCount = (tab.unbanCount || 0) + 1;
+    setUnbanIds(tab, [...(tab.unbanIds || []), ev.id]);
+    if (tab === mt.channel && mt.unbans && !mt.unbans.some((x) => x.id === ev.id)) {
+      mt.unbans = [...mt.unbans, { id: ev.id, userId: ev.user_id, login: ev.user_login, name: ev.user_name || ev.user_login, text: ev.text || "", createdAt: ev.created_at || new Date().toISOString(), status: "pending" }];
+    }
+    if (tab === mt.channel && sheetShows("modtools")) refreshUnbans();
     sysLine(tab, (ev.user_name || ev.user_login) + " asked to be unbanned" + (ev.text ? ": “" + ev.text.slice(0, 200) + "”" : "."), "modlog");
-    if (document.hidden || tab !== active) systemNotify("Unban request in #" + (tab.broadcaster ? tab.broadcaster.name : tab.login), (ev.user_name || ev.user_login) + (ev.text ? ": " + ev.text : ""), "unban-" + ev.id, tab.login);
-    if (tab === active) window.toolsRenderInfo(tab);
+    const notify = chanSetting(tab.login).notify;
+    if ((document.hidden || tab !== active) && (notify === "on" || (notify !== "off" && settings.notify))) systemNotify("Unban request in #" + (tab.broadcaster ? tab.broadcaster.name : tab.login), (ev.user_name || ev.user_login) + (ev.text ? ": " + ev.text : ""), "unban-" + ev.id, tab.login);
+  } else if (type === "channel.unban_request.resolve") {
+    unbanAnswered(tab, ev.id);
+    if (tab === mt.channel && sheetShows("modtools")) refreshUnbans();
   } else if (type === "user.whisper.message") {
     incomingWhisper(ev, ts);
   }
@@ -404,11 +521,11 @@ window.toolsHandleEvent = (type, ev, tab, ts) => {
 
 // ---------- whispers ----------
 
-const wh = { threads: new Map(), unread: 0 }; // userId -> { id, login, name, msgs: [{ mine, text, ts }], unread }
+const wh = { threads: new Map(), unread: 0 }; // userId -> { id, login, name, msgs: [{ mine, text, ts }], unread, draft, err, sending }
 
 function whisperThread(u) {
   let t = wh.threads.get(u.id);
-  if (!t) { t = { id: u.id, login: u.login, name: u.name, msgs: [], unread: 0 }; wh.threads.set(u.id, t); }
+  if (!t) { t = { id: u.id, login: u.login, name: u.name, msgs: [], unread: 0, draft: "", err: "", sending: false }; wh.threads.set(u.id, t); }
   return t;
 }
 
@@ -416,14 +533,36 @@ function updateWhisperDot() {
   $("profile-btn").classList.toggle("has-whisper", wh.unread > 0);
 }
 
+const viewingThread = (t) => sheetShows("whispers") && wh.open === t.id && !!$("whisper-log");
+
+function whisperLine(m) { return el("div", "whisper-msg" + (m.mine ? " mine" : ""), m.text); }
+
+/** Adds a message to a thread. An open thread is added to in place: rebuilding it would take the focus from the reply box. */
+function addWhisper(t, m) {
+  t.msgs.push(m);
+  if (t.msgs.length > 100) t.msgs.shift();
+  if (!viewingThread(t)) return;
+  const log = $("whisper-log");
+  const stick = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+  log.querySelector(".hint")?.remove();
+  log.appendChild(whisperLine(m));
+  if (stick || m.mine) log.scrollTop = log.scrollHeight;
+}
+
+/** Shows a thread's error and whether a send is under way, if that thread is on screen. */
+function updateWhisperForm(t) {
+  if (!viewingThread(t)) return;
+  $("whisper-err").textContent = t.err;
+  $("whisper-err").hidden = !t.err;
+  $("whisper-send").disabled = t.sending;
+}
+
 function incomingWhisper(ev, ts) {
   const t = whisperThread({ id: ev.from_user_id, login: ev.from_user_login, name: ev.from_user_name });
-  t.msgs.push({ mine: false, text: (ev.whisper && ev.whisper.text) || "", ts: ts || Date.now() });
-  if (t.msgs.length > 100) t.msgs.shift();
-  const viewing = sheetShows("whispers") && wh.open === t.id;
+  const viewing = viewingThread(t);
+  addWhisper(t, { mine: false, text: (ev.whisper && ev.whisper.text) || "", ts: ts || Date.now() });
   if (!viewing) { t.unread++; wh.unread++; updateWhisperDot(); }
-  if (viewing) renderWhispers();
-  if (document.hidden || !viewing) systemNotify("Whisper from " + t.name, (ev.whisper && ev.whisper.text) || "", "whisper-" + ev.whisper_id, null);
+  if (settings.notify && (document.hidden || !viewing)) systemNotify("Whisper from " + t.name, (ev.whisper && ev.whisper.text) || "", "whisper-" + ev.whisper_id, null);
   if (settings.sound && !viewing) ping();
 }
 
@@ -440,9 +579,6 @@ function openWhisper(u) {
   updateWhisperDot();
   renderWhispers();
 }
-
-let whisperDraft = "";
-let whisperErr = "";
 
 function renderWhispers() {
   const root = el("div", "tools");
@@ -467,27 +603,44 @@ function renderWhispers() {
     root.appendChild(btn("← All whispers", openWhispers, "small ghost"));
     root.appendChild(el("h3", null, t.name));
     const log = el("div", "whisper-log");
-    for (const m of t.msgs) log.appendChild(el("div", "whisper-msg" + (m.mine ? " mine" : ""), m.text));
+    log.id = "whisper-log";
+    log.append(...t.msgs.map(whisperLine));
     if (!t.msgs.length) log.appendChild(el("div", "hint", "No messages yet."));
     root.appendChild(log);
-    if (whisperErr) root.appendChild(el("div", "tool-msg err", whisperErr));
-    const input = textBox(whisperDraft, 500, "Whisper to " + t.name, (v) => { whisperDraft = v; });
+    const err = el("div", "tool-msg err");
+    err.id = "whisper-err";
+    root.appendChild(err);
+    const input = textBox(t.draft, 500, "Whisper to " + t.name, (v) => { t.draft = v; });
     input.addEventListener("keydown", (e) => { if (e.key === "Enter") send.click(); });
     const send = btn("Send", async () => {
-      const text = whisperDraft.trim();
-      if (!text) return;
-      send.disabled = true;
+      const draft = t.draft, text = draft.trim();
+      if (!text || t.sending) return;
+      t.sending = true;
+      updateWhisperForm(t);
       const r = await api("/api/whisper", { user_id: t.id, message: text });
-      if (!r.ok) { whisperErr = r.error; } else { whisperErr = ""; whisperDraft = ""; t.msgs.push({ mine: true, text, ts: Date.now() }); }
-      if (sheetShows("whispers")) renderWhispers();
+      t.sending = false;
+      t.err = r.ok ? "" : r.error;
+      if (r.ok) {
+        addWhisper(t, { mine: true, text, ts: Date.now() });
+        if (t.draft === draft) { // (you may have typed on meanwhile)
+          t.draft = "";
+          if (viewingThread(t)) $("whisper-input").value = "";
+        }
+      }
+      updateWhisperForm(t);
     }, "small");
+    input.id = "whisper-input";
+    send.id = "whisper-send";
+    send.addEventListener("mousedown", (e) => e.preventDefault()); // keep focus (and a phone's keyboard) on the box
     const row = el("div", "tool-option");
     row.append(input, send);
     root.appendChild(row);
-    log.scrollTop = log.scrollHeight;
   }
   $("sheet-body").replaceChildren(root);
   show("sheet", true);
+  if (t) updateWhisperForm(t);
+  const log = $("whisper-log");
+  if (log) log.scrollTop = log.scrollHeight; // (only works once it's on the page)
 }
 
 window.toolsAccountItems = (item) => {
@@ -518,14 +671,14 @@ window.toolsOnSession = (sid) => {
 const applyBlocked = () => refreshHidden();
 
 async function loadBlocks() {
-  if (!hasScope("user:read:blocked_users") || settings.syncBlocks === false) return;
+  if (!hasScope("user:read:blocked_users")) return; // (loaded even with the setting off, which only decides about hiding: the user card needs to know)
   const r = await api("/api/blocks");
   if (!r.ok) return;
   blockedIds.clear();
   for (const u of r.users) blockedIds.add(u.id);
   applyBlocked();
 }
-window.toolsReloadBlocks = () => { blockedIds.clear(); applyBlocked(); loadBlocks(); };
+window.toolsReloadBlocks = () => { applyBlocked(); loadBlocks(); };
 
 // ---------- info bar: subscription chip, mod tools button ----------
 
@@ -609,6 +762,7 @@ window.toolsLiveSettingChanged = () => {
 const ds = { q: "", game: null, gameName: "", channels: [], streams: [], cats: [], cursor: null, loading: false, err: "", mode: "top", req: 0 };
 
 function openDiscover() {
+  clearTimeout(discoverTimer);
   ds.q = ""; ds.game = null; ds.gameName = ""; ds.mode = "top"; ds.channels = ds.streams = ds.cats = []; ds.cursor = null; ds.err = "";
   renderDiscover();
   loadDiscover(true);
@@ -642,7 +796,7 @@ async function loadDiscover(reset) {
   if (sheetShows("discover")) renderDiscover();
 }
 
-function renderDiscover() {
+function buildDiscover() {
   const root = el("div", "tools discover");
   root.dataset.discover = "1";
   root.appendChild(el("h2", null, "Discover streams"));
@@ -650,21 +804,35 @@ function renderDiscover() {
     ds.q = t;
     clearTimeout(discoverTimer);
     discoverTimer = setTimeout(() => {
+      if (!sheetShows("discover")) return; // closed since
       ds.game = null; ds.gameName = "";
       ds.mode = ds.q.trim() ? "search" : "top";
       loadDiscover(true);
     }, 350);
   });
-  root.appendChild(box);
+  box.id = "discover-q";
+  const results = el("div");
+  results.id = "discover-results";
+  root.append(box, results);
+  $("sheet-body").replaceChildren(root);
+  show("sheet", true);
+}
+
+/** Draws the sheet once, then only its results: a new search box would lose the focus, and what's being typed. */
+function renderDiscover() {
+  if (!sheetShows("discover")) buildDiscover();
+  const box = $("discover-q"), root = $("discover-results");
+  if (box.value !== ds.q) box.value = ds.q; // (a category was picked)
+  root.replaceChildren();
   if (ds.mode === "search" && ds.cats.length) {
     const chips = el("div", "browse-tabs");
-    for (const c of ds.cats.slice(0, 6)) chips.appendChild(btn(c.name, () => { ds.mode = "top"; ds.game = c.id; ds.gameName = c.name; ds.q = ""; loadDiscover(true); }, "small ghost"));
+    for (const c of ds.cats.slice(0, 6)) chips.appendChild(btn(c.name, () => { clearTimeout(discoverTimer); ds.mode = "top"; ds.game = c.id; ds.gameName = c.name; ds.q = ""; loadDiscover(true); }, "small ghost"));
     root.appendChild(chips);
   }
   if (ds.mode === "top") {
     const head = el("div", "tool-head");
     head.appendChild(el("b", null, ds.game ? "Live in " + ds.gameName : "Top live streams"));
-    if (ds.game) head.appendChild(btn("All categories", () => { ds.game = null; ds.gameName = ""; loadDiscover(true); }, "small ghost"));
+    if (ds.game) head.appendChild(btn("All categories", () => { clearTimeout(discoverTimer); ds.game = null; ds.gameName = ""; ds.q = ""; loadDiscover(true); }, "small ghost"));
     root.appendChild(head);
   }
   const rows = ds.mode === "search" ? ds.channels : ds.streams;
@@ -674,15 +842,13 @@ function renderDiscover() {
     const meta = el("div", "disc-meta");
     meta.append(el("b", null, x.name + (x.live === false ? " (offline)" : "")), el("div", "hint", (x.game ? x.game + " · " : "") + (x.title || "")));
     if (x.viewers != null) meta.appendChild(el("div", "hint", compactCount(x.viewers) + " watching"));
-    row.append(meta, btn("Open", () => { closeSheet(); openTab(x.login); }, "small"));
+    row.append(meta, btn("Open", () => { clearTimeout(discoverTimer); closeSheet(); openTab(x.login); }, "small"));
     root.appendChild(row);
   }
   if (ds.loading) root.appendChild(el("div", "hint", "Loading…"));
   else if (ds.err) root.append(el("div", "tool-msg err", ds.err), btn("Try again", () => loadDiscover(ds.restart || !rows.length), "small"));
   else if (!rows.length) root.appendChild(el("div", "hint", ds.mode === "search" ? "No channels found." : "Nothing live right now."));
   else if (ds.cursor) root.appendChild(btn("Load more", () => loadDiscover(false), "small ghost"));
-  $("sheet-body").replaceChildren(root);
-  show("sheet", true);
   if (document.activeElement === document.body && !coarse) box.focus();
 }
 
@@ -778,6 +944,7 @@ function openCombined() {
   const list = el("ul", "messages combined");
   list.style.setProperty("--chat-font", settings.fontSize + "px");
   list.addEventListener("click", (e) => {
+    if (e.target.closest("a")) return; // a link just opens
     const li = e.target.closest("li[data-channel]");
     if (li) { closeSheet(); openTab(li.dataset.channel); }
   });
@@ -804,6 +971,12 @@ window.toolsMirror = (tab, li, ev) => {
   combinedList.appendChild(combinedLine(tab, li));
   while (combinedList.children.length > COMBINED_MAX) combinedList.firstChild.remove();
   if (stick) combinedList.scrollTop = combinedList.scrollHeight;
+};
+
+/** Messages were removed in a channel: mark their copies in the feed too. */
+window.toolsFlag = (tab, selector, label) => {
+  if (!combinedList || !combinedList.isConnected) return;
+  for (const li of combinedList.querySelectorAll(selector)) if (li.dataset.channel === tab.login) addFlag(li, "deleted", label);
 };
 
 // ---------- stream stats: uptime and viewers over time ----------
@@ -954,13 +1127,28 @@ window.toolsActivated = (tab) => {
 
 // ---------- export a chat ----------
 
+/** A message as text: emotes by name and GIFs as their link (innerText leaves pictures out). */
+function messageText(node) {
+  let out = "";
+  for (const n of node.childNodes) {
+    if (n.nodeType === 3) out += n.nodeValue;
+    else if (n.nodeType !== 1 || n.matches(".cheer-bits")) continue; // (the cheer emote's name has the amount already)
+    else if (n.tagName === "BR") out += "\n";
+    else if (n.tagName === "IMG") out += n.matches(".chat-gif") ? n.src : n.alt;
+    else if (n.matches(".emote-wrap")) out += [...n.querySelectorAll("img")].map((i) => i.alt).join(" "); // (emotes stacked on each other)
+    else if (n.matches("a.link") && (/\s/.test(n.textContent) || n.textContent === "GIF")) out += n.href; // a GIF shown as a link
+    else out += messageText(n);
+  }
+  return out;
+}
+
 function exportChat(format) {
   const tab = active;
   if (!tab) return;
   const rows = [...tab.list.querySelectorAll(".msg:not(.ignored)")].map((li) => ({
     time: Number(li.dataset.ts) || 0,
     user: (li.querySelector(".name") || {}).textContent || "",
-    text: (li.querySelector(".body") || {}).innerText || (li.querySelector(".body") || {}).textContent || "",
+    text: (li.matches(".withheld") ? "[restricted, only moderators saw this] " : "") + (li.querySelector(".body") ? messageText(li.querySelector(".body")) : ""),
   }));
   const channel = tab.broadcaster ? tab.broadcaster.name : tab.login;
   const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-");
@@ -991,10 +1179,11 @@ function openShortcuts() {
     ["Ctrl + K  (⌘ K)", "Quick switcher: tabs, channels, settings, actions"], ["/", "Jump to the message box"], ["?", "This list"], ["Esc", "Close a sheet or menu"],
   ]) {
     const r = el("div", "row");
-    r.append(el("kbd", null, keys), el("span", null, what));
+    r.append(el("kbd", null, onMac() ? keys.replace("Alt", "Option") : keys), el("span", null, what));
     list.appendChild(r);
   }
   root.appendChild(list);
+  if (onMac()) root.appendChild(el("p", "hint", "Option with an arrow or a letter works while you're not typing: in a text box your Mac uses those to move the caret and type symbols."));
   $("sheet-body").replaceChildren(root);
   show("sheet", true);
 }
@@ -1002,6 +1191,7 @@ function openShortcuts() {
 document.addEventListener("keydown", (e) => {
   if (e.ctrlKey || e.metaKey) return;
   const typing = e.target.closest && e.target.closest("input, textarea, [contenteditable='true']");
+  if (e.altKey && typing && onMac()) return; // Option moves the caret by words and types symbols there
   if (e.altKey) { // (Alt+digits and Alt+W are in app.js)
     const list = [...tabs.values()];
     const i = active ? list.indexOf(active) : -1;
@@ -1032,12 +1222,34 @@ function setChan(login, patch) {
   saveSettings();
 }
 
+/** Under a choice of "Always": why no notification can show up in this browser, if so (the choice syncs, the permission doesn't). */
+function permissionNote(isOn) {
+  const box = el("div", "hint perm-note");
+  const draw = () => {
+    const state = typeof Notification === "undefined" ? "none" : Notification.permission;
+    box.hidden = !isOn() || state === "granted";
+    box.replaceChildren();
+    if (box.hidden) return;
+    box.replaceChildren(state === "none" ? "Notifications aren't supported in this browser, so none will show here." :
+      state === "denied" ? "Notifications are blocked in your browser settings for this site, so none will show here." :
+      "This browser hasn't been allowed to show notifications yet. ");
+    if (state === "default") box.appendChild(btn("Allow notifications", ask, "small"));
+  };
+  const ask = () => {
+    if (isOn() && typeof Notification !== "undefined" && Notification.permission === "default") Promise.resolve(Notification.requestPermission()).then(draw, draw);
+    draw();
+  };
+  draw();
+  return { box, ask }; // `ask` must run right in the tap or change that called for it
+}
+
 function openChannelSettings(tab) {
   if (!tab) return;
   const login = tab.login;
   const name = tab.broadcaster ? tab.broadcaster.name : login;
   const row = (label, hint, control) => settingRow(label, control, hint);
   const cs = settings.channels[login] || {};
+  const notePerm = permissionNote(() => chanSetting(login).notify === "on"), livePerm = permissionNote(() => chanSetting(login).live === "on");
   const words = el("div", "rules");
   const renderWords = () => {
     words.replaceChildren();
@@ -1069,9 +1281,11 @@ function openChannelSettings(tab) {
   root.append(
     el("h2", null, "Settings for #" + name),
     el("p", "hint", "Overrides for this channel only. They sync with your other settings."),
-    row("Notifications", "Mentions, highlights and AutoMod holds while you're elsewhere.", dropdown(CHAN_CHOICES, cs.notify || "default", (v) => setChan(login, { notify: v }))),
+    row("Notifications", "Mentions, highlights and AutoMod holds while you're elsewhere.", dropdown(CHAN_CHOICES, cs.notify || "default", (v) => { setChan(login, { notify: v }); notePerm.ask(); })),
+    notePerm.box,
     row("Sound", "The chime for mentions, highlights and AutoMod holds.", dropdown(CHAN_CHOICES, cs.sound || "default", (v) => setChan(login, { sound: v }))),
-    row("Go-live alert", "When this channel starts streaming (it must be one you follow).", dropdown(CHAN_CHOICES, cs.live || "default", (v) => { setChan(login, { live: v }); pollLive(); })),
+    row("Go-live alert", "When this channel starts streaming (it must be one you follow).", dropdown(CHAN_CHOICES, cs.live || "default", (v) => { setChan(login, { live: v }); livePerm.ask(); pollLive(); })),
+    livePerm.box,
     row("Translate foreign messages",
       hasTranslator()
         ? "Messages in another language get a translation line under them, using your browser's built-in translator (nothing is sent anywhere). Short messages are skipped."
@@ -1081,7 +1295,14 @@ function openChannelSettings(tab) {
         c.type = "checkbox";
         c.checked = !!cs.autoTranslate && hasTranslator();
         c.disabled = !hasTranslator();
-        c.addEventListener("change", () => setChan(login, { autoTranslate: c.checked ? true : undefined }));
+        c.addEventListener("change", () => {
+          if (c.checked) {
+            getDetector().catch(() => {}); // (now, while there's a tap to allow it)
+            for (const li of (tab.translateOffers || new Map()).values()) li.remove(); // (the next foreign message brings a fresh offer)
+            tab.translateOffers = null;
+          }
+          setChan(login, { autoTranslate: c.checked ? true : undefined });
+        });
         return c;
       })()),
     el("h3", null, "Muted only in this channel"),
@@ -1238,20 +1459,56 @@ const translators = new Map(); // "fr>en" -> promise of a translator (creating o
 /** Uses the browser's own on-device translator where it has one; otherwise null. */
 async function translateOnDevice(text, target) {
   if (!hasTranslator()) return null;
-  if (detectorOf !== self.LanguageDetector) { detectorP = null; detectorOf = self.LanguageDetector; } // (kept for the page, unless the browser's API object changes)
-  if (translatorsOf !== self.Translator) { translators.clear(); translatorsOf = self.Translator; }
-  if (!detectorP) { detectorP = self.LanguageDetector.create(); detectorP.catch(() => { detectorP = null; }); } // (a failure isn't remembered)
-  const guess = (await (await detectorP).detect(text))[0];
+  const guess = (await (await getDetector()).detect(text))[0];
   if (!guess || !guess.detectedLanguage || guess.detectedLanguage === "und") return null;
   if (guess.detectedLanguage === target) return { same: true };
-  const key = guess.detectedLanguage + ">" + target;
+  const tr = await getTranslator(guess.detectedLanguage, target).catch((err) => { throw Object.assign(new Error("No translator"), { name: err && err.name, from: guess.detectedLanguage }); });
+  return { text: await tr.translate(text), from: guess.detectedLanguage };
+}
+
+// Browsers only make either of these (which can mean a download) right after a tap or key press;
+// otherwise it fails with NotAllowedError.
+function getDetector() {
+  if (detectorOf !== self.LanguageDetector) { detectorP = null; detectorOf = self.LanguageDetector; } // (kept for the page, unless the browser's API object changes)
+  if (!detectorP) { detectorP = self.LanguageDetector.create(); detectorP.catch(() => { detectorP = null; }); } // (a failure isn't remembered)
+  return detectorP;
+}
+
+function getTranslator(from, target) {
+  if (translatorsOf !== self.Translator) { translators.clear(); translatorsOf = self.Translator; }
+  const key = from + ">" + target;
   if (!translators.has(key)) {
-    const made = self.Translator.create({ sourceLanguage: guess.detectedLanguage, targetLanguage: target });
+    const made = self.Translator.create({ sourceLanguage: from, targetLanguage: target });
     translators.set(key, made);
     made.catch(() => translators.delete(key));
   }
-  const tr = await translators.get(key);
-  return { text: await tr.translate(text), from: guess.detectedLanguage };
+  return translators.get(key);
+}
+
+/** Automatic translation needs a tap first (messages arrive without one): one line per channel and language offers it. */
+function offerTranslation(tab, from) {
+  const key = from || "any";
+  const offers = tab.translateOffers = tab.translateOffers || new Map(); // language -> its line
+  if (offers.has(key) && offers.get(key).isConnected) return; // (a line that was trimmed from a busy chat is offered again)
+  const li = el("li", "sys translate-offer"), text = el("span", null, from ? "Some messages here are in " + languageName(from) + ". " : "Your browser needs a tap before it can translate messages here. ");
+  const start = btn(from ? "Translate " + languageName(from) : "Turn on translation", async () => {
+    const made = from ? getTranslator(from, translateLang()) : getDetector(); // (first thing, while the tap counts)
+    start.remove();
+    text.textContent = "Getting translation ready…";
+    try { await made; text.textContent = (from ? languageName(from) + " translation" : "Translation") + " is ready for new messages."; }
+    catch { text.textContent = "Your browser couldn't set up " + (from ? languageName(from) + " translation" : "translation") + "."; }
+    if (offers.get(key) === li) offers.delete(key); // (offered again if it's still needed)
+  }, "small");
+  offers.set(key, li);
+  li.append(text, start);
+  append(tab, li, false);
+}
+
+/** Puts a translation under its message without moving what you're reading. */
+function placeTranslation(tab, li, out) {
+  const body = li.querySelector(".body");
+  const put = () => { if (body) body.after(out); else li.appendChild(out); };
+  if (tab === active && sticking(tab)) { put(); scrollToBottom(tab); } else keepScroll(tab, put);
 }
 
 // A channel can have foreign-language messages translated as they arrive (one at a time, skipping short ones).
@@ -1265,29 +1522,31 @@ function autoTranslate(tab, li, ev) {
     try {
       const r = await translateOnDevice(text, translateLang());
       if (!r || r.same || !li.isConnected || li.querySelector(".translation")) return;
-      const out = el("div", "translation", "(" + r.from + " → " + translateLang() + ") " + r.text);
-      const body = li.querySelector(".body");
-      const stick = tab === active && sticking(tab);
-      const put = () => { if (body) body.after(out); else li.appendChild(out); };
-      if (stick) { put(); scrollToBottom(tab); } else keepScroll(tab, put);
-    } catch {} finally { translatePending--; }
+      placeTranslation(tab, li, el("div", "translation", "(" + r.from + " → " + translateLang() + ") " + r.text));
+    } catch (err) {
+      if (err && err.name === "NotAllowedError" && tabs.get(tab.login) === tab) offerTranslation(tab, err.from);
+    } finally { translatePending--; }
   });
 }
 
 window.toolsTranslate = async (tab, ev, li) => {
   const text = ev.message.text, target = translateLang();
   const old = li.querySelector(".translation");
-  if (old) { old.remove(); return; }
+  if (old) { old.remove(); return; } // (also cancels one still on its way)
+  const out = el("div", "translation", "Translating…"); // it can take a while: the browser may have to download the language
+  if (hasTranslator()) placeTranslation(tab, li, out);
   let r = null;
   try { r = await translateOnDevice(text, target); } catch { r = null; }
+  if (hasTranslator() && !out.isConnected) return; // tapped again meanwhile
   if (!r) {
+    out.remove();
     // No on-device translator: hand the text to Google Translate in a new tab (only when asked).
     launchers.window("https://translate.google.com/?sl=auto&tl=" + encodeURIComponent(target) + "&op=translate&text=" + encodeURIComponent(text), "_blank");
     return;
   }
-  const out = el("div", "translation", r.same ? "Already in your language (" + target + ")." : "(" + r.from + " → " + target + ") " + r.text);
-  const body = li.querySelector(".body");
-  if (body) body.after(out); else li.appendChild(out);
+  const stick = tab === active && sticking(tab);
+  out.textContent = r.same ? "Already in your language (" + target + ")." : "(" + r.from + " → " + target + ") " + r.text;
+  if (stick) scrollToBottom(tab);
 };
 
 // ---------- tab menu (right-click or long-press a tab) ----------
@@ -1316,7 +1575,10 @@ function openTabMenu(tab, anchor) {
     [...live, ...rest].forEach((l, n) => moveTab(tabs.get(l), n));
   });
   item(pinnedLogin === tab.login ? "Unpin stream" : "Pin stream", () => setPinned(pinnedLogin === tab.login ? null : tab.login));
-  if (wide.matches) item(secondLogin === tab.login ? "Stop watching alongside" : "Watch alongside", () => setSecond(secondLogin === tab.login ? null : tab.login));
+  if (wide.matches || secondLogin === tab.login) item(secondLogin === tab.login ? "Stop watching alongside" : "Watch alongside", () => {
+    setSecond(secondLogin === tab.login ? null : tab.login);
+    if (secondLogin && $("video2").hidden) say("#" + name + " will play alongside once the main video is showing.");
+  });
   item("Settings for #" + name, () => openChannelSettings(tab));
   if (keys.length > 1) item("Close other tabs", () => { for (const t of [...tabs.values()]) if (t !== tab) closeTab(t); });
   item("Close", () => closeTab(tab), "danger");
@@ -1374,30 +1636,31 @@ $("v2-close").addEventListener("click", () => setSecond(null));
 
 const X_LINK = /^https?:\/\/(?:www\.|mobile\.)?(?:x|twitter)\.com\/[A-Za-z0-9_]{1,15}\/status(?:es)?\/(\d{1,25})(?:[/?#]|$)/i;
 const IMAGE_LINK = /\.(?:png|jpe?g|gif|webp)$/i;
-const xCards = new Map(); // post id -> promise of its card (null when unavailable)
-
 let previewLookups = 0;
-const previewQueue = [];
+const previewQueue = []; // { run, drop }, oldest first
 
-/** At most three preview lookups at once: the services behind them ask not to be sent bursts, and a page of history can link many. */
-async function queuedPreview(path) {
-  if (previewLookups >= 3) await new Promise((r) => previewQueue.push(r)); // (whoever finishes hands over its place)
-  else previewLookups++;
-  try {
-    return await api(path);
-  } finally {
-    const next = previewQueue.shift();
-    if (next) next(); else previewLookups--;
-  }
+/** At most 3 lookups at once (the services behind them ask not to be sent bursts) and 20 waiting; past that the oldest gives up its place, so link spam can't hold up the rest of the app. */
+function queuedPreview(path, forget) {
+  return new Promise((resolve) => {
+    const run = () => {
+      previewLookups++;
+      api(path).then((r) => resolve(r && r.ok ? r.card : null)).finally(() => { previewLookups--; previewQueue.shift()?.run(); });
+    };
+    if (previewLookups < 3) { run(); return; }
+    previewQueue.push({ run, drop: () => { forget(); resolve(null); } }); // (forgotten: the next message with this link asks again)
+    if (previewQueue.length > 20) previewQueue.shift().drop();
+  });
 }
+
+const xCards = new Map(); // post id -> promise of its card (null when unavailable)
 
 function fetchXCard(id) {
   let p = xCards.get(id);
   if (!p) {
-    p = queuedPreview("/api/preview/x?id=" + id).then((r) => (r && r.ok ? r.card : null));
+    p = queuedPreview("/api/preview/x?id=" + id, () => xCards.delete(id));
     if (xCards.size > 100) xCards.delete(xCards.keys().next().value);
     xCards.set(id, p);
-    p.then((c) => { if (!c) setTimeout(() => xCards.delete(id), 60000); }); // a failure is tried again later
+    p.then((c) => { if (!c) setTimeout(() => { if (xCards.get(id) === p) xCards.delete(id); }, 60000); }); // a failure is tried again later
   }
   return p;
 }
@@ -1409,10 +1672,10 @@ const imgurCards = new Map(); // album id -> promise of its card (null when unav
 function fetchImgurCard(id) {
   let p = imgurCards.get(id);
   if (!p) {
-    p = queuedPreview("/api/preview/imgur?id=" + id).then((r) => (r && r.ok ? r.card : null));
+    p = queuedPreview("/api/preview/imgur?id=" + id, () => imgurCards.delete(id));
     if (imgurCards.size > 100) imgurCards.delete(imgurCards.keys().next().value);
     imgurCards.set(id, p);
-    p.then((c) => { if (!c) setTimeout(() => imgurCards.delete(id), 60000); });
+    p.then((c) => { if (!c) setTimeout(() => { if (imgurCards.get(id) === p) imgurCards.delete(id); }, 60000); });
   }
   return p;
 }
@@ -1533,7 +1796,7 @@ window.toolsLinkPreviews = (tab, li, body) => {
 window.toolsLookupUser = async (tab, name) => {
   const r = await api("/api/lookup/user?login=" + encodeURIComponent(name.toLowerCase()));
   if (!r || !r.ok) { sysLine(tab, "Couldn't look up " + name + ": " + ((r && r.error) || "try again"), "err"); return; }
-  openUserCard(tab, { id: r.user.id, login: r.user.login, name: r.user.name, color: "", badges: [] });
+  openUserCard(tab, { id: r.user.id, login: r.user.login, name: r.user.name, color: "", badges: [], profile: r.user });
 };
 
 // ---------- Settings → Diagnostics ----------
@@ -1704,7 +1967,7 @@ function openSwitcher() {
     const handle = raw.replace(/^[#@]/, "");
     if (/^[A-Za-z0-9_]{1,25}$/.test(handle) && !tabs.has(handle.toLowerCase())) {
       shown.push({ kind: "Channel", label: "Open channel " + handle.toLowerCase(), sub: "any Twitch channel", run: () => openTab(handle) });
-      shown.push({ kind: "User", label: "Look up @" + handle.toLowerCase(), sub: "profile and follow age", run: () => active && toolsLookupUser(active, handle) });
+      if (active) shown.push({ kind: "User", label: "Look up @" + handle.toLowerCase(), sub: "profile and follow age", run: () => toolsLookupUser(active, handle) });
     }
     index = Math.min(index, Math.max(0, shown.length - 1));
     list.replaceChildren(...shown.map((e, i) => {
@@ -1713,7 +1976,6 @@ function openSwitcher() {
       li.setAttribute("role", "option");
       li.setAttribute("aria-selected", String(i === index));
       li.append(el("span", "sw-kind", e.kind), el("span", "sw-label", e.label), el("span", "sw-sub hint", e.sub || ""));
-      li.addEventListener("pointerdown", (ev) => { ev.preventDefault(); run(i); });
       return li;
     }));
     if (!shown.length) list.appendChild(el("li", "hint sw-none", "Nothing matches."));
@@ -1727,7 +1989,12 @@ function openSwitcher() {
     else if (e.key === "Enter") { run(index); e.preventDefault(); }
     else if (e.key === "Escape") { closeSwitcher(); e.preventDefault(); e.stopPropagation(); }
   });
-  node.addEventListener("pointerdown", (e) => { if (e.target === node) closeSwitcher(); });
+  // click, not pointerdown: a swipe that scrolls the list starts with one, and the rest of the tap would land on whatever opens.
+  list.addEventListener("mousedown", (e) => e.preventDefault()); // keep focus (and a phone's keyboard) on the box
+  list.addEventListener("click", (e) => { const li = e.target.closest(".sw-row"); if (li) run([...list.children].indexOf(li)); });
+  let pressed = false; // (a drag that starts in the box and ends outside isn't a tap outside)
+  node.addEventListener("pointerdown", (e) => { pressed = e.target === node; });
+  node.addEventListener("click", (e) => { if (pressed && e.target === node) closeSwitcher(); });
   render();
   input.focus();
   // The followed channels may not be loaded yet; add them when they arrive.
@@ -1755,8 +2022,13 @@ function setFocus(on) {
   if (active) { scrollToBottom(active); }
 }
 $("focus-exit").addEventListener("click", () => setFocus(false));
+// Escape closes what's open first. Whatever that is closes itself before the second listener runs, so the first one looks beforehand.
+let escapeTaken = false;
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && document.querySelector(".app").classList.contains("focus") && $("sheet").hidden && !switcher && $("account-menu").hidden) setFocus(false);
+  if (e.key === "Escape") escapeTaken = !!(switcher || tabMenu || emoteTip) || e.target === $("search") || ["sheet", "account-menu", "browse-modal", "embed-modal", "quality-menu"].some((id) => !$(id).hidden);
+}, true);
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !escapeTaken && document.querySelector(".app").classList.contains("focus")) setFocus(false);
 });
 
 })();

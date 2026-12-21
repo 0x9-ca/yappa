@@ -292,6 +292,16 @@ const MASTER = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6890302,RESOLUTION=1920x108
   check("a failing service is a 502 saying what it answered", r.status === 502 && /503/.test((await r.json()).error));
   r = await get("/api/preview/x?id=7004", sess);
   check("an unreachable service is a 502 with a plain message", r.status === 502 && /reach/.test((await r.json()).error));
+  // A flood of different posts: the page spaces them out (queuedPreview). Here none may wait for another's answer, or the Workers runtime kills it.
+  let letGo, asked = 0;
+  const held = new Promise((ok) => { letGo = ok; });
+  const quickFetch = globalThis.fetch;
+  globalThis.fetch = async (u, init) => { if (String(u).startsWith("https://mbedfx.app/_api/v1")) { asked++; await held; } return quickFetch(u, init); };
+  const flood = Array.from({ length: 25 }, (_, i) => get("/api/preview/x?id=" + (7100 + i), sess));
+  await new Promise((ok) => setTimeout(ok, 50));
+  const together = asked;
+  letGo();
+  check("no preview lookup waits for another request's", together === 25 && (await Promise.all(flood)).every((x) => x.status === 200), String(together));
   globalThis.fetch = realFetch2;
 
   // Imgur album preview route.
@@ -682,7 +692,7 @@ const MASTER = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6890302,RESOLUTION=1920x108
   const typesAsked = () => seen.filter((s) => s.key === "POST /eventsub/subscriptions").map((s) => s.body.type + "@" + s.body.version);
   d = make({}, MODERATES);
   r = await d.loop.chatSubscribe("somechan", "sock", { modLog: true });
-  check("joining a channel you moderate asks for chat, raids and every moderator feed, for this socket", r.ok && r.isMod === true && r.automod && r.feeds.modLog && r.feeds.suspicious && r.feeds.unbans && !r.modUnknown && r.subscriptionIds.length === 12 && typesAsked().includes("channel.moderate@2") && seen.filter((s) => s.body && s.body.transport).every((s) => s.body.transport.session_id === "sock"), JSON.stringify([r, typesAsked()]));
+  check("joining a channel you moderate asks for chat, raids and every moderator feed, for this socket", r.ok && r.isMod === true && r.automod && r.feeds.modLog && r.feeds.suspicious && r.feeds.unbans && !r.modUnknown && r.subscriptionIds.length === 13 && typesAsked().includes("channel.moderate@2") && seen.filter((s) => s.body && s.body.transport).every((s) => s.body.transport.session_id === "sock"), JSON.stringify([r, typesAsked()]));
   const NEEDS = ["blocked_terms", "chat_settings", "unban_requests", "banned_users", "chat_messages", "warnings"];
   check("signing in asks for every permission the moderator log needs", [...NEEDS.map((n) => "moderator:manage:" + n), "moderator:read:moderators", "moderator:read:vips"].every((s) => ALL.includes(s)));
   let tried = 0;
@@ -712,7 +722,7 @@ const MASTER = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6890302,RESOLUTION=1920x108
   check("when Twitch can't say whether you moderate, the join works and says it's unknown", r.ok && r.isMod === null && r.modUnknown === true);
   down = false; seen = [];
   r = await d.loop.chatSubscribe("somechan", "sock", { modOnly: true });
-  check("asking again adds just the moderator feeds", r.ok && r.isMod === true && !r.modUnknown && r.automod && !typesAsked().some((t) => /channel\.(chat|raid)/.test(t)) && r.subscriptionIds.length === 4, JSON.stringify(typesAsked()));
+  check("asking again adds just the moderator feeds", r.ok && r.isMod === true && !r.modUnknown && r.automod && !typesAsked().some((t) => /channel\.(chat|raid)/.test(t)) && r.subscriptionIds.length === 5, JSON.stringify(typesAsked()));
   down = true;
   const realNow = Date.now;
   Date.now = () => realNow() + 10 * 60e3;
@@ -988,6 +998,28 @@ const MASTER = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6890302,RESOLUTION=1920x108
   const refused = [await join(status(400)), await join(status(403)), await join(null)];
   check("a refusal or an unknown channel is final", refused.every((x) => x.ok === false && !x.retry), JSON.stringify(refused));
 }
+// =============== Durable Object: what joining a moderated channel subscribes to ===============
+{
+  const realFetch = globalThis.fetch;
+  const types = [];
+  globalThis.fetch = async (u, init) => {
+    const url = String(u);
+    if (url.includes("/eventsub/subscriptions")) { types.push(JSON.parse(init.body).type); return Response.json({ data: [{ id: "s" + types.length }] }); }
+    if (url.includes("/users")) return Response.json({ data: [{ id: "4242", login: "testuser", display_name: "TestUser" }] });
+    return Response.json({ data: [{}] });
+  };
+  const join = async (scopes) => {
+    types.length = 0;
+    const tokens = { accessToken: "a", refreshToken: "r", expiresAt: Date.now() + 3600e3, validatedAt: Date.now(), userId: "4242", login: "testuser", scopes };
+    return makeColorLoop(worker.ColorLoop, { TWITCH_CLIENT_ID: "test" }, { tokens }).loop.chatSubscribe("testuser", "sess");
+  };
+  const r = await join(["moderator:manage:unban_requests"]);
+  check("a moderator hears about unban requests being made and being answered", r.ok && r.feeds.unbans && types.includes("channel.unban_request.create") && types.includes("channel.unban_request.resolve"), JSON.stringify([r, types]));
+  await join([]);
+  check("...but neither is asked for without the permission", !types.some((t) => t.includes("unban")), types.join());
+  globalThis.fetch = realFetch;
+}
+
 
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

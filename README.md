@@ -71,7 +71,8 @@ WebSocket and Helix API, and it runs as a web app you can install on your phone 
 - Your own timeout buttons: choose which lengths show on a user card (Settings → Filters and moderation →
   Moderator presets), the length the message menu uses, and a list of reasons to pick from.
 - AutoMod queue (allow or deny held messages), warnings, and monitoring or restricting suspicious users.
-- Messages Twitch flags as suspicious are marked in chat; an optional line shows other moderators' actions.
+- Messages Twitch flags as suspicious are marked in chat, and what a restricted person writes (which never reaches
+  chat) is shown to you as a line marked as such; an optional line shows other moderators' actions.
 
 ### Video, clips and VODs
 
@@ -89,8 +90,9 @@ WebSocket and Helix API, and it runs as a web app you can install on your phone 
 
 - **Mentions** (account menu or Alt+M) collects @mentions and highlights from every open channel, including
   those missed while disconnected; **All chats** (Alt+A) shows them all in one feed.
-- Highlight rules, notifications and sound (for mentions, highlights and AutoMod holds); go-live alerts for followed channels and a line in chat when a
-  channel changes its title or category (only while Yappa is open).
+- Highlight rules, notifications and sound (for mentions, highlights and AutoMod holds); go-live alerts for
+  followed channels and a line in chat when a channel changes its title or category (only while Yappa is open).
+  Whispers and unban requests notify too when notifications are on.
 - Mute filters: hide known bots, `!commands`, and words, phrases or `/patterns/`. Ignored, blocked and muted
   text is also left out of resub notices and reply quotes.
 - Tap the live chip for uptime and a viewer graph; a countdown shows when slow mode lets you chat again.
@@ -103,7 +105,8 @@ WebSocket and Helix API, and it runs as a web app you can install on your phone 
   size and notification choices stay per device). A change made offline or just before closing the app is
   sent the next time, and people sharing a browser each get their own data.
 - Per-channel overrides for notifications, sound, go-live alerts and muted words, and (where the browser has a
-  built-in translator) automatic translation of foreign-language messages in that channel.
+  built-in translator) automatic translation of foreign-language messages in that channel; a language the browser
+  has to download first is offered with a button in chat.
 - Private notes and colored labels on people; quick messages for things you type often; favorite emotes.
 - A Diagnostics section in Settings: server version, token and permission status (with what each missing
   permission is for and a reconnect link), recent failed requests and startup timings, with a copy button.

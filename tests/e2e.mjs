@@ -15,7 +15,7 @@ const browser = await chromium.launch({
 });
 const ctx = await browser.newContext({ viewport: { width: 390, height: 760 }, isMobile: true, hasTouch: true, deviceScaleFactor: process.env.SHOTS ? 2 : 1 }); // 2x only for the README gallery
 // Shorten the app's own waits (color-bump grace, raid countdown, sync delay) so tests don't sit through them.
-await ctx.addInitScript(() => { window.__timing = { bump: 100, raidTick: 60, sync: 60, clipRetry: 150, sayMs: 300, watchdog: 250, find: 60, holdMs: 150, repeatMs: 200, repeatFastMs: 60, favHoldMs: 150 }; });
+await ctx.addInitScript(() => { window.__timing = { bump: 100, raidTick: 60, sync: 60, clipRetry: 150, sayMs: 300, watchdog: 250, find: 60, holdMs: 150, repeatMs: 200, repeatFastMs: 60, favHoldMs: 150, withheld: 60 }; });
 // Lets the tests wait for "the page has stopped reacting" instead of sleeping a fixed time (see settle()).
 // Anything that can still change the page counts as activity: requests, socket traffic, DOM changes,
 // scrolling and resizing, and short timers that haven't fired yet.
@@ -101,6 +101,8 @@ let statusDown = false, slowSend = 0, slowToken = 0, slowEmbedScript = 0;
 let followingMode = "ok";
 let followedExtra = false;
 let toolsScope = true;
+let toolHook = null; // (url, method, body) => what to answer a moderator or personal tool request with instead, if anything
+let previewDelay = 0, previewsNow = 0, previewsPeak = 0;
 const yappaStartedAt = new Date(Date.now() - 3 * 3600e3).toISOString();
 let syncStore = null, syncMockOff = false, syncDown = false;
 let statusMock = null; // (url) => what the next /api/status calls answer instead (a falsy value: the usual answer)
@@ -234,6 +236,7 @@ await ctx.route("**/*", async (route) => {
     if (u.pathname === "/api/preview/x") {
       const id = u.searchParams.get("id");
       log.xPreviews = [...(log.xPreviews || []), id];
+      if (previewDelay) { previewsPeak = Math.max(previewsPeak, ++previewsNow); await sleep(previewDelay); previewsNow--; }
       const author = { name: "Some One", handle: "someone", avatar: "https://pbs.twimg.com/profile_images/1/a.jpg", verified: true };
       const base = { id, url: "https://x.com/someone/status/" + id, text: "hello from X, a post worth a card", createdAt: "2026-10-01T12:00:00.000Z", author, replies: 12, retweets: 340, likes: 1234, views: null, media: null, sensitive: false, moreMedia: 0 };
       if (id === "8001") return j({ ok: true, card: { ...base, media: { kind: "photo", url: "https://pbs.twimg.com/media/photo.jpg", width: 600, height: 340 }, moreMedia: 1 } });
@@ -264,6 +267,8 @@ await ctx.route("**/*", async (route) => {
       const b = m === "POST" ? body() : {};
       log.tools = [...(log.tools || []), m + " " + u.pathname + (m === "POST" ? " " + JSON.stringify(b) : "")];
       if (!toolsScope) return route.fulfill({ status: 403, json: { ok: false, error: "Reconnect Twitch to allow this.", needsScope: true } });
+      const special = toolHook && await toolHook(u, m, b);
+      if (special) return route.fulfill(special);
       switch (u.pathname) {
         case "/api/mod/announce": return j({ ok: true });
         case "/api/mod/shoutout": return j({ ok: true, target: "OtherChan" });
@@ -791,6 +796,11 @@ await page.evaluate(() => composer.setText(""));
   await page.evaluate(() => { settings.syncBlocks = false; saveSettings(); toolsReloadBlocks(); });
   await settle(200);
   check("unless you turn that off", await page.$eval('li[data-id="blockedmsg"]', (l) => !l.classList.contains("ignored")));
+  await page.evaluate(() => document.querySelector('li[data-id="blockedmsg"] .name').click());
+  await page.waitForSelector("#sheet .card-actions");
+  const offCard = await page.$$eval("#sheet .card-actions button", (b) => b.map((x) => x.textContent));
+  check("with the block list setting off, someone you blocked is still offered Unblock", offCard.includes("Unblock") && !offCard.includes("Block"), JSON.stringify(offCard));
+  await page.keyboard.press("Escape");
   await page.evaluate(() => { settings.syncBlocks = true; saveSettings(); toolsReloadBlocks(); });
   await settle(200);
 
@@ -804,6 +814,23 @@ await page.evaluate(() => composer.setText(""));
   sockets[0].send(chat("999", "susp2", "Early", "7003", "first"));
   await page.waitForSelector('li[data-id="susp2"] .flag.suspicious');
   check("the flag also lands when the flagged event arrives before the message", /monitored, possible ban evader/.test(await page.textContent('li[data-id="susp2"] .flag.suspicious')));
+  const restricted = (id, uid, login, text) => msg("notification", { subscription: { type: "channel.suspicious_user.message" }, event: { broadcaster_user_id: "999", user_id: uid, user_login: login, user_name: login[0].toUpperCase() + login.slice(1), low_trust_status: "restricted", ban_evasion_evaluation: "possible", types: [], message: { message_id: id, text, fragments: [{ type: "text", text }] } } });
+  sockets[0].send(restricted("held1", "7020", "muzzled", "nobody hears me"));
+  await page.waitForSelector('li[data-id="held1"]');
+  const held = await page.$eval('li[data-id="held1"]', (l) => ({ text: l.textContent, buttons: l.querySelectorAll("button").length }));
+  check("a restricted person's message, which never reaches chat, is shown to moderators and says so", /Restricted: only moderators see this \(possible ban evader\)/.test(held.text) && /Muzzled: nobody hears me/.test(held.text) && held.buttons === 0, JSON.stringify(held));
+  await page.evaluate(() => {
+    const ev = (id, uid) => ({ broadcaster_user_id: "999", user_id: uid, user_login: "x", user_name: "X", low_trust_status: "restricted", message: { message_id: id, text: "older", fragments: [] } });
+    handleEvent("channel.suspicious_user.message", ev("held2", "7021"), Number(document.querySelector('li[data-id="held1"]').dataset.ts) - 1);
+    handleEvent("channel.suspicious_user.message", ev("held3", "7022"), Date.now());
+    settings.hidden.push({ id: "7022", name: "X" });
+  });
+  await page.waitForSelector('li[data-id="held3"]', { state: "attached" });
+  check("...in time order, and hidden if you ignore them", await page.evaluate(() => { const h2 = document.querySelector('li[data-id="held2"]'), h3 = document.querySelector('li[data-id="held3"]'); return !!(h2.compareDocumentPosition(document.querySelector('li[data-id="held1"]')) & Node.DOCUMENT_POSITION_FOLLOWING) && h3.classList.contains("ignored"); }));
+  await page.evaluate(() => { settings.hidden = settings.hidden.filter((h) => h.id !== "7022"); });
+  sockets[0].send(chat("999", "held1", "Muzzled", "7020", "nobody hears me"));
+  await page.waitForSelector('li[data-id="held1"] .actions', { state: "attached" });
+  check("...and if it turns up in chat after all, that replaces the line", await page.$$eval('li[data-id="held1"]', (l) => l.length === 1 && !l[0].classList.contains("withheld")));
   const ev2 = (extra) => msg("notification", { subscription: { type: "channel.moderate" }, event: { broadcaster_user_id: "999", moderator_user_id: "50", moderator_user_login: "modbot", moderator_user_name: "ModBot", ...extra } });
   sockets[0].send(ev2({ action: "ban", ban: { user_name: "Troll", reason: "spam" } }));
   await settle(200);
@@ -816,6 +843,13 @@ await page.evaluate(() => composer.setText(""));
   await settle(300);
   const logLines = await page.$$eval("li.modlog", (l) => l.map((x) => x.textContent));
   check("with the log on, bans, timeouts, deletions and chat modes appear as lines", ["ModBot banned Troll: spam", "ModBot timed out Mouthy for 10m: rude", "ModBot deleted a message from Mouthy: \u201cbad words\u201d", "ModBot turned on slow mode (30s)"].every((t) => logLines.includes(t)), JSON.stringify(logLines.slice(-5)));
+  sockets[0].send(ev2({ action: "approve_unban_request", unban_request: { is_approved: true, user_name: "Sorry", user_login: "sorry", moderator_message: "" } }));
+  sockets[0].send(ev2({ action: "add_blocked_term", automod_terms: { action: "add", list: "blocked", terms: ["one", "two", "three", "four", "five", "six"], from_automod: false } }));
+  sockets[0].send(ev2({ action: "shared_chat_ban", shared_chat_ban: { user_name: "Visitor", reason: "spam" } }));
+  sockets[0].send(ev2({ action: "timeout", timeout: { user_name: "Longer", reason: "", expires_at: new Date(Date.now() + 90 * 60e3).toISOString() } }));
+  await page.waitForFunction(() => [...document.querySelectorAll("li.modlog")].some((l) => /Longer/.test(l.textContent)));
+  const more = await page.$$eval("li.modlog", (l) => l.map((x) => x.textContent));
+  check("the log names who an unban request was from, which terms, shared-chat actions, and exact timeout lengths", ["ModBot approved an unban request from Sorry", "ModBot added a blocked term: \u201cone\u201d, \u201ctwo\u201d, \u201cthree\u201d, \u201cfour\u201d, \u201cfive\u201d and 1 more", "ModBot banned Visitor in shared chat: spam", "ModBot timed out Longer for 1h 30m"].every((t) => more.includes(t)), JSON.stringify(more.slice(-4)));
   await page.evaluate(() => { settings.modLog = false; saveSettings(); });
   sockets[0].send(msg("notification", { subscription: { type: "channel.unban_request.create" }, event: { id: "r2", broadcaster_user_id: "999", user_id: "7004", user_login: "banned1", user_name: "Banned1", text: "I'm sorry", created_at: new Date().toISOString() } }));
   await page.waitForFunction(() => document.getElementById("modtools-count").textContent === "1" && !document.getElementById("modtools-count").hidden);
@@ -846,7 +880,64 @@ await page.evaluate(() => composer.setText(""));
   await page.click('.tools button:has-text("Send")');
   await page.waitForSelector(".whisper-msg.mine");
   check("replying sends the whisper and shows it", log.tools.some((x) => x === 'POST /api/whisper {"user_id":"7010","message":"sure, what\'s up"}') && (await page.textContent(".whisper-msg.mine")) === "sure, what's up");
+  const whisper = (id, uid, name, text) => sockets[0].send(msg("notification", { subscription: { type: "user.whisper.message" }, event: { from_user_id: uid, from_user_login: name.toLowerCase(), from_user_name: name, to_user_id: "111", whisper_id: id, whisper: { text } } }));
+  const whisperBox = () => page.evaluate(() => { const i = document.querySelector(".tools input[type=text]"); return { value: i.value, focused: document.activeElement === i, log: document.querySelector(".whisper-log").textContent }; });
+  await page.focus(".tools input[type=text]");
+  await page.keyboard.type("half a re");
+  whisper("w2", "7010", "Whisperer", "still there?");
+  await page.waitForFunction(() => document.querySelector(".whisper-log").textContent.includes("still there?"));
+  await page.keyboard.type("ply");
+  let wb = await whisperBox();
+  check("a whisper arriving while you type joins the thread without taking the reply box away", wb.focused && wb.value === "half a reply", JSON.stringify(wb));
+  whisper("w3", "7011", "Otherone", "hi, someone else");
+  await page.waitForSelector("#profile-btn.has-whisper");
+  await page.click('.tools button:has-text("All whispers")');
+  await page.click('.tool-thread:has-text("Otherone")');
+  wb = await whisperBox();
+  check("a reply half-written to one person isn't carried into another's thread", wb.value === "" && /someone else/.test(wb.log), JSON.stringify(wb));
+  await page.click('.tools button:has-text("All whispers")');
+  await page.click('.tool-thread:has-text("Whisperer")');
+  check("...and is still there when you go back", (await whisperBox()).value === "half a reply");
+  let letWhisper;
+  const whisperGate = new Promise((ok) => { letWhisper = ok; });
+  toolHook = async (u) => { if (u.pathname === "/api/whisper") await whisperGate; };
+  const whispersSent = () => log.tools.filter((x) => x.startsWith("POST /api/whisper ")).length;
+  const sent0 = whispersSent();
+  await page.focus(".tools input[type=text]");
+  await page.click('.tools button:has-text("Send")');
+  whisper("w4", "7010", "Whisperer", "hello?");
+  await page.waitForFunction(() => document.querySelector(".whisper-log").textContent.includes("hello?"));
+  await page.keyboard.press("Enter");
+  const midSend = await page.$eval('.tools button:has-text("Send")', (b) => b.disabled);
+  letWhisper();
+  await page.waitForFunction(() => [...document.querySelectorAll(".whisper-msg.mine")].some((x) => x.textContent === "half a reply"));
+  toolHook = null;
+  wb = await whisperBox();
+  check("a whisper can't be sent twice while it's on its way; then the box is empty and keeps the focus", midSend && whispersSent() === sent0 + 1 && wb.value === "" && wb.focused, JSON.stringify([midSend, whispersSent() - sent0, wb]));
   await page.keyboard.press("Escape");
+  // System notifications follow the Notifications setting.
+  await page.evaluate(() => {
+    window.__notes = [];
+    window.__realNotification = window.Notification;
+    window.Notification = class { constructor(t) { __notes.push(t); } static permission = "granted"; };
+    window.__realShow = ServiceWorkerRegistration.prototype.showNotification;
+    ServiceWorkerRegistration.prototype.showNotification = async (t) => { __notes.push(t); };
+  });
+  const unbanAsk = (id) => sockets[0].send(msg("notification", { subscription: { type: "channel.unban_request.create" }, event: { id, broadcaster_user_id: "999", user_id: "7030", user_login: "asker", user_name: "Asker", text: "please", created_at: new Date().toISOString() } }));
+  await page.evaluate(() => { activate(tabs.get("otherchan")); settings.notify = false; });
+  whisper("w5", "7011", "Otherone", "quietly"); unbanAsk("n1");
+  await settle(300);
+  const quiet = await page.evaluate(() => __notes.splice(0));
+  await page.evaluate(() => { settings.notify = true; });
+  whisper("w6", "7011", "Otherone", "loudly"); unbanAsk("n2");
+  await settle(300);
+  const loud = await page.evaluate(() => __notes.splice(0));
+  await page.evaluate(() => { settings.channels.yappa = { notify: "off" }; });
+  unbanAsk("n3");
+  await settle(300);
+  const chanOff = await page.evaluate(() => __notes.splice(0));
+  check("whispers and unban requests only notify with Notifications on (and the channel not set to Never)", quiet.length === 0 && loud.join() === "Whisper from Otherone,Unban request in #Yappa" && chanOff.length === 0, JSON.stringify([quiet, loud, chanOff]));
+  await page.evaluate(() => { window.Notification = window.__realNotification; ServiceWorkerRegistration.prototype.showNotification = window.__realShow; delete settings.channels.yappa; settings.notify = false; saveSettings(); const t = tabs.get("yappa"); t.unbanIds = new Set(); t.unbanCount = 0; activate(t); });
 
   // Go-live alerts and stream changes
   await page.evaluate(() => { settings.liveAlerts = true; saveSettings(); toolsLiveSettingChanged(); });
@@ -877,12 +968,19 @@ await page.evaluate(() => composer.setText(""));
   check("Discover starts with the top live streams", (await page.textContent(".discover")).includes("Top live streams") && (await page.textContent(".disc-row")).includes("TopStreamer") && (await page.textContent(".disc-row")).includes("45k watching"));
   await page.screenshot({ path: dir + "/t71-discover.png" });
   await shot("discover");
+  await page.focus(".discover input");
+  await page.keyboard.type("mi");
+  await page.waitForSelector(".discover .disc-row:has-text(\"Findable\")");
+  await page.keyboard.type("ne");
+  const typed = await page.evaluate(() => { const i = document.querySelector(".discover input"); return [i.value, document.activeElement === i]; });
+  check("results arriving while you type leave the search box (and the phone keyboard) alone", typed[0] === "mine" && typed[1], JSON.stringify(typed));
   await page.fill(".discover input", "mine");
   await page.waitForSelector(".discover .disc-row:has-text(\"Findable\")");
   check("typing searches channels (live first) and offers matching categories", (await page.$$eval(".discover .disc-row b", (b) => b.map((x) => x.textContent))).join() === "Findable,Sleepy (offline)" && (await page.$$eval(".discover .browse-tabs button", (b) => b.map((x) => x.textContent))).includes("Minecraft"));
   await page.click('.discover .browse-tabs button:has-text("Minecraft")');
   await page.waitForSelector('.discover:has-text("Live in Minecraft")');
   check("choosing a category lists its live streams", log.discover.at(-1) === "/api/discover/top?game_id=27471" && (await page.textContent(".disc-row")).includes("Minecraft run"));
+  check("...and empties the search box", (await page.inputValue(".discover input")) === "");
   // A page cursor Twitch no longer takes: Try again starts the list over instead of repeating it.
   discoverRestart = true;
   await page.click('.discover button:has-text("All categories")');
@@ -899,6 +997,13 @@ await page.evaluate(() => composer.setText(""));
   check("Open opens the channel in a tab", true);
   await page.evaluate(() => closeTab(tabs.get("topstreamer")));
   await page.evaluate(() => activate(tabs.get("yappa")));
+  await page.click("#profile-btn");
+  await page.click('#account-menu button:has-text("Discover streams")');
+  await page.waitForSelector(".discover .disc-row");
+  await page.fill(".discover input", "ab");
+  await page.click("#sheet-close");
+  await sleep(500); // (the search waits 350ms after the last key)
+  check("closing Discover right after typing keeps it closed", await page.$eval("#sheet", (n) => n.hidden));
   // The channel box also searches Twitch.
   await page.fill("#channel", "");
   await page.type("#channel", "find");
@@ -3624,6 +3729,14 @@ check("history marks messages deleted before they were loaded", await page.evalu
   cur().send(chat(bidNow, "cmb2", "Livetalk", "9302", "and in the other channel"));
   await page.waitForFunction(() => document.querySelector("#sheet .combined").textContent.includes("and in the other channel"));
   check("new messages from every channel arrive live, without action buttons", await page.evaluate(() => !document.querySelector("#sheet .combined .actions")));
+  cur().send(chat(otherId, "cmb3", "Livetalk", "9303", "see https://example.com/page"));
+  await page.waitForSelector('#sheet .combined li[data-id="cmb3"] a.link');
+  cur().send(msg("notification", { subscription: { type: "channel.chat.message_delete" }, event: { broadcaster_user_id: otherId, message_id: "cmb1" } }));
+  cur().send(msg("notification", { subscription: { type: "channel.chat.clear_user_messages" }, event: { broadcaster_user_id: otherId, target_user_id: "9301", target_user_name: "Early" } }));
+  await page.waitForFunction(() => document.querySelector('.messages:not(.combined) li[data-id="cmb0"].deleted'));
+  check("messages removed by a moderator are marked in the feed too", await page.evaluate(() => ["cmb0", "cmb1"].every((id) => document.querySelector('#sheet .combined li[data-id="' + id + '"] .flag.deleted')) && !document.querySelector('#sheet .combined li[data-id="cmb2"].deleted')));
+  await page.evaluate(() => { document.addEventListener("click", (e) => e.preventDefault(), { once: true, capture: true }); document.querySelector('#sheet .combined li[data-id="cmb3"] a.link').click(); });
+  check("a link in the feed only opens the link", await page.$eval("#sheet", (n) => !n.hidden));
   await shot("combined-feed");
   await page.evaluate((n) => { [...document.querySelectorAll("#sheet .combined li")].find((li) => li.dataset.channel === n).click(); }, other);
   check("tapping a line opens that channel", (await page.evaluate(() => active.login)) === other && await page.$eval("#sheet", (s) => s.hidden));
@@ -3664,10 +3777,14 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await page.evaluate(() => activate(tabs.get("yappa")));
 
   // ---- export ----
+  cur().send(chat("999", "exp1", "Emoter", "9310", "hello Kappa catJAM", { fragments: [{ type: "text", text: "hello " }, { type: "emote", text: "Kappa", emote: { id: "25" } }, { type: "text", text: " catJAM" }] }));
+  cur().send(chat("999", "exp2", "Emoter", "9310", "[Cat GIF by Someone]", { fragments: [{ type: "gif", text: "[Cat GIF by Someone]", gif: { url: "https://media.giphy.com/cat.gif" } }] }));
+  await page.waitForSelector('li[data-id="exp2"]', { state: "attached" });
   await page.click("#profile-btn");
   const [dl] = await Promise.all([page.waitForEvent("download"), page.click('#account-menu button:has-text("Save this chat (text)")')]);
   const dlText = readFileSync(await dl.path(), "utf8");
   check("Save this chat (text) downloads the visible messages", /^yappa-chat-.*\.txt$/i.test(dl.suggestedFilename()) && /SomeoneElse: a perfectly fine message/.test(dlText) && !/Nightbot/.test(dlText), dl.suggestedFilename() + " " + dlText.slice(0, 120));
+  check("emotes are saved by name and GIFs as their link", dlText.includes("Emoter: hello Kappa catJAM\n") && dlText.includes("Emoter: https://media.giphy.com/cat.gif\n"), dlText.slice(-300));
   await page.click("#profile-btn");
   const [dl2] = await Promise.all([page.waitForEvent("download"), page.click('#account-menu button:has-text("Save this chat (JSON)")')]);
   const parsed = JSON.parse(readFileSync(await dl2.path(), "utf8"));
@@ -3689,6 +3806,23 @@ check("history marks messages deleted before they were loaded", await page.evalu
   check("Alt+V toggles the video", (await page.evaluate(() => settings.video)) === !vid);
   await page.keyboard.press("Alt+v");
   await page.evaluate(() => document.activeElement && document.activeElement.blur());
+  // On a Mac, Option moves the caret and types symbols (e.key is then the symbol).
+  await page.evaluate(() => { Object.defineProperty(navigator, "platform", { configurable: true, get: () => "MacIntel" }); window.__closed = []; window.__closeTab = closeTab; window.closeTab = (t) => window.__closed.push(t.login); });
+  const press = (init) => page.evaluate((i) => { (document.activeElement || document.body).dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, altKey: true, ...i })); return active.login; }, init);
+  const second1 = await page.evaluate(() => [...tabs.keys()][1]), first1 = await page.evaluate(() => [...tabs.keys()][0]);
+  await page.evaluate(() => { activate([...tabs.values()][1]); composer.setText("half a thought"); composer.focus(); });
+  const typingMac = [await press({ key: "ArrowLeft", code: "ArrowLeft" }), await press({ key: "å", code: "KeyA" }), await press({ key: "∑", code: "KeyW" }), await press({ key: "[", code: "Digit1" }), await press({ key: "¡", code: "Digit1", ctrlKey: true })];
+  check("on a Mac, Option with arrows and letters is left alone while you're typing", typingMac.every((l) => l === second1) && await page.evaluate(() => document.getElementById("sheet").hidden && window.__closed.length === 0), JSON.stringify(typingMac));
+  await page.evaluate(() => { activate([...tabs.values()][1]); composer.focus(); });
+  const money = [];
+  for (const key of ["€", "£", "¥", "¢"]) money.push(await press({ key, code: "Digit1" }));
+  check("...and so are the currency signs some layouts have on Option+digit", money.every((l) => l === second1), JSON.stringify(money));
+  check("Option+1 goes to the first tab though its key is a symbol", (await press({ key: "¡", code: "Digit1" })) === first1);
+  await page.evaluate(() => { composer.setText(""); document.activeElement.blur(); });
+  const right = await press({ key: "ArrowRight", code: "ArrowRight" });
+  await press({ key: "∑", code: "KeyW" });
+  check("outside a text box Option+arrows switch tabs and Option+W closes one", right === second1 && (await page.evaluate(() => window.__closed.join())) === second1, right);
+  await page.evaluate((n) => { delete navigator.platform; window.closeTab = window.__closeTab; activate(tabs.get(n)); }, a0);
   await page.keyboard.press("/");
   check("/ jumps to the message box", await page.evaluate(() => document.activeElement === document.getElementById("message")));
   syncMockOff = true;
@@ -3752,6 +3886,31 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await page.waitForSelector('li[data-id="cm2"]', { state: "attached" });
   check("it hides there and nowhere else", await page.evaluate(() => document.querySelector('li[data-id="cm1"]').classList.contains("ignored") && !document.querySelector('li[data-id="cm2"]').classList.contains("ignored")));
   await page.evaluate((n) => { delete settings.channels[n]; saveSettings(); }, first);
+
+  // "Always" needs the browser's permission, which doesn't sync with the setting.
+  await page.evaluate((n) => {
+    window.__asked = 0; window.__realNotification = window.Notification;
+    window.Notification = class { static permission = "default"; static async requestPermission() { window.__asked++; return (this.permission = window.__answer); } };
+    window.__answer = "denied";
+    activate(tabs.get(n));
+  }, first);
+  const openChan = async () => { await page.click("#profile-btn"); await page.click('#account-menu button:has-text("Settings for #")'); await page.waitForSelector("#sheet [data-chansettings]"); };
+  const permNotes = () => page.$$eval("#sheet .perm-note", (n) => n.filter((x) => !x.hidden).map((x) => x.textContent));
+  await openChan();
+  const notes00 = await permNotes();
+  await page.selectOption("#sheet select >> nth=0", "on");
+  await settle(150);
+  const asked1 = await page.evaluate(() => window.__asked), notes01 = await permNotes();
+  check("setting a channel's notifications to Always asks the browser, and says so if they stay blocked", notes00.length === 0 && asked1 === 1 && notes01.length === 1 && /blocked in your browser/.test(notes01[0]), JSON.stringify([notes00, asked1, notes01]));
+  await page.keyboard.press("Escape");
+  await page.evaluate((n) => { Notification.permission = "default"; window.__answer = "granted"; settings.channels[n] = { live: "on" }; }, first);
+  await openChan();
+  const notes02 = await permNotes();
+  await page.click('#sheet button:has-text("Allow notifications")');
+  await settle(150);
+  check("an Always that came from another device offers to allow notifications here", notes02.length === 1 && /hasn't been allowed/.test(notes02[0]) && (await page.evaluate(() => window.__asked)) === 2 && (await permNotes()).length === 0, JSON.stringify(notes02));
+  await page.keyboard.press("Escape");
+  await page.evaluate((n) => { window.Notification = window.__realNotification; delete settings.channels[n]; saveSettings(); }, first);
 
   // go-live alerts per channel
   const notes0 = await page.$$eval("li.live-note", (l) => l.length);
@@ -3888,6 +4047,16 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await page.click('li[data-id="nt1"] .actions button:has-text("Translate")');
   await page.waitForSelector('li[data-id="nt1"] .translation');
   check("with one, the translation shows under the message", /\[fr>\w+\] hello from a regular/.test(await page.textContent('li[data-id="nt1"] .translation')));
+  await page.evaluate(() => { self.Translator = { create: async () => ({ translate: (t) => new Promise((ok) => setTimeout(() => ok("slow " + t), 120)) }) }; });
+  const tapTranslate = () => page.evaluate(() => { [...document.querySelectorAll('li[data-id="nt1"] .actions button')].find((b) => b.textContent === "Translate").click(); return [...document.querySelectorAll('li[data-id="nt1"] .translation')].map((x) => x.textContent); });
+  await tapTranslate(); // (takes the last one away)
+  const slow1 = await tapTranslate(), slow2 = await tapTranslate();
+  await settle(400);
+  const slowEnd = await page.$$eval('li[data-id="nt1"] .translation', (x) => x.length);
+  check("a slow translation says it's under way, and a second tap cancels it instead of adding another", slow1.join() === "Translating…" && slow2.length === 0 && slowEnd === 0 && (await page.evaluate(() => window.__opened.length)) === 1, JSON.stringify([slow1, slow2, slowEnd]));
+  await tapTranslate();
+  await page.waitForFunction(() => /slow hello/.test(document.querySelector('li[data-id="nt1"] .translation').textContent));
+  check("left alone, the translation takes its place", (await page.$$('li[data-id="nt1"] .translation')).length === 1);
   await page.evaluate(() => { delete self.LanguageDetector; delete self.Translator; });
 }
 
@@ -3968,6 +4137,14 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await settle(350);
   await page.click("#v2-close");
   check("Close puts the layout back", await page.evaluate(() => document.getElementById("video2").hidden && !document.querySelector(".app").classList.contains("dual") && !localStorage.getItem("secondVideo")));
+  await page.evaluate((n) => { tabs.get(n).stream = null; activate(tabs.get(n)); }, other2);
+  await page.waitForSelector("#video", { state: "hidden" });
+  await page.click(".tab >> nth=0", { button: "right" });
+  await page.click('.tab-menu button:has-text("Watch alongside")');
+  check("Watch alongside with no main video showing says when it will appear", /will play alongside once the main video is showing/.test(await page.textContent(".messages:not([hidden]) li:last-child")) && await page.evaluate(() => document.getElementById("video2").hidden));
+  await page.click(".tab >> nth=0", { button: "right" });
+  await page.click('.tab-menu button:has-text("Stop watching alongside")');
+  await page.evaluate(() => activate(tabs.get("yappa")));
   await page.setViewportSize({ width: 390, height: 760 });
   await page.evaluate(() => closeSheet());
 
@@ -4165,6 +4342,23 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await say("al3", "off https://imgur.com/a/Off0001");
   await settle(200);
   check("with image previews off, an album link loads nothing", (log.imgurPreviews || []).length === alb1 && (await page.$$('li[data-id="al3"] .im-card')).length === 0);
+  // Link spam: few requests at once, and a queue that gives up on the oldest.
+  previewDelay = 30; previewsPeak = 0;
+  await page.evaluate(() => {
+    const say = (id, url) => renderMessage(active, { broadcaster_user_id: active.broadcaster.id, message_id: id, chatter_user_id: "9802", chatter_user_name: "Flooder", chatter_user_login: "flooder", color: "#fff", badges: [], message: { text: url, fragments: [{ type: "text", text: url }] } });
+    for (let i = 0; i < 60; i++) say("fl" + i, "https://x.com/someone/status/" + (90000 + i));
+    for (let i = 0; i < 60; i++) say("fc" + i, "https://clips.twitch.tv/Flood" + i);
+  });
+  await page.waitForSelector('li[data-id="fl59"] .x-card');
+  await page.waitForSelector('li[data-id="fc59"] .clip-card');
+  await settle(1500);
+  const asked = log.xPreviews.filter((x) => x.startsWith("900")).length, askedClips = log.clips.filter((x) => x.startsWith("Flood")).length;
+  check("60 post links at once: never more than 3 lookups in flight, and the oldest waiting ones are dropped", previewsPeak === 3 && asked === 23, previewsPeak + " " + asked);
+  check("clip lookups have the same kind of limit", askedClips === 44, String(askedClips));
+  previewDelay = 0;
+  await say("fl-again", "again https://x.com/someone/status/90010");
+  await page.waitForSelector('li[data-id="fl-again"] .x-card', { timeout: 3000 }).catch(() => {});
+  check("a dropped post gets its card the next time it's linked", !!(await page.$('li[data-id="fl-again"] .x-card')));
   await openSettingsUI();
   check("Settings has the link preview options", /Show X \/ Twitter posts/.test(await page.textContent("#sheet")) && /Show images from image links/.test(await page.textContent("#sheet")));
   await page.keyboard.press("Escape");
@@ -4216,7 +4410,98 @@ check("history marks messages deleted before they were loaded", await page.evalu
   moreTools = false;
   await page.click('.modtools .browse-tabs button:has-text("Chat modes")');
   await page.click("#sheet-close");
-  await page.evaluate(() => { tabs.get("yappa").unbanCount = 0; closeTab(tabs.get("testuser")); renderInfo(); });
+  await page.evaluate(() => { Object.assign(tabs.get("yappa"), { unbanIds: null, unbanCount: 0 }); closeTab(tabs.get("testuser")); renderInfo(); });
+}
+
+// =============== Mod tools: slow and failed answers, unusual chat modes, unban requests as they happen ===============
+{
+  const modTab = (name) => page.click(`#sheet .browse-tabs button:has-text("${name}")`);
+  const modText = () => page.textContent("#sheet .modtools");
+  const gate = () => { let open; const p = new Promise((ok) => { open = ok; }); return [p, open]; };
+  // One channel's late answer, with another channel's panel open by then.
+  await page.evaluate(() => { tabs.get("otherchan").isMod = true; activate(tabs.get("yappa")); });
+  const [shieldWait, shieldGo] = gate();
+  toolHook = async (u) => { if (u.pathname !== "/api/mod/shield") return null; const mine = u.searchParams.get("broadcaster_id") === "999"; if (mine) await shieldWait; return { json: { ok: true, active: mine } }; };
+  await page.click("#modtools-btn");
+  await modTab("Shield Mode");
+  await page.click("#sheet-close");
+  await page.evaluate(() => activate(tabs.get("otherchan")));
+  await page.click("#modtools-btn");
+  await page.waitForFunction(() => /Shield Mode is off/.test(document.getElementById("sheet").textContent));
+  shieldGo();
+  await settle(200);
+  check("a late answer about one channel never shows in another channel's Mod tools", /#OtherChan/.test(await modText()) && /Shield Mode is off/.test(await modText()), await modText());
+  await page.click("#sheet-close");
+  await page.evaluate(() => { tabs.get("otherchan").isMod = false; activate(tabs.get("yappa")); });
+  // A missing permission belongs to the tab that asked.
+  const [termsWait, termsGo] = gate();
+  toolHook = async (u) => { if (u.pathname !== "/api/mod/terms") return null; await termsWait; return { status: 403, json: { ok: false, error: "Reconnect Twitch to allow this.", needsScope: true } }; };
+  await page.click("#modtools-btn");
+  await modTab("Blocked terms");
+  await modTab("Chat modes");
+  termsGo();
+  await settle(200);
+  check("a missing permission is reported on its own tab only", !!(await page.$(".modtools .modes-grid")) && !(await page.$('.modtools a[href="/auth/login"]')));
+  await page.click("#sheet-close");
+  // A failed load.
+  toolHook = async (u) => (u.pathname === "/api/mod/terms" ? { status: 502, json: { ok: false, error: "Couldn't load blocked terms." } } : null);
+  await page.click("#modtools-btn");
+  await modTab("Blocked terms");
+  await page.waitForSelector('.modtools button:has-text("Try again")');
+  const failedText = await modText();
+  toolHook = null;
+  await page.click('.modtools button:has-text("Try again")');
+  await page.waitForSelector(".modtools .tool-row");
+  check("a list that fails to load says why and can be tried again", /Couldn't load blocked terms/.test(failedText) && !/Loading/.test(failedText) && !/Couldn't load/.test(await modText()), failedText);
+  // Load more, tapped twice (in your own channel, the only one with a Banned tab).
+  await page.click("#sheet-close");
+  await page.evaluate(() => openTab("testuser"));
+  await page.waitForFunction(() => active && active.login === "testuser" && active.joined);
+  await page.click("#modtools-btn");
+  await modTab("Banned");
+  await page.waitForSelector("#ban-list .ban-row");
+  await page.evaluate(() => { const more = [...document.querySelectorAll("#sheet button")].find((b) => b.textContent === "Load more"); more.click(); more.click(); });
+  await page.waitForFunction(() => document.querySelectorAll("#ban-list .ban-row").length >= 3);
+  await settle(200);
+  check("tapping Load more twice adds the page once", (await page.$$("#ban-list .ban-row")).length === 3);
+  await modTab("Chat modes");
+  await page.click("#sheet-close");
+  await page.evaluate(() => { closeTab(tabs.get("testuser")); activate(tabs.get("yappa")); });
+  // Lengths that aren't among the choices.
+  const oldModes = { ...chatSettings };
+  await page.evaluate(() => { const t = tabs.get("yappa"); window.__modes = t.settings; t.settings = { slow_mode: true, slow_mode_wait_time: 45, follower_mode: true, follower_mode_duration: 5 }; });
+  await page.click("#modtools-btn");
+  await modTab("Chat modes");
+  const picked = await page.$$eval(".modes-grid select", (l) => l.map((x) => x.selectedOptions[0].textContent));
+  check("a slow mode or followers-only length that isn't in the list is shown as it is", picked.join() === "45s,5 min", picked.join());
+  await page.selectOption(".modes-grid select >> nth=0", { label: "Off" });
+  await settle(200);
+  check("...so it can be turned off", log.settings.at(-1).slow_mode === false, JSON.stringify(log.settings.at(-1)));
+  Object.assign(chatSettings, oldModes);
+  await page.evaluate(() => { tabs.get("yappa").settings = window.__modes; renderInfo(); });
+  // Unban requests, with their tab open.
+  const unbanEvent = (type, id) => cur().send(msg("notification", { subscription: { type: "channel.unban_request." + type }, event: { id, broadcaster_user_id: "999", user_id: "71" + id.slice(1), user_login: "asker" + id, user_name: "Asker" + id, text: "let me back", created_at: new Date().toISOString(), status: "approved" } }));
+  const unbanState = () => page.evaluate(() => ({ cards: [...document.querySelectorAll(".modtools .tool-card b")].map((b) => b.textContent).join(), badge: document.getElementById("modtools-count").hidden ? "" : document.getElementById("modtools-count").textContent, tab: document.querySelector(".modtools .browse-tabs button.on")?.textContent }));
+  tools.unbans = [{ id: "u5", userId: "715", login: "askeru5", name: "Askeru5", text: "sorry", createdAt: new Date().toISOString(), status: "pending" }];
+  await modTab("Unbans");
+  await page.waitForSelector(".modtools .tool-card");
+  await page.focus(".modtools .tool-body input");
+  await page.keyboard.type("wel");
+  unbanEvent("create", "u6");
+  await page.waitForFunction(() => document.querySelectorAll(".modtools .tool-card").length === 2);
+  await page.keyboard.type("come");
+  const u1 = await unbanState();
+  check("a new unban request joins the open list, leaving the note you're typing alone", u1.cards === "Askeru5,Askeru6" && u1.badge === "2" && u1.tab === "Unbans (2)" && (await page.inputValue(".modtools .tool-body input")) === "welcome", JSON.stringify(u1));
+  unbanEvent("resolve", "u5");
+  unbanEvent("resolve", "u5");
+  await page.waitForFunction(() => document.querySelectorAll(".modtools .tool-card").length === 1);
+  const u2 = await unbanState();
+  check("one answered by someone else leaves the list and the count (once)", u2.cards === "Askeru6" && u2.badge === "1", JSON.stringify(u2));
+  await page.click("#sheet-close");
+  unbanEvent("resolve", "u6");
+  await settle(200);
+  check("...also with the sheet closed", (await unbanState()).badge === "");
+  tools.unbans = [];
 }
 
 
@@ -4249,6 +4534,10 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await page.press("#message", "Enter");
   await page.waitForSelector("#sheet .card-head");
   check("/user opens that person's card without needing a message from them", /Somebody/.test(await page.textContent("#sheet .card-head")) && log.lookups.at(-1) === "somebody" && log.sent.at(-1) !== "/user @SomeBody");
+  await page.keyboard.press("Escape");
+  await page.evaluate(async () => { const t = active, b = t.broadcaster; t.broadcaster = null; try { await toolsLookupUser(t, "somebody"); await new Promise((ok) => setTimeout(ok, 50)); } finally { t.broadcaster = b; } });
+  const early = await page.textContent("#sheet");
+  check("someone can be looked up before the channel has joined", /Somebody/.test(early) && /Account created/.test(early) && !/Loading/.test(early), early.slice(0, 160));
   await page.keyboard.press("Escape");
   await page.fill("#message", "/whois nobodyhere");
   await page.press("#message", "Enter");
@@ -4389,6 +4678,54 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await page.keyboard.press("Control+k");
   await page.keyboard.press("Control+k");
   check("Ctrl+K again closes it", !(await page.$(".switcher")));
+  await page.evaluate(() => { window.__active = active; active = null; });
+  await page.keyboard.press("Control+k");
+  await page.keyboard.type("quickchan");
+  const noTab = await page.$$eval(".switcher .sw-label", (l) => l.map((x) => x.textContent));
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => { active = window.__active; });
+  check("with no channel open, looking someone up isn't offered (their card needs one)", noTab.includes("Open channel quickchan") && !noTab.some((x) => /Look up/.test(x)), JSON.stringify(noTab));
+  // By touch.
+  await page.keyboard.press("Control+k");
+  await page.keyboard.type("mentions");
+  await page.tap('.switcher .sw-row:has-text("Mentions")');
+  await settle(300);
+  check("tapping an entry opens its sheet, and the same tap doesn't close it", !(await page.$(".switcher")) && await page.evaluate(() => !document.getElementById("sheet").hidden && !!document.querySelector("#sheet [data-mentions]")));
+  await page.keyboard.press("Escape");
+  const spot = await page.$eval("#emote-btn", (b) => { const q = b.getBoundingClientRect(); return [q.left + q.width / 2, q.top + q.height / 2]; });
+  await page.keyboard.press("Control+k");
+  await page.touchscreen.tap(...spot);
+  await settle(300);
+  check("tapping outside only closes the switcher", !(await page.$(".switcher")) && await page.$eval("#picker", (n) => n.hidden));
+  const touch = await ctx.newCDPSession(page);
+  const swipeUp = async (sel) => {
+    const q = await page.$eval(sel, (n) => { const b = n.getBoundingClientRect(); return { x: b.left + 60, y: b.top + b.height / 2 }; });
+    await touch.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [q] });
+    for (let i = 1; i <= 8; i++) { await touch.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: q.x, y: q.y - i * 10 }] }); await sleep(16); }
+    await touch.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await settle(300);
+  };
+  await page.setViewportSize({ width: 390, height: 420 });
+  await page.keyboard.press("Control+k");
+  await page.waitForSelector(".switcher .sw-row");
+  await swipeUp(".switcher .sw-row >> nth=2");
+  check("swiping the switcher's list scrolls it instead of choosing", (await page.$eval(".switcher-list", (l) => l.scrollTop).catch(() => -1)) > 0);
+  await page.evaluate(() => { [...document.querySelectorAll(".switcher .sw-row")].find((l) => /Mentions|Settings/.test(l.textContent))?.click(); });
+  check("a plain click (assistive technology) chooses too", !(await page.$(".switcher")));
+  await page.evaluate(() => closeSheet());
+  // The suggestion list under the message box, the same way.
+  await page.evaluate(() => { for (let i = 0; i < 12; i++) active.ext.set("zebra" + i + "Zz", { url: "https://cdn.7tv.app/emote/Z", source: "7TV" }); composer.setText(""); composer.focus(); });
+  await page.keyboard.type("zeb");
+  await page.waitForSelector("#suggest .row");
+  await swipeUp("#suggest .row >> nth=2");
+  const swiped = await page.evaluate(() => ({ text: composer.getText(), open: !document.getElementById("suggest").hidden, top: document.getElementById("suggest").scrollTop }));
+  check("swiping the suggestions scrolls them instead of inserting one", swiped.text === "zeb" && swiped.open && swiped.top > 0, JSON.stringify(swiped));
+  await page.evaluate(() => { document.getElementById("suggest").scrollTop = 0; });
+  await page.tap("#suggest .row >> nth=1");
+  check("a tap inserts one and keeps the message box focused", await page.evaluate(() => /^zebra\d+Zz $/.test(composer.getText()) && document.activeElement === document.getElementById("message")), await page.evaluate(() => composer.getText()));
+  await page.evaluate(() => { for (let i = 0; i < 12; i++) active.ext.delete("zebra" + i + "Zz"); composer.setText(""); document.activeElement.blur(); });
+  await page.setViewportSize({ width: 390, height: 760 });
+  await settle(200);
   await page.click("#profile-btn");
   await page.click('#account-menu button:has-text("Quick switcher")');
   check("the account menu opens it too (for touch screens)", !!(await page.$(".switcher")));
@@ -4414,6 +4751,13 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await page.keyboard.press("Alt+f");
   await page.keyboard.press("Escape");
   check("Escape leaves it too", (await vis())["#footer"]);
+  await page.keyboard.press("Alt+f");
+  await page.keyboard.press("Alt+m");
+  await page.waitForSelector("#sheet [data-mentions]");
+  await page.keyboard.press("Escape");
+  const still = await vis();
+  await page.keyboard.press("Escape");
+  check("with a sheet open, Escape closes that first and focus mode only the next time", !still["#footer"] && await page.$eval("#sheet", (n) => n.hidden) && (await vis())["#footer"]);
   await page.keyboard.press("Control+k");
   await page.keyboard.type("focus");
   await page.keyboard.press("Enter");
@@ -4439,7 +4783,7 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await page.keyboard.press("Escape");
   // With one.
   await page.evaluate(() => {
-    self.LanguageDetector = { create: async () => ({ detect: async (t) => [{ detectedLanguage: /bonjour|merci/i.test(t) ? "fr" : "en" }] }) };
+    self.LanguageDetector = { create: async () => (window.__detectors = (window.__detectors || 0) + 1, { detect: async (t) => [{ detectedLanguage: /bonjour|merci/i.test(t) ? "fr" : "en" }] }) };
     self.Translator = { create: async (o) => ({ translate: async (t) => "[" + o.sourceLanguage + ">" + o.targetLanguage + "] " + t }) };
   });
   await page.click("#profile-btn");
@@ -4448,6 +4792,7 @@ check("history marks messages deleted before they were loaded", await page.evalu
   check("with one the option can be turned on", await page.$eval('#sheet [data-chansettings] input[type=checkbox]', (c) => !c.disabled));
   await page.check('#sheet [data-chansettings] input[type=checkbox]');
   check("it's a per-channel setting", await page.evaluate(() => settings.channels.yappa && settings.channels.yappa.autoTranslate === true));
+  check("switching it on readies the language detector while the tap allows it", (await page.evaluate(() => window.__detectors)) === 1);
   await shot("auto-translate");
   await page.keyboard.press("Escape");
   const say = async (id, user, uid, text) => { cur().send(chat(cid, id, user, uid, text)); await page.waitForSelector(`li[data-id="${id}"]`, { state: "attached" }); await settle(250); };
@@ -4463,6 +4808,35 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await page.evaluate(() => { settings.channels.yappa.autoTranslate = undefined; saveSettings(); });
   await say("tr5", "Pierre", "9901", "Bonjour tout le monde, merci d'être là");
   check("with it off nothing is translated", (await page.$$('li[data-id="tr5"] .translation')).length === 0);
+  // A language that isn't on this device yet: the browser only fetches it after a tap, so a line offers that.
+  await page.evaluate(() => {
+    settings.channels.yappa = { autoTranslate: true };
+    window.__tapped = false;
+    self.Translator = { create: async () => { if (!window.__tapped) throw new DOMException("needs a gesture", "NotAllowedError"); return { translate: async (t) => "ready " + t }; } };
+  });
+  await say("tr6", "Pierre", "9901", "Bonjour tout le monde, merci d'être là");
+  await say("tr7", "Pierre", "9901", "Bonjour encore à tout le monde");
+  const offers = await page.$$eval(".translate-offer", (l) => l.map((x) => x.textContent));
+  check("a language the browser must fetch first is offered once, with a button", offers.length === 1 && /Some messages here are in French/.test(offers[0]), JSON.stringify(offers));
+  // The line scrolls off and is trimmed in a busy chat: the next foreign message brings it back.
+  await page.evaluate(() => document.querySelector(".translate-offer").remove());
+  await say("tr6b", "Pierre", "9901", "Bonjour de nouveau à tout le monde");
+  check("an offer that was trimmed from the chat is made again", (await page.$$(".translate-offer button")).length === 1);
+  // Switching the option off and on starts over: the old line goes, a fresh one comes with the next message.
+  await page.click("#profile-btn");
+  await page.click('#account-menu button:has-text("Settings for #")');
+  await page.waitForSelector("#sheet [data-chansettings]");
+  await page.uncheck('#sheet [data-chansettings] input[type=checkbox]');
+  await page.check('#sheet [data-chansettings] input[type=checkbox]');
+  await page.keyboard.press("Escape");
+  const cleared = (await page.$$(".translate-offer")).length;
+  await say("tr6c", "Pierre", "9901", "Bonjour à toutes et à tous");
+  check("switching the option on again replaces an unanswered offer with a fresh one", cleared === 0 && (await page.$$eval("li", (l) => l.filter((x) => x.dataset.id === "tr6c" || x.classList.contains("translate-offer")).map((x) => x.dataset.id || "offer"))).join() === "tr6c,offer", String(cleared));
+  await page.evaluate(() => { window.__tapped = true; });
+  await page.click(".translate-offer button");
+  await page.waitForFunction(() => /ready for new messages/.test(document.querySelector(".translate-offer").textContent));
+  await say("tr8", "Pierre", "9901", "Bonjour une dernière fois, merci");
+  check("...and after that tap new messages are translated", (await page.$$('li[data-id="tr8"] .translation')).length === 1 && (await page.$$(".translate-offer")).length === 1);
   await page.evaluate(() => { delete settings.channels.yappa; saveSettings(); delete self.LanguageDetector; delete self.Translator; });
 }
 

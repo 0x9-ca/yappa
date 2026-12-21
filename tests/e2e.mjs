@@ -110,7 +110,7 @@ let embedScriptFails = false;
 let sessionExpiredMock = false, streamsFail = false, extrasFail = false;
 let masterFails = false;
 let noAvatar = false, noMyClips = false;
-let browseFails = false, noClipsScope = false, clipCreateError = null, newClipPolls = 0, sendFailure = null;
+let browseFails = false, clipGate = null, noClipsScope = false, clipCreateError = null, newClipPolls = 0, sendFailure = null;
 const mkClip = (id, title, views, extra = {}) => ({ id, url: "https://clips.twitch.tv/" + id, title, creator: "Clipper" + id.slice(-1), broadcaster: "Yappa", views, createdAt: new Date(Date.now() - 2 * 86400e3).toISOString(), thumbnail: "https://img.test/clip-" + id + ".jpg", duration: 27.4, game: "Just Chatting", ...extra });
 const mkVideo = (id, title, views, seconds, type = "archive") => ({ id, url: "https://www.twitch.tv/videos/" + id, title, type, views, createdAt: new Date(Date.now() - 3 * 86400e3).toISOString(), thumbnail: "https://img.test/vod-" + id + ".jpg", seconds });
 // A master playlist shaped like Twitch's: best first (the source last in the file, as seen live), audio-only at the end.
@@ -159,6 +159,7 @@ await ctx.route("**/*", async (route) => {
     if (u.pathname === "/api/clips/create") {
       const b = body(); log.clipCreates = [...(log.clipCreates || []), b];
       if (noClipsScope) return route.fulfill({ status: 403, json: { ok: false, error: "Missing clips:edit", needsScope: true } });
+      if (clipGate) await clipGate;
       if (clipCreateError) return route.fulfill({ status: 502, json: { ok: false, error: clipCreateError } });
       newClipPolls = 0;
       return j({ ok: true, id: "NewClip1", editUrl: "https://clips.twitch.tv/NewClip1/edit" });
@@ -2376,9 +2377,15 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await page.evaluate(() => composer.setText(""));
   const sentBeforeClip = log.sent.length;
   check("the 'post the link in chat' box is on by default", await page.$eval("#clip-post", (c) => c.checked));
+  let sendClip;
+  clipGate = new Promise((res) => { sendClip = res; }); // (so "Creating" is up long enough to be seen)
+  const creating = page.waitForRequest("**/api/clips/create");
   await page.click('#browse-body .clipper button:has-text("30s")');
   await page.waitForSelector('#browse-body .clipper .state:has-text("Creating")');
+  await creating;
+  await settle(100);
   check("tapping a length creates the clip with that title (buttons disabled meanwhile)", JSON.stringify(log.clipCreates.at(-1)) === '{"broadcaster_id":"999","duration":30,"title":"great play"}' && await page.$eval('#browse-body .clipper button', (b) => b.disabled));
+  clipGate = null; sendClip();
   await page.waitForSelector("#browse-body .clipper .state.ok", { timeout: 10000 });
   check("it waits for Twitch to publish it (first lookup came back empty), then posts the link in chat as you",
     log.clips.filter((x) => x === "NewClip1").length >= 2 && (await page.textContent("#browse-body .clipper .state")) === "Clip created, and its link is posted in chat." &&

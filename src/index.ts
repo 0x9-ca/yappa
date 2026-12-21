@@ -428,7 +428,8 @@ export default {
         return json({ ok: false, error: "The server is updating; try again in a minute.", retry: true }, 503);
       }
       console.error(err);
-      return json({ ok: false, error: message }, 500);
+      // Not an answer from Twitch but something here that broke or was reset; it usually passes.
+      return json({ ok: false, error: message, retry: true }, 500);
     }
   },
 } satisfies ExportedHandler<Env>;

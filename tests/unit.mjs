@@ -336,6 +336,16 @@ const MASTER = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6890302,RESOLUTION=1920x108
   r = await worker.default.fetch(req("/api/sync", { method: "POST", headers: { Cookie: sess, Origin: "https://evil.test", "Content-Type": "application/json" }, body: JSON.stringify(good) }), env);
   check("sync from another origin is refused", r.status === 403);
 
+  // Something breaking on our side (a Durable Object reset, say) is marked as passing, so a join is tried again.
+  {
+    const quiet = console.error;
+    console.error = () => {};
+    r = await worker.default.fetch(req("/api/chat/subscribe", { method: "POST", headers: { Cookie: sess, Origin: "https://app.test", "Content-Type": "application/json" }, body: '{"channel":"yappa","session_id":"s"}' }), { ...env, COLOR_LOOP: { idFromName: (n) => n, getByName: () => { throw new Error("internal error; reference = abc"); }, get: () => { throw new Error("internal error; reference = abc"); } } });
+    console.error = quiet;
+    const b = await r.json();
+    check("an internal error answers 500 and says to try again", r.status === 500 && b.ok === false && b.retry === true, r.status + " " + JSON.stringify(b));
+  }
+
   // Logging out.
   r = await post("/auth/logout", sess);
   check("logging out disconnects Twitch for that account and clears the cookie", calls.disconnected.at(-1) === "4242" && /__Host-yappa_session=;[^]*Max-Age=0/.test(r.headers.get("Set-Cookie") || ""));
@@ -344,6 +354,28 @@ const MASTER = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6890302,RESOLUTION=1920x108
   globalThis.fetch = realFetch;
 }
 
+// =============== joining a channel: which failures pass ===============
+{
+  const realFetch = globalThis.fetch;
+  const now = Date.now();
+  const tokens = { accessToken: "a", refreshToken: "r", expiresAt: now + 3600e3, validatedAt: now, userId: "111", login: "testuser", scopes: [] };
+  const join = async (answer) => {
+    const loop = Object.assign(new worker.ColorLoop(), { env: { TWITCH_CLIENT_ID: "id" }, ctx: { storage: { get: async (k) => (k === "tokens" ? tokens : undefined), put: async () => {}, delete: async () => {} } } });
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.includes("/helix/users")) return Response.json({ data: u.includes("nobody") ? [] : [{ id: "9", login: "yappa", display_name: "Yappa" }] });
+      if (u.includes("/eventsub/subscriptions") && init && init.method === "POST") return answer();
+      return Response.json({ data: [] });
+    };
+    try { return await loop.chatSubscribe(answer ? "yappa" : "nobody", "sess"); } finally { globalThis.fetch = realFetch; }
+  };
+  const status = (n) => () => Response.json({ message: "x" }, { status: n });
+  const dropped = await join(() => { throw new Error("Network connection lost."); });
+  check("a dropped connection to Twitch while joining can be retried", dropped.ok === false && dropped.retry === true && /Network connection lost/.test(dropped.error), JSON.stringify(dropped));
+  check("so can Twitch being busy or down", (await join(status(503))).retry === true && (await join(status(429))).retry === true);
+  const refused = [await join(status(400)), await join(status(403)), await join(status(409)), await join(null)];
+  check("a refusal or an unknown channel is final", refused.every((x) => x.ok === false && !x.retry), JSON.stringify(refused));
+}
 
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

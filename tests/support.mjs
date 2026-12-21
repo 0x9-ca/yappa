@@ -21,6 +21,7 @@ export async function loadBundles() {
         'export { staticFiles } from "./src/static.ts";',
         'export { slimPost, parseXId, twimgUrl, mbedfxMediaUrl, fetchX } from "./src/previews.ts";',
         'export { fetchImgur, clearImgurCache } from "./src/imgur.ts";',
+        'export { parseSync, resolvePush, MAX_SYNC_BYTES } from "./src/sync.ts";',
       ].join("\n"),
       resolveDir: root, sourcefile: "entry.ts", loader: "ts",
     },

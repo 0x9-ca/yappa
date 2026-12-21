@@ -1050,9 +1050,9 @@ function openChannelSettings(tab) {
     words.replaceChildren();
     const list = (settings.channels[login] || {}).muteWords || [];
     if (!list.length) words.appendChild(el("div", "hint", "None."));
-    list.forEach((w, i) => {
+    list.forEach((w) => {
       const line = el("div", "row");
-      line.append(el("label", null, w), btn("Remove", () => { setChan(login, { muteWords: list.filter((_, j) => j !== i) }); renderWords(); }, "ghost small"));
+      line.append(el("label", null, w), btn("Remove", () => { setChan(login, { muteWords: (chanSetting(login).muteWords || []).filter((x) => x !== w) }); renderWords(); }, "ghost small"));
       words.appendChild(line);
     });
   };
@@ -1157,7 +1157,7 @@ function renderSnippets() {
   const draft = composer.getText().trim();
   const box = el("div", "snip-list");
   if (!list.length) box.appendChild(el("div", "hint", "Save messages you type often (greetings, !commands, emote strings). Tap one to put it in the message box."));
-  list.forEach((s, i) => {
+  list.forEach((s) => {
     const row = el("div", "snip-row");
     const main = el("button", "snip-main");
     main.type = "button";
@@ -1165,7 +1165,7 @@ function renderSnippets() {
     main.addEventListener("click", () => { insertSnippet(s.text); closeSnippets(); });
     row.appendChild(main);
     if (!draft) row.appendChild(btn("Send", () => { closeSnippets(); composer.setText(s.text); $("send-form").requestSubmit(); }, "small"));
-    row.appendChild(btn("✕", () => { settings.snippets = list.filter((_, j) => j !== i); saveSettings(); renderSnippets(); }, "ghost small snip-del"));
+    row.appendChild(btn("✕", () => { dropFirst(settings.snippets, (x) => x.label === s.label && x.text === s.text); saveSettings(); renderSnippets(); }, "ghost small snip-del"));
     box.appendChild(row);
   });
   const form = el("div", "snip-form");
@@ -1175,7 +1175,7 @@ function renderSnippets() {
     const l = label.value.trim(), x = text.value.trim();
     if (!x) { text.focus(); return; }
     if (list.length >= 30) return;
-    settings.snippets = [...list, { label: l || x.slice(0, 20), text: x }];
+    settings.snippets = [...settings.snippets, { label: l || x.slice(0, 20), text: x }];
     saveSettings();
     renderSnippets();
   }, "small");
@@ -1200,11 +1200,12 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeSnipp
 window.toolsBookmark = (tab, ev) => {
   const list = settings.bookmarks || [];
   const had = list.some((b) => b.id === ev.message_id);
+  if (!had && list.length >= 100) { sysLine(tab, "You have 100 bookmarks, the most Yappa keeps. Remove one first.", "err"); return; }
   if (had) settings.bookmarks = list.filter((b) => b.id !== ev.message_id);
   else settings.bookmarks = [{
     id: ev.message_id, login: tab.login, channel: tab.broadcaster ? tab.broadcaster.name : tab.login,
     user: ev.chatter_user_name, color: ev.color || "", text: ev.message.text, ts: ev.ts || Date.now(),
-  }, ...list].slice(0, 100);
+  }, ...list];
   saveSettings();
   sysLine(tab, had ? "Removed the bookmark." : "Saved " + ev.chatter_user_name + "'s message to Bookmarks (account menu).");
 };
@@ -1372,6 +1373,7 @@ function renderSecond() {
 }
 
 window.toolsVideoChanged = renderSecond;
+window.toolsAccountChanged = () => { secondLogin = safeGet("secondVideo") || null; renderSecond(); };
 wide.addEventListener("change", renderSecond);
 $("v2-close").addEventListener("click", () => setSecond(null));
 

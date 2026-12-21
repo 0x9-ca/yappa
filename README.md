@@ -98,7 +98,8 @@ WebSocket and Helix API, and it runs as a web app you can install on your phone 
 ### Make it yours
 
 - **Settings sync** across your devices: settings, open tabs and the pinned stream (video player, theme, text
-  size and notification choices stay per device).
+  size and notification choices stay per device). A change made offline or just before closing the app is
+  sent the next time, and people sharing a browser each get their own data.
 - Per-channel overrides for notifications, sound, go-live alerts and muted words, and (where the browser has a
   built-in translator) automatic translation of foreign-language messages in that channel.
 - Private notes and colored labels on people; quick messages for things you type often; favorite emotes.

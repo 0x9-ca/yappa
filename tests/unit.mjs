@@ -1,6 +1,7 @@
 // Tests that need no browser: request checking, the usher relay, and the Worker itself
 // (sign-in, sessions, allowlist, sync) run directly in Node with the Durable Object faked.
 // Run with `npm run test:unit`; `npm test` runs these and then the browser tests.
+import { readFileSync, readdirSync } from "node:fs";
 import { loadBundles } from "./support.mjs";
 
 const { worker, lib } = await loadBundles();
@@ -342,6 +343,29 @@ const MASTER = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6890302,RESOLUTION=1920x108
   r = await post("/auth/logout", sess, "https://evil.test");
   check("logging out from another origin is refused", r.status === 403);
   globalThis.fetch = realFetch;
+}
+
+// =============== setup guide, README and CI: things that drift from the code ===============
+{
+  const read = (p) => readFileSync(new URL("../" + p, import.meta.url), "utf8");
+  const pkg = JSON.parse(read("package.json"));
+  const ver = (v) => v.match(/\d+/g).map(Number);
+  const atLeast = (a, b) => { const [x, y] = [ver(a), ver(b)]; for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); return true; };
+  const needs = JSON.parse(read("node_modules/wrangler/package.json")).engines.node;
+  const guide = read("docs/SELF-HOSTING.md"), readme = read("README.md"), ci = read(".github/workflows/ci.yml");
+  const guideNode = (/Node\.js ([\d.]+) or newer/.exec(guide) || [])[1] || "0";
+  check("the Node version we ask for is new enough for wrangler (package.json and the guide)", atLeast(pkg.engines?.node || "0", needs) && atLeast(guideNode, needs), JSON.stringify([pkg.engines, guideNode, needs]));
+  check("the guide and the config template both warn that the Worker name must not change", /`name` \|.*don't change it/.test(guide) && /never change it[^]*"name":/.test(read("wrangler.sample.jsonc")));
+  const privacy = guide.slice(guide.indexOf("## Privacy"));
+  check("the guide's privacy notes name every outside service", ["7TV", "BTTV", "FrankerFaceZ", "recent-messages.robotty.de", "mbedfx.app", "Giphy", "Imgur", "Google Translate"].every((x) => privacy.includes(x)));
+  const uses = ci.match(/uses: .*/g) || [];
+  check("CI: read-only token, not left in the checkout, and actions pinned to a commit", /^permissions:\n  contents: read\n/m.test(ci) && /persist-credentials: false/.test(ci) && uses.length >= 2 && uses.every((x) => /@[0-9a-f]{40} # v\d/.test(x)), JSON.stringify(uses));
+  check("CI builds the Worker with wrangler", /run: npm run check:bundle/.test(ci) && /check-bundle/.test(pkg.scripts["check:bundle"] || ""));
+  const missing = readdirSync(new URL("../docs/screenshots", import.meta.url)).filter((f) => f.endsWith(".png") && !readme.includes("docs/screenshots/" + f));
+  check("README shows every screenshot and gives no counts to keep up to date", !missing.length && !/\(\d+ screens\)/.test(readme), JSON.stringify(missing));
+  const social = read("scripts/draw-social.mjs");
+  const named = (/Roboto-([\w/]+) \.woff2/.exec(social) || ["", ""])[1].split("/"), used = [...social.matchAll(/"Roboto-(\w+)\.woff2"/g)].map((m) => m[1]);
+  check("draw-social.mjs names the font files it reads", used.length > 0 && JSON.stringify(named) === JSON.stringify(used), JSON.stringify([named, used]));
 }
 
 

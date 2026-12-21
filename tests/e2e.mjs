@@ -334,7 +334,7 @@ await ctx.route("**/*", async (route) => {
   if (u.host === "player.twitch.tv" && u.pathname === "/js/embed/v1.js") return route.fulfill({ contentType: "text/javascript", body: `
     window.__player = { calls: [], handlers: {} };
     window.Twitch = { Player: function (id, opts) {
-      __player.calls.push(["new", opts]);
+      __player.calls.push(["new", opts, canPlaySound()]);
       const f = document.createElement("iframe");
       f.setAttribute("allow", "autoplay; fullscreen"); // what Twitch's real embed sets
       f.src = "https://player.twitch.tv/?channel=" + opts.channel + "&parent=" + opts.parent[0];
@@ -1148,7 +1148,7 @@ let calls = await pc();
 check("one player created with autoplay + parent", calls.filter((c) => c[0] === "new").length === 1 && calls[0][1].autoplay === true && calls[0][1].parent[0] === "yappa.test" && calls[0][1].channel === "yappa", JSON.stringify(calls[0]));
 // Twitch's embed rules: only Twitch's own player UI, never covered by other elements.
 check("player uses Twitch's own controls, nothing drawn over it", calls[0][1].controls === undefined && (await page.$$("#video > :not(.player-host)")).length === 0, JSON.stringify(calls[0][1]));
-check("starts muted only if the page hasn't been interacted with yet", typeof calls[0][1].muted === "boolean", String(calls[0][1].muted));
+check("starts muted only if the page hasn't been interacted with yet", calls[0][1].muted === !calls[0][2], JSON.stringify(calls[0]));
 // another live tab: same player, setChannel (keeps unmuted state)
 await page.evaluate(() => { tabs.get("otherchan").stream = { user_id: "888", title: "x", game_name: "y", viewer_count: 5, started_at: new Date().toISOString() }; });
 await page.click(".tab:nth-child(2) .tab-name");
@@ -1177,7 +1177,7 @@ await sleep(400);
 const pipBox = await pip.evaluate(() => { const f = document.querySelector("#video iframe").getBoundingClientRect(); return { w: Math.round(f.width), h: Math.round(f.height), css: [...document.styleSheets].length }; });
 check("PiP: player fills the PiP window", pipBox.w === 480 && pipBox.h === 270, JSON.stringify(pipBox));
 await pip.screenshot({ path: dir + "/t15-pip.png" });
-check("PiP: setChannel still reaches the player", await page.evaluate(() => { tabs.get("otherchan").stream = { user_id: "888", title: "x", game_name: "y", viewer_count: 5, started_at: new Date().toISOString() }; return true; }));
+await page.evaluate(() => { tabs.get("otherchan").stream = { user_id: "888", title: "x", game_name: "y", viewer_count: 5, started_at: new Date().toISOString() }; });
 await page.click(".tab:nth-child(2) .tab-name");
 await settle(150);
 check("PiP: switching tabs switches the PiP stream", JSON.stringify((await pc()).slice(-2)) === '[["setChannel","otherchan"],["play"]]' && (await pip.$$("#video iframe")).length === 1);
@@ -1302,10 +1302,9 @@ check("upright phone: video on top of the chat again", await page.evaluate(() =>
   await page.waitForFunction(() => !!document.querySelector("#video video"), null, { timeout: 5000 });
   check("Choosing Native again retries after a fallback", await page.evaluate(() => !document.querySelector("#video iframe")));
   // Built-in HLS fails (as in Chrome) → hls.js gets a turn → it fails too (CORS) → embed, with both reasons.
-  await page.evaluate(() => { HTMLMediaElement.prototype.canPlayType = () => "maybe"; setPlayer("native"); });
+  const hlsBefore = await page.evaluate(() => { HTMLMediaElement.prototype.canPlayType = () => "maybe"; const n = __hls.instances.length; setPlayer("native"); return n; });
   await page.waitForFunction(() => { const v = document.querySelector("#video video"); return v && (v.getAttribute("src") || "").includes("usher.ttvnw.net"); }, null, { timeout: 5000 });
-  check("built-in HLS is tried first, with the playlist URL", await page.evaluate(() => __hls.instances.length === __hls.instances.length && !document.querySelector("#video iframe")));
-  const hlsBefore = await page.evaluate(() => __hls.instances.length);
+  check("built-in HLS is tried first, with the playlist URL", await page.evaluate((n) => __hls.instances.length === n && !document.querySelector("#video iframe"), hlsBefore));
   await page.evaluate(() => document.querySelector("#video video").dispatchEvent(new Event("error")));
   await page.waitForFunction((n) => __hls.instances.length === n + 1 && __hls.instances.at(-1).calls.length >= 2, hlsBefore, { timeout: 5000 });
   check("built-in failure → hls.js tries as the last resort", true);
@@ -1316,8 +1315,10 @@ check("upright phone: video on top of the chat again", await page.evaluate(() =>
   await page.evaluate(() => { HTMLMediaElement.prototype.canPlayType = () => ""; });
   const tokErr = await page.evaluate(async () => { try { await hlsUrl("brokenchan"); return "no error"; } catch (e) { return e.message; } });
   check("Token errors are reported", tokErr === "service error", tokErr);
-  await page.evaluate(() => setPlayer("embed"));
+  await page.evaluate(() => { window.realCanPlaySound = canPlaySound; window.canPlaySound = () => false; setPlayer("embed"); }); // as on a page nobody has tapped yet
   await page.waitForSelector("#video iframe", { timeout: 5000 });
+  check("an untouched page starts Twitch's player muted", await page.evaluate(() => { window.canPlaySound = window.realCanPlaySound; delete window.realCanPlaySound; const c = __player.calls.filter((x) => x[0] === "new").at(-1); return c[1].muted === true && c[2] === false; }));
+  await page.evaluate(() => player.setMuted(false));
   check("Back to Twitch's player", await page.evaluate(() => !document.querySelector("#video video") && JSON.parse(localStorage.getItem("settings")).player === "embed"));
   check("Embed is the same plain 16:9 as native", await page.$eval("#video", (v) => { const r = v.getBoundingClientRect(); return Math.abs(r.width / r.height - 16 / 9) < 0.02; }));
   await page.evaluate(() => { tabs.get("otherchan").stream = null; });
@@ -2234,7 +2235,7 @@ check("history marks messages deleted before they were loaded", await page.evalu
   f = await irc("id=b;emotes=25:0-4;gifs=6-12|g1|https://media.giphy.com/media/g1/giphy.gif", "Kappa [A GIF] done");
   check("history: text, an emote and a gif in one message", JSON.stringify(f.map((x) => x.type + ":" + x.text)) === '["emote:Kappa","text: ","gif:[A GIF]","text: done"]', JSON.stringify(f.map((x) => x.type + ":" + x.text)));
   f = await irc("id=c;gifs=0-4|g1|https://media.giphy.com/a.gif?x=1,2&y=3,5-6|g2|https://media.giphy.com/b.gif", "[One] [Two]");
-  check("history: a comma inside a URL doesn't split the entry", f.filter((x) => x.type === "gif").length === 1 && f.find((x) => x.type === "gif").gif.url === "https://media.giphy.com/a.gif?x=1,2&y=3,5-6|g2|https://media.giphy.com/b.gif" || f.filter((x) => x.type === "gif").length === 2, JSON.stringify(f.filter((x) => x.type === "gif").map((x) => x.gif.url)));
+  check("history: a comma inside a URL doesn't split the entry", JSON.stringify(f.filter((x) => x.type === "gif").map((x) => x.gif.url)) === '["https://media.giphy.com/a.gif?x=1,2&y=3","https://media.giphy.com/b.gif"]', JSON.stringify(f.filter((x) => x.type === "gif").map((x) => x.gif.url)));
   f = await irc("id=d;gifs=0-4|g1|https://media.giphy.com/a.gif?x=1\\:2", "[One]");
   check("history: IRC tag escapes in the URL are undone (\\: is ;)", f[0].gif.url === "https://media.giphy.com/a.gif?x=1;2", f[0].gif.url);
   f = await irc("id=e", "plain text");
@@ -2894,7 +2895,20 @@ check("history marks messages deleted before they were loaded", await page.evalu
   check("alternate shading doesn't flip when messages are added or old ones trimmed", kept.length > 3 && kept.every(([id, on]) => shadesAfter.get(id) === on), JSON.stringify([kept.length, kept.filter(([id, on]) => shadesAfter.get(id) !== on).length]));
   const alt = await page.evaluate(() => [...document.querySelectorAll(".messages:not([hidden]) > .msg:not(.ignored)")].slice(-6).map((m) => m.dataset.alt));
   check("neighbouring messages take opposite shades", alt.every((a, i) => i === 0 || a !== alt[i - 1]), JSON.stringify(alt));
-  check("shading doesn't paint over a mention's own color", await page.evaluate(() => { const m = document.querySelector(".messages:not([hidden]) > .msg.mentioned"); if (!m) return true; const root = getComputedStyle(document.documentElement).getPropertyValue("--mention").trim(); const probe = document.createElement("div"); probe.style.background = root; document.body.appendChild(probe); const want = getComputedStyle(probe).backgroundColor; probe.remove(); return getComputedStyle(m).backgroundColor === want; }));
+  // Two in a row, so that one of them is on a shaded row.
+  for (const id of ["zebraM1", "zebraM2"]) cur().send(chat(cid, id, "Zed", "9701", "@you look", { fragments: [{ type: "mention", text: "@you", mention: { user_id: await page.evaluate(() => me.userId) } }, { type: "text", text: " look" }] }));
+  await page.waitForSelector('li[data-id="zebraM2"]', { state: "attached" });
+  check("shading doesn't paint over a mention's own color", await page.evaluate(() => {
+    const m = document.querySelector('.messages:not([hidden]) > .msg.mentioned[data-id^="zebraM"][data-alt="1"]');
+    if (!m) return false;
+    const probe = document.createElement("div");
+    probe.style.background = "var(--mention)";
+    document.body.appendChild(probe);
+    const want = getComputedStyle(probe).backgroundColor;
+    probe.remove();
+    return getComputedStyle(m).backgroundColor === want;
+  }));
+  await page.evaluate(() => document.querySelectorAll('li[data-id^="zebraM"]').forEach((l) => l.remove()));
   check("layout choices stay out of sync (they're per device)", await page.evaluate(() => { const b = syncBlob().settings; return !("compact" in b) && !("zebra" in b) && !("chatFont" in b); }));
   await page.keyboard.press("Escape");
   await shot("chat-layout");
@@ -3516,7 +3530,7 @@ check("history marks messages deleted before they were loaded", await page.evalu
   const marks = await page.evaluate(() => startup);
   check("startup timings are recorded in order", marks.status > 0 && marks.socket >= 0 && marks.firstJoin >= marks.socket && marks.allJoined >= marks.firstJoin, JSON.stringify(marks));
   await page.click('.tab:has(.tab-name:text-is("OtherChan"))');
-  await page.waitForFunction(() => document.querySelector(".messages:not([hidden]) li.historical") || true);
+  await page.waitForFunction(() => document.querySelector(".messages:not([hidden]) li.historical"), null, { timeout: 5000 });
   await settle(400);
   check("a background tab fetches its emotes and history when first opened", JSON.stringify(log.emotes) === '["999","888"]' && log.history.length === histBefore + 3 && /^otherchan\?/.test(log.history.at(-1)), JSON.stringify([log.emotes, log.history.slice(histBefore)]));
   await openSettingsUI();

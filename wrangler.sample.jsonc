@@ -4,6 +4,8 @@
 // vars), change it in both files.
 {
   "$schema": "node_modules/wrangler/config-schema.json",
+  // Choose the name before your first deploy and never change it: stored sign-ins, synced settings and
+  // secrets belong to it, so a new name starts an empty app.
   "name": "yappa",
   "main": "src/index.ts",
   "compatibility_date": "2026-09-15",

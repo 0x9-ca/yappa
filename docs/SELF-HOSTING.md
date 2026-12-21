@@ -19,7 +19,7 @@ plus one Durable Object per person.
 | A Cloudflare account | The free plan works to start with. Yappa uses SQLite-backed Durable Objects, which are available on Free and Paid; the Workers Paid plan ($5/month) gives much more headroom if you have several active users. |
 | A domain whose DNS is on Cloudflare | Used for the app's address, e.g. `chat.example.com`. (A `workers.dev` address can work instead; see [No domain?](#no-domain)) |
 | A Twitch account | With two-factor authentication on (Twitch requires it to register an app). |
-| Node.js 20 or newer, npm and git | Check with `node --version`. |
+| Node.js 22.19 or newer, npm and git | Check with `node --version`. |
 
 ## Step 1: Get the code
 
@@ -56,7 +56,7 @@ Open `wrangler.jsonc` and change:
 | `vars.APP_HOST` | The same hostname. |
 | `vars.ALLOWED_LOGINS` | Who may sign in: Twitch logins and/or numeric Twitch user IDs, separated by commas or spaces, e.g. `"alice, bob"`. **Empty means nobody can sign in.** |
 | `vars.TWITCH_CLIENT_ID` | The Client ID from step 2. |
-| `name` | Optional. Any Worker name you like (it only needs to be unique in your account). |
+| `name` | Optional. Any Worker name you like (it only needs to be unique in your account). **Choose it before your first deploy and don't change it afterwards:** stored sign-ins, synced settings and the secrets from step 5 belong to that name, so a new name starts an empty app. (Changing it back returns to the old data, as long as you haven't deleted the old Worker.) |
 
 **Logins or IDs?** A login can be renamed on Twitch, after which someone else could take the old name and would then match your list. A numeric user ID never changes hands, so IDs are the stricter choice. Plenty of free "Twitch username to ID" lookup sites exist, or you can call Twitch's Get Users API (`GET https://api.twitch.tv/helix/users?login=NAME`, which needs an app access token). Mixing both in one list is fine.
 
@@ -152,7 +152,13 @@ Also untested here, but the standard Wrangler workflow applies: put the two secr
 
 ## Privacy and security notes
 
-- Twitch tokens are stored only in your Cloudflare account, in each person's own Durable Object. Yappa has no analytics and no other server.
+- Twitch tokens are stored only in your Cloudflare account, in each person's own Durable Object. Yappa has no analytics and no server besides your Worker. It does use some outside services, listed below.
 - Anyone on the allowlist can use chat as their own Twitch account through your deployment, so only list people you trust with your Cloudflare bill and your Twitch app's quota.
-- The browser talks directly to Twitch (chat, emotes, optionally the player), 7TV, BTTV and FrankerFaceZ, and, only if you opt in, recent-messages.robotty.de.
+- **Contacted by default.** The browser talks directly to Twitch (chat, pictures and emotes, and Twitch's embeds for video, clips and VODs), 7TV, BTTV and FrankerFaceZ. Two features you can turn off under Settings → Chat also reach other services:
+  - *Links to X / Twitter posts:* your Worker sends the post's ID to [mbedfx.app](https://mbedfx.app), an unofficial public service, which sees your Worker and not the viewer (**Show X / Twitter posts**). The browser then loads the post's pictures from X's own servers, which can see the viewer's address (**Load pictures in post cards**).
+  - *GIFs in chat:* the browser loads them from the address Twitch gives, usually Giphy's (**Show GIFs**; off shows a link instead).
+- **Contacted only if you turn it on or tap it:**
+  - *Chat history:* the browser asks recent-messages.robotty.de, once you agree.
+  - *Pictures from links* (**Show images from image links**, off by default): the browser loads a linked picture from whatever site it's on, which can see the viewer's address. For Imgur albums your Worker asks Imgur's API and the browser loads the pictures from Imgur.
+  - *Translate:* where the browser has no translator of its own, tapping **Translate** on a message opens Google Translate with its text.
 - Sign-in cookies are `HttpOnly`, `Secure`, `SameSite=Lax`, host-locked, and signed. Forged or edited cookies are rejected.

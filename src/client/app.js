@@ -3199,7 +3199,10 @@ async function renderVideoNow() {
   if (!want) {
     box.hidden = true;
     if (player) try { player.pause(); } catch {}
-    if (native) native.video.pause();
+    if (native) {
+      if (native.loading || native.restarting) dropNativeLoad();
+      native.video.pause();
+    }
     return;
   }
   const wasHidden = box.hidden;
@@ -3217,10 +3220,14 @@ async function renderVideoNow() {
     if (changed || wasHidden) try { player.play(); } catch {}
     return;
   }
+  // The embed finds its place by id in this page, so it can't be created inside the PiP window.
+  // Closing that brings the box back here and renders again (see openPip).
+  if (pipWindow) { pipWindow.close(); return; }
   // Don't retry on every refresh (live status polls every minute); the panel has a Try again button.
   if (embedBlocked) { showEmbedBlocked(box); return; }
-  try { await loadEmbedScript(); } catch { embedBlocked = true; if (videoTab() === tab && !box.hidden) showEmbedBlocked(box); return; }
-  if (player || videoTab() !== tab || box.hidden) return;
+  try { await loadEmbedScript(); } catch { embedBlocked = true; if (!useNative() && videoTab() === tab && !box.hidden) showEmbedBlocked(box); return; }
+  if (useNative() || player || videoTab() !== tab || box.hidden) return; // things changed while it loaded
+  if (pipWindow) { pipWindow.close(); return; }
   const host = el("div", "player-host");
   host.id = "player-host";
   box.replaceChildren(host);
@@ -3417,7 +3424,10 @@ function adoptStream(n, prep) {
     if (error && pref !== "auto" && active) sysLine(active, "Couldn't load the quality list (" + error + "); playing Auto.");
     // We started on Auto because the list was slow; now that it's here, honor the saved choice.
     const want = pickVariant(list, pref);
-    if (want && n.activeGroup === "auto") { n.activeGroup = want.group; playUrl(n, want.url); }
+    if (want && n.activeGroup === "auto") {
+      if (videoBox.hidden) dropNativeLoad(); // not now: a new address would start playing
+      else { n.activeGroup = want.group; playUrl(n, want.url); }
+    }
     renderQuality();
   });
   renderQuality();
@@ -3496,6 +3506,12 @@ function loadHlsJs() {
   return hlsScript;
 }
 
+/** Drops the load that's under way (or was going to be needed); showing the video again starts afresh. */
+function dropNativeLoad() {
+  nativeGen++;
+  Object.assign(native, { channel: null, loading: false, restarting: false });
+}
+
 async function renderNative(box, channel, wasHidden) {
   if (native && native.channel === channel) {
     if (wasHidden) startNative(native.video); // a stream you paused stays paused otherwise
@@ -3532,7 +3548,7 @@ async function renderNative(box, channel, wasHidden) {
     };
   }
   native.channel = channel;
-  Object.assign(native, { hasPlayed: false, events: [], restartTimes: [], progressAt: Date.now(), lastTime: 0, variants: [], master: null, activeGroup: "auto" });
+  Object.assign(native, { loading: true, hasPlayed: false, events: [], restartTimes: [], progressAt: Date.now(), lastTime: 0, variants: [], master: null, activeGroup: "auto" });
   renderQuality();
   let prep;
   try { prep = await prepareStream(channel); } catch (err) { if (gen === nativeGen) nativeFail("token: " + err.message); return; }
@@ -3570,6 +3586,7 @@ function nativeWatchdog() {
 async function nativeRestart(reason) {
   const n = native;
   if (!n || n.restarting) return;
+  if (videoBox.hidden) { dropNativeLoad(); return; } // nobody is watching: reconnect when it's shown again
   const now = Date.now();
   n.restartTimes = n.restartTimes.filter((t) => now - t < 120000);
   if (n.restartTimes.length >= NATIVE_MAX_RESTARTS) { nativeFail("it kept stopping (" + reason + ")"); return; }
@@ -3596,6 +3613,8 @@ async function nativeRestart(reason) {
 /** Tries each way to play in turn; when all fail, falls back to the embed with every reason. */
 async function playNext(gen, url, ways, reasons) {
   if (gen !== nativeGen || !native) return;
+  if (videoBox.hidden) { dropNativeLoad(); return; }
+  native.loading = true;
   const way = ways[0];
   if (!way) { nativeFail(reasons.join("; ") || "this browser can't play HLS"); return; }
   stopMedia();
@@ -3609,6 +3628,7 @@ async function playNext(gen, url, ways, reasons) {
   };
   const { video } = native;
   if (way === "built-in") {
+    native.loading = false;
     video.src = url;
     startNative(video);
     return;
@@ -3617,6 +3637,7 @@ async function playNext(gen, url, ways, reasons) {
   if (gen !== nativeGen || !native) return;
   if (!window.Hls || !Hls.isSupported()) { native.fail("not supported here"); return; }
   // No web worker: the page's CSP doesn't allow blob: scripts.
+  native.loading = false;
   const hls = new Hls({ enableWorker: false });
   native.hls = hls;
   hls.on(Hls.Events.ERROR, (_, data) => {
@@ -3653,8 +3674,13 @@ function mediaErrorText(err) {
 }
 
 function startNative(video) {
-  // If sound isn't allowed yet, mute and try again so the stream still starts.
-  video.play().catch(() => { video.muted = true; video.play().catch(() => {}); });
+  // If sound isn't allowed yet, mute and try again so the stream still starts. Any other refusal is
+  // only this attempt being cut short, by hiding the video or by another quality or channel.
+  video.play().catch((err) => {
+    if (err.name !== "NotAllowedError" || videoBox.hidden) return;
+    video.muted = true;
+    video.play().catch(() => {});
+  });
 }
 
 function teardownNative() {
@@ -3681,10 +3707,10 @@ function setPlayer(kind) {
   saveSettings();
   nativeFailed = false;
   embedBlocked = false; // choosing a player is also a retry
-  if (pipWindow) pipWindow.close();
   teardownNative();
   teardownEmbed();
-  renderVideo();
+  if (pipWindow) pipWindow.close(); // brings the box back here and renders (see openPip)
+  else renderVideo();
 }
 
 // ---------- picture-in-picture (Document PiP: desktop Chrome/Edge) ----------

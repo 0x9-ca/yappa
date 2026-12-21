@@ -96,7 +96,7 @@ const chatSettings = { slow_mode: true, slow_mode_wait_time: 10, follower_mode: 
 let sendCounter = 0;
 const cycle = { enabled: false, changes: 0, lastColor: "#30E51E" };
 let statusCalls = 0;
-let statusDown = false, slowSend = 0;
+let statusDown = false, slowSend = 0, slowToken = 0, slowEmbedScript = 0;
 const ids = { yappa: "999", otherchan: "888", targetchan: "777", alphachan: "666" };
 let followingMode = "ok";
 let followedExtra = false;
@@ -303,6 +303,7 @@ await ctx.route("**/*", async (route) => {
     const b = route.request().postDataJSON();
     log.gql = [...(log.gql || []), { clientId: route.request().headers()["client-id"], login: b.variables && b.variables.login }];
     const cors = { "access-control-allow-origin": "*" };
+    if (slowToken) await sleep(slowToken);
     if (b.variables.login === "brokenchan") return route.fulfill({ json: { errors: [{ message: "service error" }] }, headers: cors });
     return route.fulfill({ json: { data: { streamPlaybackAccessToken: { value: JSON.stringify({ channel: b.variables.login, authorization: { forbidden: false } }), signature: "sig-" + b.variables.login } } }, headers: cors });
   }
@@ -331,6 +332,7 @@ await ctx.route("**/*", async (route) => {
     return j({ messages: msgs });
   }
   if (u.host === "player.twitch.tv" && u.pathname === "/js/embed/v1.js" && embedScriptFails) return route.abort();
+  if (u.host === "player.twitch.tv" && u.pathname === "/js/embed/v1.js" && slowEmbedScript) await sleep(slowEmbedScript);
   if (u.host === "player.twitch.tv" && u.pathname === "/js/embed/v1.js") return route.fulfill({ contentType: "text/javascript", body: `
     window.__player = { calls: [], handlers: {} };
     window.Twitch = { Player: function (id, opts) {
@@ -1563,6 +1565,70 @@ check("upright phone: video on top of the chat again", await page.evaluate(() =>
   await page.evaluate(() => { setPlayer("embed"); HTMLMediaElement.prototype.canPlayType = () => ""; });
   await page.waitForSelector("#video iframe", { timeout: 5000 });
   check("no watchdog left running after teardown", await page.evaluate(() => native === null));
+}
+
+// =============== native player: hiding, picture-in-picture, a slow embed ===============
+{
+  await page.evaluate(() => { HTMLMediaElement.prototype.canPlayType = () => "maybe"; });
+  const look = () => page.evaluate(() => { const v = native && native.video; return { hidden: videoBox.hidden, paused: v && v.paused, muted: v && v.muted, src: !!(v && v.getAttribute("src")) }; });
+  slowToken = 300;
+  await page.evaluate(() => setPlayer("native"));
+  await sleep(100);
+  await page.click("#video-btn");
+  await sleep(500);
+  let v = await look();
+  check("hiding the native player while it loads cancels the load", v.hidden && v.paused && !v.src, JSON.stringify(v));
+  slowToken = 0;
+  await page.click("#video-btn");
+  await page.waitForFunction(() => native.way === "built-in" && !!native.video.getAttribute("src") && !native.video.paused);
+  check("showing it again loads it afresh", !(await look()).hidden);
+  await page.evaluate(() => { native.video.muted = false; });
+  await page.waitForFunction(() => native.variants.length > 0);
+  await page.evaluate(() => chooseQuality("480p30"));
+  await sleep(150);
+  v = await look();
+  check("changing the quality while it loads doesn't mute it", !v.muted && !v.paused, JSON.stringify(v));
+  await page.click("#video-btn");
+  await sleep(150);
+  v = await look();
+  check("hiding it while it buffers keeps it stopped, sound setting untouched", v.hidden && v.paused && !v.muted, JSON.stringify(v));
+  const tokens = log.gql.length;
+  await page.evaluate(() => nativeRestart("test"));
+  await sleep(150);
+  check("a player that breaks while hidden waits until it's shown", log.gql.length === tokens && (await look()).paused);
+  await page.click("#video-btn");
+  await page.waitForFunction(() => native.way === "built-in" && !native.video.paused);
+  check("and then reconnects", log.gql.length === tokens + 1);
+  await page.evaluate(() => { settings.nativeQuality = "auto"; saveSettings(); });
+
+  // Giving up while in picture-in-picture: the embed can only be created in the page itself.
+  const embeds = () => page.evaluate(() => __player.calls.filter((c) => c[0] === "new").length);
+  const inPage = () => page.evaluate(() => !pipWindow && !!document.querySelector("#video iframe") && !videoBox.classList.contains("in-pip"));
+  for (const [what, act] of [["the native player giving up", () => nativeFail("test")], ["choosing Twitch's player", () => setPlayer("embed")]]) {
+    const popup = ctx.waitForEvent("page");
+    await page.click("#pip-btn");
+    await popup;
+    await page.waitForFunction(() => pipWindow && native && pipWindow.document.contains(native.video));
+    const n = await embeds();
+    await page.evaluate(act);
+    await page.waitForSelector("#video iframe", { timeout: 5000 });
+    check(what + " in picture-in-picture closes that window and puts the embed in the page", (await inPage()) && (await embeds()) === n + 1);
+    if (what.startsWith("the native")) {
+      await page.evaluate(() => setPlayer("native"));
+      await page.waitForFunction(() => native && native.way === "built-in" && !!native.video.getAttribute("src"));
+    }
+  }
+
+  // Switching to the native player while the embed's script is still on its way.
+  slowEmbedScript = 400;
+  await page.evaluate(() => { teardownEmbed(); embedScript = null; renderVideo(); });
+  await sleep(100);
+  await page.evaluate(() => setPlayer("native"));
+  await sleep(700);
+  slowEmbedScript = 0;
+  check("an embed script that arrives late doesn't replace the native player", await page.evaluate(() => !player && native && native.video.isConnected && !document.querySelector("#video iframe")));
+  await page.evaluate(() => { setPlayer("embed"); HTMLMediaElement.prototype.canPlayType = () => ""; });
+  await page.waitForSelector("#video iframe", { timeout: 5000 });
 }
 
 // =============== native player: choosing the quality ===============

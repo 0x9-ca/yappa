@@ -109,7 +109,7 @@ let embedScriptFails = false;
 let sessionExpiredMock = false, streamsFail = false, extrasFail = false;
 let masterFails = false;
 let noAvatar = false, noMyClips = false;
-let browseFails = false, noClipsScope = false, clipCreateError = null, newClipPolls = 0, sendFailure = null;
+let browseFails = false, browseGate = null, clipGate = null, myClipsGap = null, noClipsScope = false, clipCreateError = null, newClipPolls = 0, sendFailure = null;
 const mkClip = (id, title, views, extra = {}) => ({ id, url: "https://clips.twitch.tv/" + id, title, creator: "Clipper" + id.slice(-1), broadcaster: "Yappa", views, createdAt: new Date(Date.now() - 2 * 86400e3).toISOString(), thumbnail: "https://img.test/clip-" + id + ".jpg", duration: 27.4, game: "Just Chatting", ...extra });
 const mkVideo = (id, title, views, seconds, type = "archive") => ({ id, url: "https://www.twitch.tv/videos/" + id, title, type, views, createdAt: new Date(Date.now() - 3 * 86400e3).toISOString(), thumbnail: "https://img.test/vod-" + id + ".jpg", seconds });
 // A master playlist shaped like Twitch's: best first (the source last in the file, as seen live), audio-only at the end.
@@ -143,6 +143,7 @@ await ctx.route("**/*", async (route) => {
     if (u.pathname === "/api/channel/clips" || u.pathname === "/api/channel/videos") {
       log.browse = [...(log.browse || []), u.pathname + u.search];
       if (browseFails) return route.fulfill({ status: 502, json: { ok: false, error: "Couldn't reach Twitch." } });
+      if (browseGate) await browseGate;
       const p = u.searchParams;
       if (u.pathname === "/api/channel/clips") {
         if (p.get("period") === "week") return j({ ok: true, clips: [mkClip("WeekOne", "This week's best", 900)], cursor: null });
@@ -156,6 +157,7 @@ await ctx.route("**/*", async (route) => {
     }
     if (u.pathname === "/api/clips/create") {
       const b = body(); log.clipCreates = [...(log.clipCreates || []), b];
+      if (clipGate) await clipGate;
       if (noClipsScope) return route.fulfill({ status: 403, json: { ok: false, error: "Missing clips:edit", needsScope: true } });
       if (clipCreateError) return route.fulfill({ status: 502, json: { ok: false, error: clipCreateError } });
       newClipPolls = 0;
@@ -228,6 +230,8 @@ await ctx.route("**/*", async (route) => {
     if (u.pathname === "/api/my/clips") {
       log.mine = [...(log.mine || []), u.search];
       if (noMyClips) return j({ ok: true, clips: [], cursor: null });
+      if (myClipsGap === "endless") return j({ ok: true, clips: [], cursor: String(Number(u.searchParams.get("after") || 0) + 20) });
+      if (myClipsGap === "first" && !u.searchParams.get("after")) return j({ ok: true, clips: [], cursor: "20" });
       if (u.searchParams.get("after") === "20") return j({ ok: true, clips: [mkClip("MineThree", "Third of mine", 7)], cursor: null });
       return j({ ok: true, clips: [mkClip("MineOne", "My first clip", 120), mkClip("MineTwo", "My second clip", 80)], cursor: "20" });
     }
@@ -408,6 +412,10 @@ const settle = async (max = 300) => {
   if (max <= 35) return;
   await page.waitForFunction(() => { const a = window.__act; return !a || (a.inflight === 0 && a.timers === 0 && performance.now() - a.last >= 25); }, null, { timeout: max - 35, polling: "raf" }).catch(() => {});
 };
+/** Waits up to `max` for something that should happen, and says whether it did. */
+const happens = (fn, arg = null, max = 2000) => page.waitForFunction(fn, arg, { timeout: max }).then(() => true, () => false);
+/** A promise and the function that lets it go, for holding a mocked answer back. */
+const gate = () => { let open; const p = new Promise((res) => { open = res; }); return [p, open]; };
 const state = () => page.evaluate(() => ({
   tabs: [...document.querySelectorAll(".tab")].map((t) => t.querySelector(".tab-name").textContent + (t.classList.contains("active") ? "*" : "") + (t.querySelector(".mod-pill").hidden ? "" : "[MOD]") + (t.querySelector(".unread").hidden ? "" : "(" + t.querySelector(".unread").textContent + (t.classList.contains("mentioned") ? "!" : "") + ")")).join(" | "),
   hash: location.hash, input: composer.getText(), placeholder: document.getElementById("message").dataset.placeholder,
@@ -2331,6 +2339,36 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await page.evaluate(() => composer.setText(""));
   check("closing removed the embed", (await page.$$("#browse-body iframe")).length === 0);
 
+  // A player that's on stays on while the rest of the window is redrawn.
+  await page.click("#clips-btn");
+  await page.waitForSelector("#browse-body .bcard");
+  const [morePage, sendMore] = gate();
+  browseGate = morePage;
+  await page.click("#browse-body .browse-more");
+  await page.click("#browse-body .bcard");
+  await page.evaluate(() => { window.__frame = document.querySelector(".browse-player"); });
+  const embeds = log.clipEmbeds.length;
+  browseGate = null; sendMore();
+  await page.waitForFunction(() => browse.items.length === 5);
+  await page.evaluate(() => renderBrowse());
+  await settle(200);
+  check("a clip being watched isn't restarted when more clips load", await page.evaluate(() => __frame.isConnected && document.querySelector(".browse-player") === __frame) && log.clipEmbeds.length <= embeds + 1, String(log.clipEmbeds.length - embeds));
+  await page.click('#browse-body button:has-text("Back")');
+  check("...and they're in the list afterwards", (await page.$$("#browse-body .bcard")).length === 5);
+  await page.keyboard.press("Escape");
+  // Keyboard: Load more carries on at the first new clip, and a tab keeps the focus.
+  await page.click("#clips-btn");
+  await page.waitForSelector("#browse-body .browse-more");
+  await page.focus("#browse-body .browse-more");
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => document.querySelectorAll("#browse-body .bcard").length === 5);
+  check("after Load more the focus is on the first new clip", await page.evaluate(() => document.activeElement === document.querySelectorAll("#browse-body .bcard")[3]));
+  await page.focus('#browse-body .browse-tabs button:has-text("Uploads")');
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => document.getElementById("browse-body").textContent.includes("Nothing here yet."));
+  check("switching tabs keeps the focus on the tab", await page.evaluate(() => document.activeElement.textContent === "Uploads" && document.activeElement.classList.contains("on")));
+  await page.keyboard.press("Escape");
+
   // Failures can be retried.
   browseFails = true;
   await page.click("#clips-btn");
@@ -2362,13 +2400,30 @@ check("history marks messages deleted before they were loaded", await page.evalu
   check("live with the permission: a title box and 15 / 30 / 60 second buttons", JSON.stringify(lens) === '["Clip last 15s","Clip last 30s","Clip last 60s"]' && !!(await page.$("#clip-title")), JSON.stringify(lens));
   await page.screenshot({ path: dir + "/t34-clipper.png" });
   await shot("create-clip");
+  // Typing a title while the list is still loading.
+  await page.keyboard.press("Escape");
+  const [firstPage, sendFirst] = gate();
+  browseGate = firstPage;
+  await page.click("#clips-btn");
+  await page.click("#clip-title");
+  await page.keyboard.type("my ti");
+  browseGate = null; sendFirst();
+  await page.waitForSelector("#browse-body .bcard");
+  await page.keyboard.type("tle");
+  check("typing a clip title isn't interrupted by the list arriving", (await page.inputValue("#clip-title")) === "my title" && await page.evaluate(() => document.activeElement === document.getElementById("clip-title")), await page.inputValue("#clip-title"));
   await page.fill("#clip-title", "great play");
   await page.evaluate(() => composer.setText(""));
   const sentBeforeClip = log.sent.length;
   check("the 'post the link in chat' box is on by default", await page.$eval("#clip-post", (c) => c.checked));
+  const [firstClip, sendClip] = gate();
+  clipGate = firstClip; // (so "Creating" is up long enough to be seen)
+  const creating = page.waitForRequest("**/api/clips/create");
   await page.click('#browse-body .clipper button:has-text("30s")');
   await page.waitForSelector('#browse-body .clipper .state:has-text("Creating")');
+  await creating;
+  await settle(100);
   check("tapping a length creates the clip with that title (buttons disabled meanwhile)", JSON.stringify(log.clipCreates.at(-1)) === '{"broadcaster_id":"999","duration":30,"title":"great play"}' && await page.$eval('#browse-body .clipper button', (b) => b.disabled));
+  clipGate = null; sendClip();
   await page.waitForSelector("#browse-body .clipper .state.ok", { timeout: 10000 });
   check("it waits for Twitch to publish it (first lookup came back empty), then posts the link in chat as you",
     log.clips.filter((x) => x === "NewClip1").length >= 2 && (await page.textContent("#browse-body .clipper .state")) === "Clip created, and its link is posted in chat." &&
@@ -2377,6 +2432,39 @@ check("history marks messages deleted before they were loaded", await page.evalu
   check("the new clip is first in the list, highlighted", await page.$eval("#browse-body .brow", (r) => r.classList.contains("fresh") && r.querySelector(".bt").textContent.length > 0));
   const note = await page.evaluate(() => { const li = [...active.list.querySelectorAll("li.clip-made")].at(-1); return li && { head: li.querySelector(".sysmsg").textContent, card: !!li.querySelector("a.clip-card"), edit: (li.querySelector("a.btn") || {}).href, buttons: [...li.querySelectorAll("button")].map((b) => b.textContent) }; });
   check("chat also gets a 'Clip created and posted' notice with the Edit link and share buttons (the card is on the posted message)", note && !note.card && note.head === "Clip created and posted in chat" && note.edit === "https://clips.twitch.tv/NewClip1/edit" && note.buttons[0] === "Put link in chat box", JSON.stringify(note));
+  const lookups = log.clips.length;
+  cur().send(chat("999", "clipback", "TestUser", "111", "https://clips.twitch.tv/NewClip1"));
+  check("the posted link gets its card without looking the clip up again", await happens(() => document.querySelector('li[data-id="clipback"] a.clip-card')) && log.clips.length === lookups, String(log.clips.length - lookups));
+  // Closed and reopened while Twitch is still at it: the progress is there, for this channel or another.
+  await page.keyboard.press("Escape");
+  const [created, finishClip] = gate();
+  clipGate = created;
+  await page.evaluate(() => { settings.postClips = false; });
+  await page.click("#clips-btn");
+  await page.waitForSelector("#browse-body .clipper button");
+  await page.click('#browse-body .clipper button:has-text("15s")');
+  await page.keyboard.press("Escape");
+  await page.click("#clips-btn");
+  await page.waitForSelector("#browse-body .clipper button");
+  const clipperNow = () => page.evaluate(() => ({ off: [...document.querySelectorAll("#browse-body .clipper .lens button")].every((b) => b.disabled), said: (document.querySelector("#browse-body .clipper .state") || {}).textContent || "" }));
+  const reopened = await clipperNow();
+  check("reopened while a clip is being created: the buttons are off and it says why", reopened.off && /Creating a 15-second clip/.test(reopened.said), JSON.stringify(reopened));
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => { const t = tabs.get("otherchan"); t.stream = { ...tabs.get("yappa").stream, user_id: "888" }; activate(t); });
+  await page.click("#clips-btn");
+  await page.waitForSelector("#browse-body .clipper button");
+  const elsewhere = await clipperNow();
+  check("...and in another channel's window it names the channel", elsewhere.off && /clip of #Yappa is being created/.test(elsewhere.said), JSON.stringify(elsewhere));
+  clipCreateError = "Twitch said no.";
+  clipGate = null; finishClip();
+  check("a failure is written in the clip's own chat when another window is open, and the buttons come back",
+    await happens(() => [...tabs.get("yappa").list.querySelectorAll(".sys.err")].some((n) => n.textContent.includes("Couldn't create the clip: Twitch said no."))) && !(await clipperNow()).off && (await clipperNow()).said === "", JSON.stringify(await clipperNow()));
+  clipCreateError = null;
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => { settings.postClips = true; tabs.get("otherchan").stream = null; activate(tabs.get("yappa")); });
+  await page.click("#clips-btn");
+  await page.waitForSelector("#browse-body .clipper button");
+  check("an old result is gone when the window is next opened", (await clipperNow()).said === "", (await clipperNow()).said);
   // No title: the clip is named after the stream.
   await page.keyboard.press("Escape");
   await page.click("#clips-btn");
@@ -2388,6 +2476,8 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await page.waitForSelector("#browse-body .clipper .state.ok", { timeout: 10000 });
   check("a blank title becomes the stream's title", !!streamTitle && JSON.stringify(log.clipCreates.at(-1)) === JSON.stringify({ broadcaster_id: "999", duration: 15, title: streamTitle }), JSON.stringify(log.clipCreates.at(-1)));
   check("a long stream title is cut to 100 characters", await page.evaluate(() => defaultClipTitle({ stream: { title: "é".repeat(140) } }).length === 100));
+  const emojiTitle = await page.evaluate(() => defaultClipTitle({ stream: { title: "a" + "\u{1F3AE}".repeat(60) + " end" } }));
+  check("...counted as the Worker counts it, with no emoji cut in half", emojiTitle === "a" + "\u{1F3AE}".repeat(49) && typeof lib.parseCreateClip({ broadcaster_id: "999", duration: 30, title: emojiTitle }) !== "string", emojiTitle.length + " " + JSON.stringify(lib.parseCreateClip({ broadcaster_id: "999", duration: 30, title: emojiTitle })));
   await page.evaluate(() => { settings.postClips = true; saveSettings(); });
   await page.keyboard.press("Escape");
   await page.evaluate(() => { [...active.list.querySelectorAll("li.clip-made button")][0].click(); });
@@ -2530,6 +2620,18 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await page.waitForFunction(() => document.getElementById("browse-body").textContent.includes("You haven't made any clips"));
   check("empty state for no clips yet", (await page.textContent("#browse-body")).includes("You haven't made any clips with Yappa yet."));
   noMyClips = false;
+  await page.keyboard.press("Escape");
+  // The newest ones were deleted on Twitch: the page comes back empty, with more behind it.
+  const openMine = () => page.evaluate(() => { closeBrowse(); openBrowse({ mine: true }); });
+  myClipsGap = "first";
+  await openMine();
+  check("an empty page of your clips is skipped for the next one", await happens(() => document.querySelector("#browse-body .bt") && document.querySelector("#browse-body .bt").textContent === "Third of mine"), await page.textContent("#browse-body"));
+  myClipsGap = "endless";
+  const mine0 = log.mine.length;
+  await openMine();
+  const gaveUp = await happens(() => document.querySelector("#browse-body .browse-more"));
+  check("...up to five pages; then it offers Load more instead of saying you have none", gaveUp && log.mine.length === mine0 + 5 && !(await page.textContent("#browse-body")).includes("haven't made any"), log.mine.length - mine0 + " " + (await page.textContent("#browse-body")));
+  myClipsGap = null;
   await page.keyboard.press("Escape");
 }
 

@@ -3736,7 +3736,8 @@ const CLIP_SECONDS = [15, 30, 60];
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let clipPollMs = 3000;
 let clipping = false;
-let browse = null; // the open window: { tab, mode, period, sort, items, cursor, done, loading, error, req, player, scroll, clip }
+let clipProgress = null; // { tab, state, text }: the clip being created, or how the last one went (outlives the window)
+let browse = null; // the open window: { tab, mode, period, sort, items, cursor, done, loading, error, req, player, scroll, view }
 
 const hasScope = (scope) => !!(status && status.twitch && !(status.twitch.missingOptionalScopes || []).includes(scope));
 
@@ -3744,7 +3745,8 @@ const hasScope = (scope) => !!(status && status.twitch && !(status.twitch.missin
 function openBrowse(opts = {}) {
   const tab = opts.mine ? null : active;
   if (!opts.mine && (!tab || !tab.broadcaster)) return;
-  browse = { tab, mine: !!opts.mine, mode: "clips", period: "all", sort: "time", items: [], cursor: null, done: false, loading: false, error: null, req: 0, player: null, scroll: 0, clip: null };
+  browse = { tab, mine: !!opts.mine, mode: "clips", period: "all", sort: "time", items: [], cursor: null, done: false, loading: false, error: null, req: 0, player: null, scroll: 0, view: null };
+  if (!clipping) clipProgress = null; // an old "Clip created!" or error is no news any more
   show("browse-modal", true);
   renderBrowse();
   loadBrowse(true);
@@ -3765,6 +3767,8 @@ async function loadBrowse(reset) {
   b.error = null;
   b.loading = true;
   const req = ++b.req;
+  const had = b.items.length;
+  const fromButton = !!document.activeElement && !!document.activeElement.closest("#browse-body .browse-list > .browse-more, #browse-body .browse-list > .browse-note"); // Load more, Try again
   renderBrowse();
   const q = new URLSearchParams();
   let path;
@@ -3783,19 +3787,23 @@ async function loadBrowse(reset) {
     q.set("type", b.mode);
     q.set("sort", b.sort);
   }
-  if (b.cursor) q.set("after", b.cursor);
   const kind = b.mine || b.mode === "clips" ? "clip" : b.mode === "schedule" ? "segment" : "video";
-  const r = await api(path + "?" + q);
-  if (browse !== b || b.req !== req) return; // closed, or a newer filter owns the list now
-  b.loading = false;
-  const list = kind === "clip" ? r.clips : kind === "segment" ? r.segments : r.videos;
-  if (!r.ok || !Array.isArray(list)) b.error = r.error || "Couldn't load them.";
-  else {
+  // A page can be empty with more behind it (clips deleted on Twitch drop out), so look a few pages further.
+  for (let page = 0; page < 5; page++) {
+    if (b.cursor) q.set("after", b.cursor);
+    const r = await api(path + "?" + q);
+    if (browse !== b || b.req !== req) return; // closed, or a newer filter owns the list now
+    const list = kind === "clip" ? r.clips : kind === "segment" ? r.segments : r.videos;
+    if (!r.ok || !Array.isArray(list)) { b.error = r.error || "Couldn't load them."; break; }
     b.items.push(...list.map((x) => ({ ...x, kind })));
     b.cursor = r.cursor || null;
     b.done = !r.cursor;
+    if (list.length || b.done) break;
   }
+  b.loading = false;
   renderBrowse();
+  // The button that was pressed is gone: carry on from the first new item.
+  if (fromButton && !b.player && b.items[had] && document.activeElement === document.body) b.view.cards.get(b.items[had]).querySelector("button")?.focus({ preventScroll: true });
 }
 
 const embedParams = (extra) => new URLSearchParams({ ...extra, parent: location.hostname, autoplay: "true" });
@@ -3929,11 +3937,9 @@ function clipControls(b) {
   title.value = b.clipTitle || "";
   title.addEventListener("input", () => { b.clipTitle = title.value; });
   const lens = el("div", "lens");
-  const busy = b.clip && (b.clip.state === "creating" || b.clip.state === "waiting");
   for (const s of CLIP_SECONDS) {
     const bt = btn("Clip last " + s + "s", () => createClip(b.tab, s, title.value.trim()), "small");
     bt.dataset.seconds = String(s);
-    bt.disabled = !!busy;
     lens.appendChild(bt);
   }
   const post = document.createElement("input");
@@ -3943,11 +3949,27 @@ function clipControls(b) {
   post.addEventListener("change", () => { settings.postClips = post.checked; saveSettings(); });
   const postLabel = el("label", "clip-post");
   postLabel.append(post, " Post the link in chat when it's ready");
-  box.append(title, lens, postLabel);
-  if (b.clip) box.appendChild(el("div", "state " + (b.clip.state === "error" ? "err" : b.clip.state === "done" ? "ok" : ""), b.clip.text));
+  const state = el("div", "state");
+  box.append(title, lens, postLabel, state);
+  // One clip at a time, whichever channel it's of.
+  box.update = () => {
+    const p = clipProgress, here = p && p.tab === b.tab;
+    for (const bt of lens.children) bt.disabled = clipping;
+    state.className = "state " + (here && p.state === "error" ? "err" : here && p.state === "done" ? "ok" : "");
+    state.textContent = here ? p.text : p && clipping ? "A clip of #" + p.tab.broadcaster.name + " is being created. You can make another when it's done." : "";
+    state.hidden = !state.textContent;
+  };
   return box;
 }
 
+/** Makes `parent` hold exactly these nodes, leaving the ones already there in place: a node that is moved loses focus. */
+function setChildren(parent, nodes) {
+  const keep = new Set(nodes);
+  for (const n of [...parent.childNodes]) if (!keep.has(n)) n.remove();
+  nodes.forEach((n, i) => { if (parent.childNodes[i] !== n) parent.insertBefore(n, parent.childNodes[i] || null); });
+}
+
+/** Draws the window. It runs on every clip status change and loaded page, so whatever hasn't changed stays the same node. */
 function renderBrowse() {
   const b = browse;
   if (!b) return;
@@ -3955,38 +3977,60 @@ function renderBrowse() {
   const scroll = sheet.scrollTop;
   $("browse-title").textContent = b.mine ? "Your clips" : "Clips & VODs: " + b.tab.broadcaster.name;
   const body = $("browse-body");
-  if (b.player) { body.replaceChildren(...renderPlayer(b)); sheet.scrollTop = 0; return; }
+  const v = b.view = b.view || { playing: null, clipper: null, clipperFor: "", tabs: null, filter: null, filterFor: "", note: null, list: el("div", "browse-list"), cards: new Map() };
+  if (b.player) {
+    if (v.playing === b.player) return; // already on: a new player would start over
+    v.playing = b.player;
+    body.replaceChildren(...renderPlayer(b));
+    sheet.scrollTop = 0;
+    return;
+  }
+  v.playing = null;
 
-  const tabs = el("div", "browse-tabs seg");
-  for (const [mode, label] of BROWSE_MODES) {
-    const t = btn(label, () => { if (b.mode !== mode) { b.mode = mode; loadBrowse(true); } }, "ghost small");
-    if (b.mode === mode) t.classList.add("on");
-    tabs.appendChild(t);
-  }
-  const filter = el("div", "browse-filter");
-  if (b.mode === "schedule") {
-    filter.append("Upcoming streams, in your time zone");
-  } else if (b.mode === "clips") {
-    filter.append("Most viewed from", dropdown(CLIP_PERIODS, b.period, (v) => { b.period = v; loadBrowse(true); }));
+  if (b.mine) {
+    v.note = v.note || el("div", "browse-note", "Clips you made with Yappa, newest first. Twitch doesn't let apps list clips made elsewhere, so clips you made on Twitch itself aren't here.");
   } else {
-    filter.append("Sort", dropdown([["time", "Newest"], ["views", "Most viewed"]], b.sort, (v) => { b.sort = v; loadBrowse(true); }));
+    const clipperFor = (b.tab.stream ? "live" : "offline") + hasScope("clips:edit");
+    if (v.clipperFor !== clipperFor) { v.clipperFor = clipperFor; v.clipper = clipControls(b); }
+    v.clipper.update?.();
+    if (!v.tabs) {
+      v.tabs = el("div", "browse-tabs seg");
+      for (const [mode, label] of BROWSE_MODES) {
+        const t = btn(label, () => { if (b.mode !== mode) { b.mode = mode; loadBrowse(true); } }, "ghost small");
+        t.dataset.mode = mode;
+        v.tabs.appendChild(t);
+      }
+    }
+    for (const t of v.tabs.children) t.classList.toggle("on", t.dataset.mode === b.mode);
+    if (v.filterFor !== b.mode) {
+      v.filterFor = b.mode;
+      const filter = v.filter = el("div", "browse-filter");
+      if (b.mode === "schedule") {
+        filter.append("Upcoming streams, in your time zone");
+      } else if (b.mode === "clips") {
+        filter.append("Most viewed from", dropdown(CLIP_PERIODS, b.period, (p) => { b.period = p; loadBrowse(true); }));
+      } else {
+        filter.append("Sort", dropdown([["time", "Newest"], ["views", "Most viewed"]], b.sort, (o) => { b.sort = o; loadBrowse(true); }));
+      }
+    }
   }
-  const parts = b.mine
-    ? [el("div", "browse-note", "Clips you made with Yappa, newest first. Twitch doesn't let apps list clips made elsewhere, so clips you made on Twitch itself aren't here.")]
-    : [clipControls(b), tabs, filter];
-  for (const item of b.items) parts.push(browseCard(b, item));
+
+  const old = v.cards;
+  v.cards = new Map(b.items.map((item) => [item, old.get(item) || browseCard(b, item)]));
+  const parts = [...v.cards.values()];
   if (b.loading) parts.push(el("div", "browse-note", "Loading…"));
   else if (b.error) {
     const note = el("div", "browse-note", b.error + " ");
     note.appendChild(btn("Try again", () => loadBrowse(!b.items.length), "small"));
     parts.push(note);
-  } else if (!b.items.length) parts.push(el("div", "browse-note", b.mine ? "You haven't made any clips with Yappa yet." : b.mode === "schedule" ? "No streams scheduled." : "Nothing here yet."));
-  else if (!b.done) {
+  } else if (!b.done) {
+    if (!b.items.length) parts.push(el("div", "browse-note", "Nothing on these pages, but there are more."));
     const more = btn("Load more", () => loadBrowse(false), "ghost small");
     more.classList.add("browse-more");
     parts.push(more);
-  }
-  body.replaceChildren(...parts);
+  } else if (!b.items.length) parts.push(el("div", "browse-note", b.mine ? "You haven't made any clips with Yappa yet." : b.mode === "schedule" ? "No streams scheduled." : "Nothing here yet."));
+  setChildren(v.list, parts);
+  setChildren(body, b.mine ? [v.note, v.list] : [v.clipper, v.tabs, v.filter, v.list]);
   sheet.scrollTop = scroll;
 }
 
@@ -3994,21 +4038,24 @@ function renderBrowse() {
 /** What a clip gets named when you give no title: the stream's current title (Twitch allows 100 characters). */
 function defaultClipTitle(tab) {
   const t = tab && tab.stream && tab.stream.title;
-  return t ? Array.from(t.replace(/\s+/g, " ").trim()).slice(0, 100).join("") : "";
+  // Counted the way the Worker counts it (an emoji is two), without cutting an emoji in half.
+  let out = "";
+  for (const c of (t || "").replace(/\s+/g, " ").trim()) { if (out.length + c.length > 100) break; out += c; }
+  return out.trimEnd();
 }
 
 async function createClip(tab, seconds, title) {
   if (clipping) return;
   title = title || defaultClipTitle(tab);
   clipping = true;
-  const state = (s, text) => { if (browse && browse.tab === tab) { browse.clip = { state: s, text }; renderBrowse(); } };
+  const state = (s, text) => { clipProgress = { tab, state: s, text }; renderBrowse(); };
   state("creating", "Creating a " + seconds + "-second clip…");
   const r = await api("/api/clips/create", { broadcaster_id: tab.broadcaster.id, duration: seconds, title: title || undefined });
   if (!r.ok) {
     clipping = false;
     const why = r.needsScope ? "Reconnect Twitch to allow clipping." : r.error;
     state("error", why);
-    if (!browse) sysLine(tab, "Couldn't create the clip: " + why, "err");
+    if (!browse || browse.tab !== tab) sysLine(tab, "Couldn't create the clip: " + why, "err");
     return;
   }
   state("waiting", "Twitch is publishing your clip…");
@@ -4019,13 +4066,13 @@ async function createClip(tab, seconds, title) {
     const g = await api("/api/chat/clip?id=" + encodeURIComponent(r.id));
     if (g.ok && g.clip) clip = g.clip;
   }
-  clipping = false;
   if (!clip) {
+    clipping = false;
     state("error", "Your clip didn't show up. Twitch may still be processing it, or it failed.");
     sysLine(tab, "The clip didn't show up on Twitch. It may still be processing, or it failed.", "err");
     return;
   }
-  clipCache.set(clip.id, Promise.resolve(clip));
+  clipCache.set(clip.id, { promise: Promise.resolve(clip), expires: Infinity });
   // Post the link to the channel's chat, if that's switched on. Only now, so the link works when it appears.
   let posted = null; // null = not asked to, true = sent, string = why it wasn't
   if (settings.postClips) {
@@ -4033,6 +4080,7 @@ async function createClip(tab, seconds, title) {
     posted = sent.ok ? true : sent.error || "unknown error";
     if (sent.ok && status && status.cycle && status.cycle.enabled) refreshStatus();
   }
+  clipping = false;
   state(posted === null || posted === true ? "done" : "error",
     posted === true ? "Clip created, and its link is posted in chat." : posted === null ? "Clip created!" : "Clip created, but its link wasn't posted: " + posted);
   announceClip(tab, clip, r.editUrl, posted);

@@ -1,6 +1,6 @@
 // Renders scripts/social-preview.html to the GitHub social preview image (1280x640 PNG).
 // Usage: node scripts/draw-social.mjs [out.png]   (default docs/social-preview.png)
-// Set SHOTS_FONTS=<dir holding Roboto-Regular/Medium/Bold/ExtraBold .woff2> to render in Roboto
+// Set SHOTS_FONTS=<dir holding Roboto-Regular/Medium/Bold/Black .woff2> to render in Roboto
 // (otherwise the browser's fallback font is used).
 import { chromium } from "playwright-core";
 import { readFileSync } from "node:fs";

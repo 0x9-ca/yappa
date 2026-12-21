@@ -3597,12 +3597,42 @@ check("history marks messages deleted before they were loaded", await page.evalu
   syncStore = null;
   p = await start({ ...dataOfA, settings: { ...dataOfA.settings, sync: false } });
   s = await read(p);
-  check("...also with syncing off and no copy in the account: it starts clean", Object.keys(s.notes).length === 0 && s.open.length === 0 && s.sync === false, JSON.stringify(s));
+  check("...also with syncing off and no copy in the account: it starts clean, with syncing on", Object.keys(s.notes).length === 0 && s.open.length === 0 && s.sync === true, JSON.stringify(s));
   await p.close();
   statusMock = (u) => answer(u, "111");
   p = await start(null);
   s = await read(p);
   check("...and data that was never synced is there again when its owner comes back", s.notes[9] && s.notes[9].label === "private to A" && s.open[0] === "otherchan" && s.history === true, JSON.stringify(s));
+  await p.close();
+
+  // Syncing is each person's own choice: what one of them picks must not decide over the other's data.
+  const setSync = (q, on) => q.evaluate((v) => { settings.sync = v; saveSettings(); }, on);
+  for (const copy of [{ at: ago(60 * MIN), settings: { notes: { 5: { login: "z", label: "ancient", color: "", note: "" } } }, tabs: ["yappa"], pinned: null }, null]) {
+    statusMock = (u) => answer(u, "222");
+    syncStore = null;
+    p = await start({ ...dataOfA, settings: { ...dataOfA.settings, sync: false } });
+    await setSync(p, true);
+    await sleep(150);
+    await p.close();
+    statusMock = (u) => answer(u, "111");
+    syncStore = copy;
+    n = posts();
+    p = await start(null);
+    await sleep(200);
+    s = await read(p);
+    check(`syncing off stays off for its owner after someone else turned it on (${copy ? "an old copy in the account" : "no copy"}): local data kept, nothing sent`, s.sync === false && s.notes[9] && !s.notes[5] && s.open[0] === "otherchan" && posts() === n && syncStore === copy, JSON.stringify(s));
+    await p.close();
+  }
+  statusMock = (u) => answer(u, "222");
+  syncStore = null;
+  p = await start(dataOfA);
+  await setSync(p, false);
+  await p.close();
+  statusMock = (u) => answer(u, "111");
+  syncStore = { at: ago(MIN), settings: { notes: dataOfA.settings.notes }, tabs: ["otherchan"], pinned: null };
+  p = await start(null);
+  s = await read(p);
+  check("...and someone else turning it off doesn't keep the owner from getting the account's copy", s.sync === true && s.notes[9] && s.open[0] === "otherchan", JSON.stringify(s));
   await p.close();
 
   const { dataOwner, ...noOwner } = dataOfA;

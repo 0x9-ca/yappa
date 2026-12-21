@@ -343,9 +343,10 @@ function switchData(from, to) {
     if (isObj(kept) && typeof kept[k] === "string") safeSet(k, kept[k]); else safeRemove(k);
   }
   safeRemove("account:" + to);
-  // The device's own choices stay, except agreeing to the history service: a person does that.
+  // The device's own choices stay, except the two a person makes for their own data: agreeing to the
+  // history service, and syncing (which decides whether their data here or in the account counts).
   const device = {};
-  for (const k of DEVICE_SETTINGS) if (k !== "history") device[k] = settings[k];
+  for (const k of DEVICE_SETTINGS) if (k !== "history" && k !== "sync") device[k] = settings[k];
   settings = { ...loadSettings(), ...device };
   safeSet("settings", JSON.stringify(settings));
   applySettings();

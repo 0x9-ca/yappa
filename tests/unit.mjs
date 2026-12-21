@@ -110,7 +110,7 @@ const MASTER = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6890302,RESOLUTION=1920x108
 // =============== sign-in and the allowlist (the Worker, run directly) ===============
 {
   let syncSaved = null;
-  const calls = { stored: [], disconnected: [], revoked: 0, names: [] };
+  const calls = { said: [], stored: [], disconnected: [], revoked: 0, names: [] };
   let twitchLogin = { user_id: "4242", login: "AllowedUser" };
   const env = {
     SESSION_SECRET: "s".repeat(48), ALLOWED_LOGINS: "alloweduser, 777", APP_HOST: "app.test", TWITCH_CLIENT_ID: "cid", TWITCH_CLIENT_SECRET: "sec",
@@ -119,6 +119,7 @@ const MASTER = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6890302,RESOLUTION=1920x108
       syncVersion: async () => {}, storeTokens: async (tok, info) => { calls.stored.push([name, info.login, tok.access_token]); }, disconnectTwitch: async () => { calls.disconnected.push(name); },
       status: async () => ({ ok: true, twitch: null }),
       diag: async () => ({ login: "alloweduser", userId: name, scopes: ["user:read:chat"], expiresAt: 1, validatedAt: 2 }),
+      chatSend: async (_id, message) => { calls.said.push(message); return { ok: true, messageId: "m1" }; },
       getSync: async () => syncSaved, putSync: async (b) => { syncSaved = b; return { ok: true, stored: true, current: b }; },
     }; } },
   };
@@ -167,6 +168,10 @@ const MASTER = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6890302,RESOLUTION=1920x108
   // An allowed account (login matching ignores case).
   r = await cb("code=abc&state=st8");
   const sess = cookieOf(r);
+  // Message length: an emoji is one character, as in the message box.
+  const say = (message) => worker.default.fetch(req("/api/chat/send", { method: "POST", headers: { Origin: "https://app.test", Cookie: sess, "Content-Type": "application/json" }, body: JSON.stringify({ broadcaster_id: "1", message }) }), env);
+  check("a chat message can have 500 characters, emoji counting as one", (await say("\u{1F600}".repeat(500))).status === 200 && calls.said.at(-1).length === 1000);
+  check("501 characters are refused", (await say("a".repeat(501))).status === 400 && (await say("\u{1F600}".repeat(499) + "ab")).status === 400 && calls.said.length === 1);
   check("allowed account: signed in, Twitch tokens kept in that account's Durable Object (named by Twitch id)",
     r.status === 302 && r.headers.get("Location") === "/" && !!sess && JSON.stringify(calls.stored) === '[["4242","AllowedUser","at"]]', JSON.stringify(calls.stored));
   check("the session cookie is host-locked, HttpOnly, Secure and SameSite", /^__Host-yappa_session=[^;]+; Path=\/; HttpOnly; Secure; SameSite=Lax/.test(r.headers.getSetCookie().find((c) => c.startsWith("__Host-")) || ""));

@@ -240,7 +240,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
         reply_parent_message_id?: unknown;
       };
       const message = typeof body.message === "string" ? body.message.trim() : "";
-      if (typeof body.broadcaster_id !== "string" || !message || message.length > 500) {
+      if (typeof body.broadcaster_id !== "string" || !message || message.length > 1000 || [...message].length > 500) { // (counted as the message box does: an emoji is one)
         return json({ ok: false, error: "Message must be 1–500 characters." }, 400);
       }
       const reply = typeof body.reply_parent_message_id === "string" ? body.reply_parent_message_id : undefined;

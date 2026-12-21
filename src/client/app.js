@@ -2055,11 +2055,14 @@ async function modAction(tab, req) {
   sysLine(tab, r.ok ? r.message : "Mod action failed: " + r.error, r.ok ? "ok" : "err");
 }
 
+/** Seconds in "600", "10m", "90min", "2weeks", or a mix like "1h30m"; null if it isn't a length. */
 function parseDuration(s) {
-  const m = /^(\d+)([smhdw]?)$/i.exec(s || "");
-  if (!m) return null;
-  const mult = { "": 1, s: 1, m: 60, h: 3600, d: 86400, w: 604800 }[m[2].toLowerCase()];
-  return Number(m[1]) * mult;
+  s = (s || "").toLowerCase();
+  if (/^\d+$/.test(s)) return Number(s);
+  if (!/^(\d+(s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?|w|wks?|weeks?))+$/.test(s)) return null;
+  let total = 0;
+  for (const [, n, unit] of s.matchAll(/(\d+)([a-z])/g)) total += Number(n) * { s: 1, m: 60, h: 3600, d: 86400, w: 604800 }[unit];
+  return total;
 }
 
 /** Returns true if the text was a command we handled (and should not be sent as chat). */
@@ -2079,8 +2082,17 @@ function runCommand(tab, text) {
     case "timeout": {
       if (!needUser("/timeout <user> [duration e.g. 600, 10m, 1h] [reason]")) return true;
       let duration = 600, rest = args.slice(1);
-      const d = parseDuration(rest[0]);
-      if (d) { duration = d; rest = rest.slice(1); }
+      if (/^\d/.test(rest[0] || "")) {
+        // Something that looks like a length but isn't one must not quietly become 10 minutes.
+        const d = parseDuration(rest[0]);
+        if (!d || d > MAX_TIMEOUT) {
+          sysLine(tab, "Nobody was timed out: “" + rest[0] + "” isn't a length between 1 second and 2 weeks. Use one like 600, 10m or 1h30m, " +
+            "and put it before a reason that starts with a number: /timeout <user> [length] [reason]", "err");
+          return true;
+        }
+        duration = d;
+        rest = rest.slice(1);
+      }
       modAction(tab, { action: "timeout", login: user, duration, reason: rest.join(" ") });
       return true;
     }
@@ -2268,10 +2280,10 @@ function renderPicker() {
 
 function insertEmote(name) {
   const v = composer.getText();
-  const start = composer.caret();
-  const before = v.slice(0, start), after = v.slice(start);
+  const sel = composer.selection(); // (selected text is replaced)
+  const before = v.slice(0, sel.start), after = v.slice(sel.end);
   const text = (before && !/\s$/.test(before) ? " " : "") + name + (/^\s/.test(after) ? "" : " ");
-  if ((before + text + after).length > 500) return;
+  if (!composer.fits(before + text + after)) return;
   const pos = before.length + text.length;
   composer.setText(before + text + after, pos);
   if (!coarse) composer.focus();
@@ -2292,15 +2304,39 @@ $("emote-search").addEventListener("keydown", (e) => {
     if (first) first.click();
   }
 });
-// Long-press (touch) or right-click an emote to favorite it.
+// Long-press (touch) or right-click an emote to favorite it. Android turns a long press into
+// "contextmenu", iOS doesn't, so touches are timed here too; whichever comes first counts.
+const FAV_HOLD_MS = TEST_TIMING.favHoldMs || 500;
+let favTimer = null, favFrom = null;
+let favDone = false; // this press already changed a favorite: ignore the click (or contextmenu) that ends it
+$("picker-list").addEventListener("pointerdown", (e) => {
+  clearTimeout(favTimer);
+  favDone = false;
+  const b = e.target.closest(".grid button");
+  if (!b || e.pointerType === "mouse") return;
+  favFrom = { x: e.clientX, y: e.clientY };
+  favTimer = setTimeout(() => { favDone = true; toggleFavorite(b.dataset.name, b.dataset.url); }, FAV_HOLD_MS);
+});
+$("picker-list").addEventListener("pointermove", (e) => {
+  if (favFrom && Math.hypot(e.clientX - favFrom.x, e.clientY - favFrom.y) > 10) clearTimeout(favTimer);
+});
+$("picker-list").addEventListener("scroll", () => clearTimeout(favTimer));
+for (const ev of ["pointerup", "pointercancel"]) document.addEventListener(ev, () => {
+  clearTimeout(favTimer);
+  if (favDone) favTimer = setTimeout(() => { favDone = false; }, 400); // (no click may come: the grid was redrawn)
+}, true);
 $("picker-list").addEventListener("contextmenu", (e) => {
   const b = e.target.closest(".grid button");
   if (!b) return;
   e.preventDefault();
+  clearTimeout(favTimer);
+  if (favDone) return;
+  favDone = e.pointerType === "touch" || e.pointerType === "pen";
   toggleFavorite(b.dataset.name, b.dataset.url);
 });
 
 $("picker-list").addEventListener("click", (e) => {
+  if (favDone) { favDone = false; return; }
   const b = e.target.closest(".grid button");
   if (!b) return;
   insertEmote(b.dataset.name);
@@ -2443,13 +2479,14 @@ function computeSuggestions(word) {
   if (word.startsWith("@")) {
     const q = word.slice(1).toLowerCase();
     const out = [];
+    let exact = null; // a fully typed name comes first, or Enter would swap it for a longer one
     for (const [login, name] of [...active.chatters].reverse()) {
       if (!login.startsWith(q) && !name.toLowerCase().startsWith(q)) continue;
       const n = mentionName(login, name);
-      if (!out.includes(n)) out.push(n);
-      if (out.length >= 8) break;
+      if (!exact && (login === q || name.toLowerCase() === q)) exact = n;
+      else if (out.length < 8 && !out.includes(n)) out.push(n);
     }
-    return out.map((n) => ({ name: "@" + n, user: n }));
+    return (exact ? [exact, ...out.filter((n) => n !== exact)] : out).slice(0, 8).map((n) => ({ name: "@" + n, user: n }));
   }
   // ":kek" searches anywhere in the name; a bare word only completes prefixes, so normal
   // typing doesn't trigger the list on every word.
@@ -2529,7 +2566,10 @@ function autoFinishEmote(e) {
   const lower = w.text.toLowerCase();
   if (all.some((x) => x.name.length > w.text.length && x.name.toLowerCase().startsWith(lower))) return;
   const v = composer.getText();
-  composer.setText(v.slice(0, w.end) + " " + v.slice(w.end), w.end + 1);
+  const after = v.slice(w.end);
+  const text = v.slice(0, w.end) + (/^\s/.test(after) ? "" : " ") + after; // (a space that's already there will do)
+  if (!composer.fits(text, true)) return;
+  composer.setText(text, w.end + 1, "type");
   autoSpaceAt = w.end + 1;
   rememberEmote(match.name, match.url);
   closeSuggest();
@@ -2558,6 +2598,9 @@ $("suggest").addEventListener("pointerdown", (e) => {
 });
 
 $("message").addEventListener("keydown", (e) => {
+  // Keys an input method (Japanese, Chinese, ...) is using are its own. Safari sends the Enter that
+  // confirms a word after the composition has ended, recognizable only by its key code.
+  if (e.isComposing || e.keyCode === 229) return;
   const open = !$("suggest").hidden && suggestions.length;
   if (open) {
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
@@ -2581,8 +2624,17 @@ $("message").addEventListener("keydown", (e) => {
   }
   if (e.key === "ArrowUp" && !composer.getText() && lastSent) { composer.setText(lastSent); e.preventDefault(); }
   // Enter sends (there are no multi-line chat messages).
-  if (e.key === "Enter" && !e.defaultPrevented) { e.preventDefault(); if (!e.isComposing) $("send-form").requestSubmit(); }
+  if (e.key === "Enter" && !e.defaultPrevented) { e.preventDefault(); $("send-form").requestSubmit(); }
   if (e.key === "Escape") { if (!$("picker").hidden) closePicker(); else setReply(null); }
+});
+// An Enter the handler above left alone never breaks the line. Some phone keyboards report every key
+// as an input-method key, so if nothing is being composed it was the Send key after all.
+$("message").addEventListener("beforeinput", (e) => {
+  if (e.inputType !== "insertParagraph" && e.inputType !== "insertLineBreak") return;
+  e.preventDefault();
+  if (e.isComposing) return;
+  if (!$("suggest").hidden && suggestions.length && suggestStrong) acceptSuggestion(suggestIndex);
+  else $("send-form").requestSubmit();
 });
 
 document.addEventListener("pointerdown", (e) => {
@@ -2599,7 +2651,7 @@ document.addEventListener("pointerdown", (e) => {
 // before the caret, and an <img> would hide the emote name from them.
 const composer = (() => {
   const box = $("message");
-  const MAX = 500;
+  const MAX = 500; // characters as people count them (code points), as in src/index.ts
   let composing = false;
   let pendingCaret = null; // where the caret goes when the box next gets focus
 
@@ -2614,15 +2666,47 @@ const composer = (() => {
   };
   const getText = () => plainOf(box).replace(/ /g, " ");
 
-  function caret() {
-    const sel = getSelection();
-    if (!sel.rangeCount || !box.contains(sel.anchorNode)) return pendingCaret ?? getText().length;
-    const r = sel.getRangeAt(0);
-    const pre = document.createRange();
-    pre.selectNodeContents(box);
-    pre.setEnd(r.endContainer, r.endOffset);
-    return plainOf(pre.cloneContents()).length;
+  /** The text, cut to what fits in a message, never through the middle of an emoji. */
+  function cut(text) {
+    let end = 0;
+    for (let n = 0; n < MAX && end < text.length; n++) end += text.codePointAt(end) > 0xffff ? 2 : 1;
+    if (end >= text.length) return text;
+    // One emoji can be several code points (skin tones, flags, families).
+    const whole = Intl.Segmenter && new Intl.Segmenter().segment(text.slice(0, end + 100)).containing(end);
+    return text.slice(0, (whole && whole.index) || end);
   }
+
+  function note(text) {
+    if ($("compose-note").textContent !== text) $("compose-note").textContent = text; // (announced only when it changes)
+    show("compose-note", !!text);
+  }
+  const CUT_NOTE = "Messages can have up to " + MAX + " characters, so the end was cut off.";
+
+  /** Whether the text fits in a message; says so under the box if not (unless quiet). */
+  function fits(text, quiet) {
+    if (cut(text) === text) return true;
+    if (!quiet) note("That doesn't fit: messages can have up to " + MAX + " characters.");
+    return false;
+  }
+
+  /** The selected part of the text ({ start, end }; the same number twice when it's just the caret). */
+  function selection() {
+    const sel = getSelection();
+    const r = sel.rangeCount ? sel.getRangeAt(0) : null;
+    // Without focus, a spot we remembered beats the page's selection, which rebuilding the box resets.
+    if (!r || !box.contains(r.commonAncestorContainer) || (pendingCaret != null && document.activeElement !== box)) {
+      const len = getText().length, at = Math.min(pendingCaret ?? len, len);
+      return { start: at, end: at };
+    }
+    const offset = (node, at) => {
+      const pre = document.createRange();
+      pre.selectNodeContents(box);
+      pre.setEnd(node, at);
+      return plainOf(pre.cloneContents()).length;
+    };
+    return { start: offset(r.startContainer, r.startOffset), end: offset(r.endContainer, r.endOffset) };
+  }
+  const caret = () => selection().end;
 
   function placeCaret(index) {
     const sel = getSelection();
@@ -2631,6 +2715,7 @@ const composer = (() => {
       const len = n.nodeType === 3 ? n.data.length : (n.dataset && n.dataset.name ? n.dataset.name.length : 0);
       if (index <= len) {
         if (n.nodeType === 3) r.setStart(n, index);
+        else if (index === 0) r.setStartBefore(n);
         else r.setStartAfter(n);
         r.collapse(true);
         sel.removeAllRanges();
@@ -2705,7 +2790,10 @@ const composer = (() => {
   function render(force) {
     let text = getText();
     let pos = caret();
-    if (text.length > MAX) { text = text.slice(0, MAX); pos = Math.min(pos, MAX); force = true; }
+    const whole = text;
+    text = cut(text);
+    note(text === whole ? "" : CUT_NOTE);
+    if (text !== whole) { pos = Math.min(pos, text.length); force = true; }
     const want = tokens(text);
     const have = [...box.childNodes];
     let i = 0;
@@ -2715,26 +2803,74 @@ const composer = (() => {
     for (const n of have.slice(i)) n.remove();
     box.append(...want.slice(i).map(([type, value, url]) => (type === "t" ? document.createTextNode(value) : emoteNode(value, url))));
     if (document.activeElement === box) placeCaret(pos);
+    else pendingCaret = pos;
   }
 
-  function setText(text, pos) {
-    box.replaceChildren(document.createTextNode(text.slice(0, MAX)));
+  /** (kind: "type" joins the change to the typing before it, for undo) */
+  function setText(text, pos, kind) {
+    const whole = text;
+    text = cut(text);
+    box.replaceChildren(document.createTextNode(text));
     render(true);
-    const at = Math.min(pos == null ? text.length : pos, MAX);
+    if (text !== whole) note(CUT_NOTE);
+    const at = Math.min(pos == null ? text.length : pos, text.length);
     // Don't grab focus (on phones that would pop the keyboard); remember the spot instead.
     if (document.activeElement === box) placeCaret(at);
     else pendingCaret = at;
+    record(kind);
   }
 
+  // Undo and redo. The browser's own history doesn't know about the changes made above, so keep one:
+  // each step is the text and caret before a change, with a word's worth of typing in one step.
+  let undos = [], redos = [], group = null;
+  let last = { text: "", at: 0 };
+  function record(kind) {
+    const now = { text: getText(), at: caret() };
+    if (now.text !== last.text) {
+      const goesOn = kind && kind === group && now.at - last.at === now.text.length - last.text.length;
+      if (!goesOn) undos = [...undos.slice(-99), last];
+      redos = [];
+      group = /\s/.test(now.text[now.at - 1] || "") ? null : kind;
+    }
+    last = now;
+  }
+  function undo(again) {
+    const step = (again ? redos : undos).pop();
+    if (!step) return;
+    (again ? undos : redos).push(last);
+    last = step;
+    group = null;
+    setText(step.text, step.at);
+    closeSuggest();
+  }
+  box.addEventListener("keydown", (e) => {
+    if (e.isComposing || e.altKey || !(e.ctrlKey || e.metaKey)) return;
+    const key = e.key.toLowerCase();
+    if (key !== "z" && key !== "y") return;
+    e.preventDefault(); // (so no historyUndo follows)
+    undo(key === "y" || e.shiftKey);
+  });
+  box.addEventListener("beforeinput", (e) => {
+    if (e.inputType !== "historyUndo" && e.inputType !== "historyRedo") return;
+    e.preventDefault();
+    if (!composing) undo(e.inputType === "historyRedo");
+  });
+
+  box.addEventListener("focus", () => { pendingCaret = null; }); // from here on the real caret counts
   box.addEventListener("compositionstart", () => { composing = true; });
-  box.addEventListener("compositionend", () => { composing = false; render(); });
-  box.addEventListener("input", (e) => { pendingCaret = null; if (!composing && !e.isComposing) render(); });
+  box.addEventListener("compositionend", () => { composing = false; render(); record(); });
+  box.addEventListener("input", (e) => {
+    pendingCaret = null;
+    if (composing || e.isComposing) return;
+    render();
+    record(e.inputType === "insertText" ? "type" : /^delete/.test(e.inputType || "") ? "delete" : null);
+  });
   // Plain text only, on one line.
   box.addEventListener("paste", (e) => {
     e.preventDefault();
-    const t = (e.clipboardData.getData("text/plain") || "").replace(/\s*\n\s*/g, " ");
-    const text = getText(), pos = caret();
-    setText(text.slice(0, pos) + t + text.slice(pos), pos + t.length);
+    const t = (e.clipboardData.getData("text/plain") || "").replace(/\s+/g, (gap) => (gap.includes("\n") ? " " : gap));
+    const text = getText(), { start, end } = selection();
+    setText(text.slice(0, start) + t + text.slice(end), start + t.length);
     updateSuggest();
   });
   box.addEventListener("drop", (e) => e.preventDefault());
@@ -2744,6 +2880,9 @@ const composer = (() => {
     getText,
     setText,
     caret,
+    selection,
+    fits,
+    forgetUndo: () => { undos = []; redos = []; group = null; },
     refresh: () => render(true),
     focus: () => {
       const at = pendingCaret ?? caret();
@@ -2896,7 +3035,7 @@ $("send-form").addEventListener("submit", async (e) => {
     setReply(null);
     closePicker();
     if (status && status.cycle && status.cycle.enabled) refreshStatus(); // show the new color now
-  } else {
+  } else if (active === tab) {
     $("send-error").textContent = r.error;
     show("send-error", true);
   }

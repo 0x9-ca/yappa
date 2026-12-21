@@ -15,7 +15,7 @@ const browser = await chromium.launch({
 });
 const ctx = await browser.newContext({ viewport: { width: 390, height: 760 }, isMobile: true, hasTouch: true, deviceScaleFactor: process.env.SHOTS ? 2 : 1 }); // 2x only for the README gallery
 // Shorten the app's own waits (color-bump grace, raid countdown, sync delay) so tests don't sit through them.
-await ctx.addInitScript(() => { window.__timing = { bump: 100, raidTick: 60, sync: 60, clipRetry: 150, sayMs: 300, watchdog: 250, find: 60, holdMs: 150, repeatMs: 200, repeatFastMs: 60 }; });
+await ctx.addInitScript(() => { window.__timing = { bump: 100, raidTick: 60, sync: 60, clipRetry: 150, sayMs: 300, watchdog: 250, find: 60, holdMs: 150, repeatMs: 200, repeatFastMs: 60, favHoldMs: 150 }; });
 // Lets the tests wait for "the page has stopped reacting" instead of sleeping a fixed time (see settle()).
 // Anything that can still change the page counts as activity: requests, socket traffic, DOM changes,
 // scrolling and resizing, and short timers that haven't fired yet.
@@ -1695,6 +1695,148 @@ check("picker inserts an image", await page.evaluate(() => !!document.querySelec
 await page.keyboard.press("Escape");
 await page.evaluate(() => composer.setText(""));
 
+// =============== composer: caret, selection, limit, undo, input methods, /timeout lengths ===============
+{
+  const text = () => page.evaluate(() => composer.getText());
+  const start = async (t) => { await page.evaluate((t) => { closePicker(); composer.setText(t); }, t); await page.click("#message"); await page.keyboard.press("Control+End"); };
+  const blur = () => page.evaluate(() => document.activeElement.blur());
+  const paste = (t) => page.evaluate((t) => {
+    const d = new DataTransfer(); d.setData("text/plain", t);
+    const at = performance.now();
+    document.getElementById("message").dispatchEvent(new ClipboardEvent("paste", { clipboardData: d, bubbles: true, cancelable: true }));
+    return performance.now() - at;
+  }, t);
+  const noteText = () => page.$eval("#compose-note", (n) => (n.hidden ? "" : n.textContent));
+
+  // Emotes picked while the box has no focus (on phones it's left alone so the keyboard stays down).
+  await start("");
+  await page.keyboard.type("hello");
+  await blur();
+  await page.evaluate(() => { insertEmote("Kappa"); insertEmote("yappaHype"); insertEmote("catJAM"); });
+  check("several emotes picked without focus go in one after the other", (await text()) === "hello Kappa yappaHype catJAM ", await text());
+  await start("");
+  await page.keyboard.type("hello");
+  await blur();
+  await page.evaluate(() => { composer.refresh(); insertEmote("Kappa"); });
+  check("also after the box was redrawn without focus (a tab switch)", (await text()) === "hello Kappa ", await text());
+
+  // Selected text is replaced.
+  await start("old text");
+  await page.keyboard.press("Control+a");
+  await paste("NEW");
+  check("pasting replaces the selected text", (await text()) === "NEW", await text());
+  await start("one two");
+  await page.keyboard.press("Control+Shift+ArrowLeft");
+  await page.evaluate(() => insertEmote("Kappa"));
+  check("so does inserting an emote", (await text()) === "one Kappa ", await text());
+
+  // Pasted whitespace.
+  await start("");
+  const ms = await paste(" ".repeat(200000) + "end");
+  check("pasting a huge run of spaces doesn't hang", ms < 1000, ms + " ms");
+  await start("");
+  await paste("a \n\n b");
+  await paste("word ");
+  check("pasted lines are joined by one space, and a trailing space stays", (await text()) === "a bword ", JSON.stringify(await text()));
+
+  // Caret next to emotes.
+  await start("");
+  await page.keyboard.type("xKappa ");
+  await page.keyboard.press("Control+Home");
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("Backspace");
+  check("deleting back to a leading emote leaves the caret before it", (await page.evaluate(() => composer.caret())) === 0, String(await page.evaluate(() => composer.caret())));
+  await page.keyboard.type("yo ");
+  check("so typing goes on in front of it", (await text()) === "yo Kappa ", await text());
+  await start(" hello");
+  await page.keyboard.press("Control+Home");
+  await page.keyboard.type("catJAM");
+  check("finishing an emote in front of a space doesn't add another", (await text()) === "catJAM hello", JSON.stringify(await text()));
+  await page.keyboard.type(" so");
+  check("and the caret is past that space, a habitual one being swallowed", (await text()) === "catJAM sohello", JSON.stringify(await text()));
+
+  // The length limit counts characters (code points), and says when it cuts.
+  await start("a".repeat(500));
+  check("a message of exactly 500 characters gets no note", (await noteText()) === "" && (await text()).length === 500);
+  await page.keyboard.type("b");
+  check("typing past the limit is cut, with a note", (await text()) === "a".repeat(500) && /500 characters/.test(await noteText()), await noteText());
+  await page.keyboard.press("Backspace");
+  check("the note goes away once there's room", (await noteText()) === "");
+  await page.evaluate(() => insertEmote("Kappa"));
+  check("an emote that doesn't fit says so and changes nothing", (await text()) === "a".repeat(499) && /doesn't fit/.test(await noteText()), await noteText());
+  await page.evaluate(() => composer.setText("\u{1F600}".repeat(501)));
+  check("an emoji counts as one character, and none is split", (await text()) === "\u{1F600}".repeat(500), String((await text()).length));
+  const thumb = "\u{1F44D}\u{1F3FD}"; // (thumbs up + skin tone)
+  await page.evaluate((t) => composer.setText("a".repeat(499) + t), thumb);
+  check("an emoji made of several characters is dropped whole at the limit", (await text()) === "a".repeat(499), JSON.stringify((await text()).slice(-4)));
+
+  // Undo and redo.
+  await page.evaluate(() => { composer.setText(""); composer.forgetUndo(); });
+  await start("");
+  await page.keyboard.type("one Kappa two");
+  await page.keyboard.press("Control+z");
+  const u1 = await text();
+  await page.keyboard.press("Control+z");
+  const u2 = await text();
+  await page.keyboard.press("Control+z");
+  const u3 = await text();
+  await page.keyboard.press("Control+z");
+  check("Ctrl+Z undoes word by word, emotes included", JSON.stringify([u1, u2, u3]) === '["one Kappa ","one ",""]' && (await text()) === "", JSON.stringify([u1, u2, u3]));
+  await page.keyboard.press("Control+y");
+  await page.keyboard.press("Control+Shift+z");
+  check("Ctrl+Y and Ctrl+Shift+Z redo", (await text()) === "one Kappa ", await text());
+  await paste("PASTED");
+  await page.keyboard.press("Control+z");
+  check("a paste can be undone", (await text()) === "one Kappa ", await text());
+  await page.evaluate(() => document.getElementById("message").dispatchEvent(new InputEvent("beforeinput", { inputType: "historyUndo", bubbles: true, cancelable: true })));
+  check("so can it from the browser's or phone's own undo", (await text()) === "one ", await text());
+  await page.keyboard.press("Enter");
+  await settle(200);
+  await page.keyboard.press("Control+z");
+  check("undo doesn't bring back a message that was sent", log.sent.at(-1) === "one" && (await text()) === "", await text());
+
+  // A fully typed name wins over a longer one.
+  await page.evaluate(() => { active.chatters.set("bob", "bob"); active.chatters.set("bobby", "bobby"); });
+  await start("");
+  await page.keyboard.type("hey @bob");
+  check("the exact name is suggested first", /^@bobchatter, @bobby/.test((await state()).suggest || ""), (await state()).suggest);
+  await page.keyboard.press("Enter");
+  check("Enter on a fully typed @name keeps that name", (await text()) === "hey @bob ", await text());
+
+  // Input methods (synthetic events; a real one can't be driven here).
+  const key = (init) => page.evaluate((init) => document.getElementById("message").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...init })), init);
+  const breakLine = (init) => page.evaluate((init) => document.getElementById("message").dispatchEvent(new InputEvent("beforeinput", { inputType: "insertParagraph", bubbles: true, cancelable: true, ...init })), init);
+  await start("");
+  await page.keyboard.type("@bo");
+  await key({ isComposing: true });
+  check("Enter that belongs to an input method doesn't accept a suggestion", (await text()) === "@bo", await text());
+  await start("nihongo");
+  const sent0 = log.sent.length;
+  await key({ keyCode: 229 });
+  const allowed = await breakLine({ isComposing: true });
+  await settle(150);
+  check("nor sends, nor breaks the line", log.sent.length === sent0 && (await text()) === "nihongo" && allowed === false);
+  await breakLine({});
+  await settle(150);
+  check("a phone's Send key that arrives only as a line break still sends", log.sent.length === sent0 + 1 && log.sent.at(-1) === "nihongo", JSON.stringify(log.sent.slice(sent0)));
+  await page.evaluate(() => { active.chatters.delete("bob"); active.chatters.delete("bobby"); });
+
+  // /timeout lengths.
+  const cmd = async (c) => {
+    const n = log.mods.length;
+    await page.evaluate((c) => runCommand(active, c), c);
+    await settle(100);
+    return log.mods.slice(n).map((m) => m.duration + "|" + m.reason).join();
+  };
+  const good = [];
+  for (const c of ["/timeout bob 1h30m spam", "/timeout bob 90min", "/timeout bob 2Days x", "/timeout bob 600", "/timeout bob", "/timeout bob being rude", "/timeout bob 2w"]) good.push(await cmd(c));
+  check("/timeout understands mixed and written-out lengths", JSON.stringify(good) === '["5400|spam","5400|","172800|x","600|","600|","600|being rude","1209600|"]', JSON.stringify(good));
+  const refused = [];
+  for (const c of ["/timeout bob 0", "/timeout bob 15d", "/timeout bob 10x spam", "/timeout bob 1h30", "/timeout bob 3rd warning"]) refused.push(await cmd(c));
+  check("a length it can't use is refused with an explanation, and nobody is timed out", refused.every((x) => x === "") && /Nobody was timed out: “3rd”/.test(await page.evaluate(() => [...active.list.querySelectorAll(".sys.err")].at(-1).textContent)), JSON.stringify(refused));
+  await page.evaluate(() => { composer.setText(""); composer.forgetUndo(); });
+}
+
 // =============== links + clip cards ===============
 await page.click(".tab:first-child .tab-name");
 cur().send(chat("999", "lnk1", "Linker", "801", "see https://example.com/page?x=1). and twitch.tv/foo, but hi.there ok.so stays text"));
@@ -2835,6 +2977,32 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await shot("favorite-emotes");
   await page.click(`#picker-list .grid button[data-name="${emoteName}"]`, { button: "right" });
   check("doing it again removes it", (await page.evaluate(() => settings.favEmotes.length)) === 0);
+  {
+    // A long touch, without counting on "contextmenu" (iOS has none).
+    const cdp = await ctx.newCDPSession(page);
+    const hold = async (ms, dy = 0) => {
+      const p = await page.$eval("#picker-list .grid button", (b) => { b.scrollIntoView({ block: "center" }); const r = b.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [p] });
+      if (dy) await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: p.x, y: p.y + dy }] });
+      await sleep(ms);
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await settle(100);
+    };
+    await page.evaluate(() => { composer.setText(""); window.__noMenu = (e) => e.stopImmediatePropagation(); window.addEventListener("contextmenu", window.__noMenu, true); });
+    const favs = () => page.evaluate(() => settings.favEmotes.length + "|" + composer.getText());
+    await hold(300);
+    const held = await favs();
+    check("holding an emote with a finger favorites it, without inserting it", held === "1|", held);
+    await sleep(450);
+    await hold(300, 40);
+    check("dragging to scroll doesn't", (await favs()) === "1|", await favs());
+    await page.evaluate(() => { window.removeEventListener("contextmenu", window.__noMenu, true); settings.favEmotes = []; saveSettings(); renderPicker(); });
+    // Android sends "contextmenu" for the same press: it must not undo the change.
+    await hold(900);
+    check("where the phone reports the long press as well, it counts once", (await favs()) === "1|", await favs());
+    await page.evaluate(() => { settings.favEmotes = []; saveSettings(); renderPicker(); });
+    await cdp.detach();
+  }
   await page.keyboard.press("Escape");
   await page.evaluate(() => closePicker());
 

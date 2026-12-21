@@ -45,7 +45,7 @@ WebSocket and Helix API, and it runs as a web app you can install on your phone 
 - Emotes from Twitch, 7TV, BTTV and FFZ, plus cheermotes and GIFs from Tier 2+ subscribers (Settings → Show
   GIFs turns them into links). The composer shows finished emote names as images.
 - Emote picker (grouped by where each emote comes from, including one section per channel you're subscribed
-  to, with favorites and recents) and autocomplete for `:name`, Tab and `@user`.
+  to, with recents, and favorites you add with a long-press or right-click) and autocomplete for `:name`, Tab and `@user`.
 - Tap the live chip (or "Offline") in the info bar for the channel's info: title, category, tags, language,
   content labels, about text, and while live the uptime and a viewer graph. `/user <name>` opens anyone's user card.
 - Tap an emote for its name and source; tap a name for their user card (badges with a plain-language
@@ -62,8 +62,8 @@ WebSocket and Helix API, and it runs as a web app you can install on your phone 
 
 ### Moderation
 
-- In channels you moderate: delete, timeout and ban from the message menu, plus `/ban`, `/unban`, `/timeout`,
-  `/untimeout` and `/clear`.
+- In channels you moderate: delete, timeout and ban from the message menu, plus `/ban`, `/unban`, `/timeout`
+  (`/timeout name 1h30m reason`), `/untimeout` and `/clear`.
 - The **Mod tools** sheet (shield icon): chat modes (slow, followers-only, subscribers-only, emote-only,
   unique), announcements, shoutouts, blocked terms, the banned and timed-out users list (searchable, with Unban),
   Shield Mode, unban requests and the chatters list.

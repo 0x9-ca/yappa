@@ -3027,6 +3027,8 @@ $("send").addEventListener("click", (e) => {
   if (did === "stop" || did === "hold") e.preventDefault(); // that press has done its work: don't send as well
   else if (repeater) { e.preventDefault(); stopRepeat(); }  // the keyboard and screen readers only click
 });
+// A held Enter clicks again and again: after the click that stops a repeat, the next would send the draft.
+$("send").addEventListener("keydown", (e) => { if (e.key === "Enter" && e.repeat) e.preventDefault(); });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && repeater && !e.defaultPrevented) stopRepeat(); });
 $("send").addEventListener("contextmenu", (e) => e.preventDefault()); // a long press must not open the phone's menu
 document.addEventListener("visibilitychange", () => { if (document.hidden) stopRepeat("the page was hidden."); });

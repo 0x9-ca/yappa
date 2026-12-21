@@ -2277,6 +2277,14 @@ followingMode = "ok";
     await page.waitForTimeout(500);
     check(key + " stops a repeat and sends nothing", ended && sentOf(t) === n && sentOf("unfinished") === 0, JSON.stringify([ended, n, sentOf(t), sentOf("unfinished")]));
   }
+  await startOver("held key");
+  await page.evaluate(() => composer.setText("held draft"));
+  await sleep(450);
+  await page.focus("#send");
+  for (let i = 0; i < 4; i++) await page.keyboard.down("Enter"); // (after the first, these are the key's auto-repeat)
+  await page.keyboard.up("Enter");
+  await settle(200);
+  check("holding Enter on Stop doesn't send the draft", sentOf("held draft") === 0 && (await page.textContent("#send")) === "Chat" && (await page.evaluate(() => composer.getText())) === "held draft");
   await startOver("slow stop");
   await page.evaluate(() => composer.setText("my draft"));
   await press(900);

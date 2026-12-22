@@ -6168,7 +6168,8 @@ check("history marks messages deleted before they were loaded", await page.evalu
       check("(the page wasn't told)", await p.evaluate(() => window.oldPage === true && loadedFor === null));
       await p.evaluate(() => { window.dispatchEvent(new Event("focus")); });
     }
-    const reloaded = await p.waitForFunction(() => !window.oldPage && restored, null, { timeout: 4000 }).then(() => true, () => false);
+    // (typeof: the check also runs while the page is reloading, before app.js is there)
+    const reloaded = await p.waitForFunction(() => !window.oldPage && typeof restored !== "undefined" && restored, null, { timeout: 4000 }).then(() => true, () => false);
     await sleep(300);
     s = await read(p);
     check("a page left at \"Sign in again\" starts over when someone else signs in from another tab" + how, reloaded && s.notes[7] && !s.notes[9] && s.history !== true && JSON.stringify(s.open) === '["alphachan"]', JSON.stringify([reloaded, s]));

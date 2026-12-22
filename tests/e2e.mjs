@@ -2480,6 +2480,30 @@ await page.keyboard.press("Escape");
     await page.waitForTimeout(500);
     check(key + " stops a repeat and sends nothing", ended && sentOf(t) === n && sentOf("unfinished") === 0, JSON.stringify([ended, n, sentOf(t), sentOf("unfinished")]));
   }
+  // Escape that closes something leaves the repeat alone.
+  await startOver("still going");
+  await page.evaluate(() => { document.activeElement.blur(); repeater.n = -100; }); // (far from its cap meanwhile)
+  const closed = {};
+  for (const [what, open, isOpen] of [
+    ["Settings", () => openSettings(), () => !$("sheet").hidden],
+    ["Clips", () => openBrowse(), () => !$("browse-modal").hidden],
+    ["the account menu", () => $("profile-btn").click(), () => !$("account-menu").hidden],
+    ["the emote picker", () => $("emote-btn").click(), () => !$("picker").hidden],
+    ["quick messages", () => $("snip-btn").click(), () => !$("snippets").hidden],
+    ["the quick switcher", () => document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true, cancelable: true })), () => !!document.querySelector(".switcher")],
+    ["a reply", () => setReply({ id: "x", user: "someone", text: "hi" }), () => !!replyTo],
+    ["focus mode", () => document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "f", code: "KeyF", altKey: true, bubbles: true, cancelable: true })), () => document.querySelector(".app").classList.contains("focus")],
+  ]) {
+    await page.evaluate(open);
+    const was = await page.evaluate(isOpen);
+    await page.keyboard.press("Escape");
+    closed[what] = [was, await page.evaluate(isOpen), await page.evaluate(() => !!repeater)].join();
+  }
+  check("Escape that closes something else doesn't stop a repeat", Object.values(closed).every((x) => x === "true,false,true"), JSON.stringify(closed));
+  await page.keyboard.press("Escape");
+  check("...the next one does", await page.evaluate(() => repeater === null && $("send").textContent === "Chat"));
+  await page.evaluate(() => composer.setText(""));
+  await settle(200);
   await startOver("held key");
   await page.evaluate(() => composer.setText("held draft"));
   await sleep(450);
@@ -5678,6 +5702,7 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await settle(300);
   let clipNames = await axControls();
   check("every control in the Clips window has a name, also the filter", clipNames.every(([, n]) => n) && clipNames.some(([role, n]) => role === "combobox" && n === "Most viewed from"), JSON.stringify(clipNames.filter(([role, n]) => !n || role === "combobox")));
+  check("a list's name never comes from the browser window's own name", await page.evaluate(() => { const was = window.name; window.name = "popup"; const n = dropdown([["a", "A"]], "a", () => {}); window.name = was; return !n.hasAttribute("aria-label"); }));
   check("how many were found is said inside the window", await happens(() => /listed/.test(document.querySelector("#browse-modal .said").textContent)));
   await page.click('#browse-body button[data-mode]:nth-child(2)');
   await settle(300);
@@ -6084,13 +6109,14 @@ check("history marks messages deleted before they were loaded", await page.evalu
   const user = (id, extra = {}) => ({ login: "user" + id, userId: id, displayName: "User" + id, avatar: null, missingScopes: [], missingOptionalScopes: [], ...extra });
   const answer = (u, id, extra) => ({ ...(u.searchParams.has("sync") ? { sync: syncStore && { ...syncStore, now: Date.now() } } : {}), twitch: id ? user(id, extra) : null, cycle });
   /** Opens the app in a browser holding `stored` (null: as the last page left it). */
-  const start = async (stored, { wait = true, hash = "", arrived = "", timing = {} } = {}) => {
+  const start = async (stored, { wait = true, hash = "", arrived = "", timing = {}, deaf = false } = {}) => { // (deaf: hears nothing about other tabs' changes)
     const p = await ctx.newPage();
     p.on("pageerror", (e) => errors.push("fresh page: " + e.message));
     p.on("dialog", (d) => d.accept());
     await p.routeWebSocket(/irc-ws\.chat\.twitch\.tv/, () => {});
     await p.routeWebSocket(/eventsub\.wss\.twitch\.tv/, (ws) => { p.sock = ws; ws.send(msg("session_welcome", { session: { id: "fresh", keepalive_timeout_seconds: 30 } })); });
     await p.addInitScript((t) => { Object.assign(window.__timing, t); }, timing);
+    if (deaf) await p.addInitScript(() => { window.addEventListener("storage", (e) => e.stopImmediatePropagation()); });
     await p.goto("https://yappa.test/app.css");
     if (stored) await p.evaluate((o) => { localStorage.clear(); for (const [k, v] of Object.entries(o)) localStorage.setItem(k, typeof v === "string" ? v : JSON.stringify(v)); }, stored);
     if (arrived) await p.evaluate((c) => sessionStorage.setItem("arrivedChannel", c), arrived);
@@ -6125,6 +6151,31 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await sleep(200);
   check("someone else signing in from another browser tab reloads the page instead of mixing the two", (await p.evaluate(() => window.__reloads)) === 1 && posts() === n && (await p.evaluate(() => me.userId)) === "222");
   await p.close();
+
+  // A page that never got a status answer still holds what it read when it loaded, while someone signs in from another tab.
+  for (const told of [true, false]) { // (false: the browser never told the page, for example because it was suspended)
+    const how = told ? "" : ", also when it only finds out on its next status answer";
+    statusMock = () => ({ httpStatus: 401, ok: false, error: "Sign in again.", signedOut: true });
+    const own = { notes: { 7: { login: "x", label: "Bs own", color: "", note: "" } } };
+    syncStore = { at: ago(60 * MIN), settings: own, tabs: ["alphachan"], pinned: null };
+    p = await start({ ...dataOfA, syncChangedAt: String(ago(MIN)) }, { wait: false, deaf: !told });
+    await p.waitForFunction(() => !document.getElementById("expired").hidden);
+    await p.evaluate(() => { window.oldPage = true; });
+    n = posts();
+    statusMock = (u) => answer(u, "222");
+    const other = await start(null);
+    if (!told) {
+      check("(the page wasn't told)", await p.evaluate(() => window.oldPage === true && loadedFor === null));
+      await p.evaluate(() => { window.dispatchEvent(new Event("focus")); });
+    }
+    const reloaded = await p.waitForFunction(() => !window.oldPage && restored, null, { timeout: 4000 }).then(() => true, () => false);
+    await sleep(300);
+    s = await read(p);
+    check("a page left at \"Sign in again\" starts over when someone else signs in from another tab" + how, reloaded && s.notes[7] && !s.notes[9] && s.history !== true && JSON.stringify(s.open) === '["alphachan"]', JSON.stringify([reloaded, s]));
+    check("...and sends none of the last person's data to them", !JSON.stringify((log.sync || []).slice(n)).includes("private to A") && JSON.stringify(syncStore.settings.notes) === JSON.stringify(own.notes), JSON.stringify(syncStore));
+    await p.close();
+    await other.close();
+  }
 
   // A channel link opened while signed out (theme.js put it aside) by someone other than the last person here.
   statusMock = (u) => answer(u, "222");
@@ -6343,6 +6394,28 @@ check("history marks messages deleted before they were loaded", await page.evalu
     return [settings.rules.map((r) => r.phrase).join(), settings.mute.words.join(), settings.channels.yappa.muteWords.join()];
   }).catch((e) => [e.message]);
   check("Remove takes out the entry it's next to, even after a sync changed the list", JSON.stringify(removed) === '["new,b","new,b","new,b"]', JSON.stringify(removed));
+
+  const presets = await p.evaluate(() => {
+    const named = (n) => [...document.querySelectorAll("#sheet .mod-presets button")].find((b) => b.getAttribute("aria-label") === n);
+    const type = (start, v) => { document.querySelector(`#sheet .mod-presets input[placeholder^="${start}"]`).value = v; };
+    /** Draws Settings, lets "another device" add a length and a reason, then presses one button. */
+    const after = (press) => {
+      settings.modPresets = { timeouts: [60, 600], messageTimeout: 600, reasons: ["spam", "rude"] };
+      openSettings("account");
+      settings.modPresets = { timeouts: [60, 600, 7200], messageTimeout: 7200, reasons: ["spam", "rude", "fromPhone"] };
+      press();
+      closeSheet();
+      const m = settings.modPresets;
+      return [m.timeouts.join(), m.messageTimeout, m.reasons.join()].join(" ");
+    };
+    return [
+      after(() => named("Remove reason “spam”").click()),
+      after(() => named("Remove 1m").click()),
+      after(() => { type("Add a reason", "new"); named("Add reason").click(); }),
+      after(() => { type("Add a length", "30s"); named("Add timeout length").click(); }),
+    ];
+  }).catch((e) => [e.message]);
+  check("...the same for the moderator presets, also when adding", JSON.stringify(presets) === JSON.stringify(["60,600,7200 7200 rude,fromPhone", "600,7200 7200 spam,rude,fromPhone", "60,600,7200 7200 spam,rude,fromPhone,new", "30,60,600,7200 7200 spam,rude,fromPhone"]), JSON.stringify(presets));
 
   // ---- limits ----
   const limits = await p.evaluate(() => {

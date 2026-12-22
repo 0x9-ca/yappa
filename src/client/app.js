@@ -142,6 +142,8 @@ function checkedImport(data) {
   } catch {}
 })();
 
+// Whose data what's read from here on is: see claimData. (Read first, so data that is newer than it can only cause a needless reload.)
+const ownerAtLoad = safeGet("dataOwner");
 let settings = loadSettings();
 function loadSettings() {
   try { return cleanSettings(JSON.parse(safeGet("settings") || "{}")); } catch { return cleanSettings({}); }
@@ -356,6 +358,9 @@ let loadedFor = null; // the account whose data this page is showing
  * its data is used: someone else's settings, notes and tabs must neither show up nor be synced into
  * this account. False means the page is reloading. Browsers from before this was recorded hold the
  * current account's data.
+ *
+ * What this page holds in memory was read when it loaded. If another tab has changed the owner since,
+ * that may be someone else's even though the stored data is this account's: read it all again.
  */
 function claimData(userId) {
   if (loadedFor) {
@@ -364,6 +369,7 @@ function claimData(userId) {
     return false;
   }
   const owner = safeGet("dataOwner");
+  if (owner !== ownerAtLoad) { accountSwitched(); return false; }
   if (owner && owner !== userId) switchData(owner, userId);
   loadedFor = userId;
   safeSet("dataOwner", userId);
@@ -407,7 +413,7 @@ function accountSwitched() {
   history.replaceState(null, "", "/");
   nav.reload();
 }
-window.addEventListener("storage", (e) => { if (e.key === "dataOwner" && loadedFor && e.newValue && e.newValue !== loadedFor) accountSwitched(); });
+window.addEventListener("storage", (e) => { if (e.key === "dataOwner" && e.newValue && e.newValue !== (loadedFor || ownerAtLoad)) accountSwitched(); });
 
 // ---------- startup timings (shown at the bottom of Settings, to see where opening the app spends its time) ----------
 
@@ -3313,6 +3319,7 @@ $("emote-search").addEventListener("input", () => {
   pickerTimer = setTimeout(() => { renderPicker(); if ($("picker-list").querySelector(".empty")) announce($("picker-list").textContent); }, 120);
 });
 $("picker").addEventListener("keydown", (e) => { if (e.key === "Escape") { closePicker(); (coarse ? $("emote-btn") : composer).focus(); } }); // (on a phone the message box would open the keyboard)
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("picker").hidden) closePicker(); }); // with the focus elsewhere, such as on its button
 $("emote-search").addEventListener("keydown", (e) => {
   if (e.key === "Enter") {
     e.preventDefault();
@@ -4064,7 +4071,16 @@ $("send").addEventListener("click", (e) => {
 });
 // A held Enter clicks again and again: after the click that stops a repeat, the next would send the draft.
 $("send").addEventListener("keydown", (e) => { if (e.key === "Enter" && e.repeat) e.preventDefault(); });
-document.addEventListener("keydown", (e) => { if (e.key === "Escape" && repeater && !e.defaultPrevented) stopRepeat(); });
+// Escape closes what's open first, and only stops a repeat or leaves focus mode when nothing was. Whatever is open
+// closes itself before those listeners run, so this one looks beforehand.
+let escapeTaken = false;
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") escapeTaken = !!emoteTip || e.target === $("search") || (!!replyTo && $("message").contains(e.target)) || !!window.toolsEscapeCloses?.() ||
+    ["sheet", "account-menu", "browse-modal", "embed-modal", "quality-menu", "picker", "snippets", "follow-list"].some((id) => !$(id).hidden);
+}, true);
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && repeater && !e.defaultPrevented && !escapeTaken && !document.querySelector(".app").classList.contains("focus")) stopRepeat();
+});
 $("send").addEventListener("contextmenu", (e) => e.preventDefault()); // a long press must not open the phone's menu
 document.addEventListener("visibilitychange", () => { if (document.hidden) stopRepeat("the page was hidden."); });
 
@@ -5141,7 +5157,6 @@ function labelled(text, control, id) {
 
 function dropdown(options, value, onChange) {
   const sel = document.createElement("select");
-  if (name) sel.setAttribute("aria-label", name);
   for (const [v, label] of options) {
     const o = document.createElement("option");
     o.value = v;
@@ -6207,7 +6222,7 @@ function openSettings(wantGroup) {
   const savePresets = (next) => { settings.modPresets = { ...modPresets(), ...next }; saveSettings(); renderPresets(); };
   const renderPresets = () => {
     presetsBox.replaceChildren();
-    const p = modPresets();
+    const p = modPresets(); // (only for drawing: a sync may change the lists before a button is pressed)
     const chips = el("div", "preset-chips");
     for (const secs of p.timeouts) {
       const chip = el("span", "chip removable", fmtTimeoutLength(secs));
@@ -6215,9 +6230,9 @@ function openSettings(wantGroup) {
       x.type = "button";
       x.setAttribute("aria-label", "Remove " + fmtTimeoutLength(secs));
       x.addEventListener("click", () => {
-        if (p.timeouts.length <= 1) return;
-        const timeouts = p.timeouts.filter((n) => n !== secs);
-        savePresets({ timeouts, messageTimeout: timeouts.includes(p.messageTimeout) ? p.messageTimeout : timeouts[Math.min(1, timeouts.length - 1)] });
+        const now = modPresets(), timeouts = now.timeouts.filter((n) => n !== secs);
+        if (!timeouts.length) return;
+        savePresets({ timeouts, messageTimeout: timeouts.includes(now.messageTimeout) ? now.messageTimeout : timeouts[Math.min(1, timeouts.length - 1)] });
       });
       chip.appendChild(x);
       chips.appendChild(chip);
@@ -6231,17 +6246,18 @@ function openSettings(wantGroup) {
     const addLen = btn("Add", () => {
       const secs = parseDuration(lenIn.value.trim());
       if (!secs || secs < 1 || secs > MAX_TIMEOUT) { announce(lenErr.textContent = "Use a length between 1 second and 2 weeks, like 30s, 5m, 2h, 1d or 2w."); return; }
-      if (p.timeouts.length >= 8) { announce(lenErr.textContent = "Eight is the most."); return; }
-      if (!p.timeouts.includes(secs)) savePresets({ timeouts: [...p.timeouts, secs].sort((a, b) => a - b) });
+      const { timeouts } = modPresets();
+      if (timeouts.length >= 8) { announce(lenErr.textContent = "Eight is the most."); return; }
+      if (!timeouts.includes(secs)) savePresets({ timeouts: [...timeouts, secs].sort((a, b) => a - b) });
       else announce(lenErr.textContent = fmtTimeoutLength(secs) + " is already there.");
     }, "small", "Add timeout length");
     lenIn.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); addLen.click(); } });
     const lenForm = el("div", "rule-form");
     lenForm.append(lenIn, addLen);
     const reasons = el("div", "rules");
-    for (const [i, r] of p.reasons.entries()) {
+    for (const r of p.reasons) {
       const line = el("div", "row");
-      line.append(el("div", "row-text", r), btn("Remove", () => savePresets({ reasons: p.reasons.filter((_, j) => j !== i) }), "ghost small", "Remove reason “" + r + "”"));
+      line.append(el("div", "row-text", r), btn("Remove", () => savePresets({ reasons: modPresets().reasons.filter((x) => x !== r) }), "ghost small", "Remove reason “" + r + "”"));
       reasons.appendChild(line);
     }
     const reasonIn = document.createElement("input");
@@ -6250,8 +6266,8 @@ function openSettings(wantGroup) {
     reasonIn.placeholder = "Add a reason, e.g. Spam";
     reasonIn.setAttribute("aria-label", "Reason to add");
     const addReason = btn("Add", () => {
-      const r = reasonIn.value.trim();
-      if (r && p.reasons.length < 12 && !p.reasons.includes(r)) savePresets({ reasons: [...p.reasons, r] });
+      const r = reasonIn.value.trim(), { reasons } = modPresets();
+      if (r && reasons.length < 12 && !reasons.includes(r)) savePresets({ reasons: [...reasons, r] });
     }, "small", "Add reason");
     reasonIn.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); addReason.click(); } });
     presetsBox.append(

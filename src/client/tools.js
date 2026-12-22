@@ -2235,11 +2235,7 @@ function setFocus(on) {
   if (active) { scrollToBottom(active); }
 }
 $("focus-exit").addEventListener("click", () => { setFocus(false); $("profile-btn").focus(); });
-// Escape closes what's open first. Whatever that is closes itself before the second listener runs, so the first one looks beforehand.
-let escapeTaken = false;
-document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") escapeTaken = !!(switcher || tabMenu || emoteTip) || e.target === $("search") || ["sheet", "account-menu", "browse-modal", "embed-modal", "quality-menu"].some((id) => !$(id).hidden);
-}, true);
+window.toolsEscapeCloses = () => !!(switcher || tabMenu);
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && !escapeTaken && document.querySelector(".app").classList.contains("focus")) setFocus(false);
 });

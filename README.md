@@ -115,14 +115,15 @@ WebSocket and Helix API, and it runs as a web app you can install on your phone 
   announcing every message), windows and menus that take focus, keep it inside and give it back, and names whose
   colors are lightened or darkened just enough to read. The chat works from the keyboard: Tab into it, the arrow
   keys go from message to message and Enter opens a message's buttons (reply, user card, emotes, moderation).
-  Animated emotes can be shown as still pictures. Tests measure the text contrast in all three themes and check
-  that every control has a name.
+  Menus work with the arrow keys and results are said aloud. Animated emotes can be shown as still pictures.
+  Tests measure the text contrast in all three themes and check that every control has a name.
 - Light, dark and high-contrast themes, compact or shaded rows, hidden times or badges, monospace or serif font. Settings is a short list of collapsible sections with a search box.
 - **Focus mode** (Alt+F, the account menu or the quick switcher) hides everything but the tabs and the chat for
   reading; a button (or Esc) brings it back.
 - A **quick switcher** (Ctrl/Cmd+K, or the account menu): type to jump to a tab, a followed channel, any channel
   name, a settings section or an action.
-- Tab menu (move, live-first, pin, close others), desktop shortcuts (`?` lists them), save a chat as text or
+- Tab menu (move, live-first, pin, close others; right-click, long-press, Shift+F10 or the account menu), desktop
+  shortcuts (`?` lists them; the single-key ones can be switched off), save a chat as text or
   JSON, and a settings backup you can restore from a file.
 - Optional **chat color cycling**: a new random hex color every time you send a message (needs Twitch Turbo or
   Prime; the color is account-wide, so it changes in every channel).

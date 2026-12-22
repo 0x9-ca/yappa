@@ -15,7 +15,7 @@ const browser = await chromium.launch({
 });
 const ctx = await browser.newContext({ viewport: { width: 390, height: 760 }, isMobile: true, hasTouch: true, deviceScaleFactor: process.env.SHOTS ? 2 : 1 }); // 2x only for the README gallery
 // Shorten the app's own waits (color-bump grace, raid countdown, sync delay) so tests don't sit through them.
-await ctx.addInitScript(() => { window.__timing = { bump: 100, raidTick: 60, sync: 60, clipRetry: 150, sayMs: 300, watchdog: 250, find: 60, holdMs: 150, repeatMs: 200, repeatFastMs: 60, favHoldMs: 150, withheld: 60, quiet: 100 }; });
+await ctx.addInitScript(() => { window.__timing = { bump: 100, raidTick: 60, sync: 60, clipRetry: 150, sayMs: 300, watchdog: 250, find: 60, holdMs: 150, repeatMs: 200, repeatFastMs: 60, favHoldMs: 150, tabHoldMs: 150, withheld: 60, quiet: 100 }; });
 // Lets the tests wait for "the page has stopped reacting" instead of sleeping a fixed time (see settle()).
 // Anything that can still change the page counts as activity: requests, socket traffic, DOM changes,
 // scrolling and resizing, and short timers that haven't fired yet.
@@ -2517,6 +2517,7 @@ await page.keyboard.press("Escape");
   cur().send(chat("999", "own-vip", "TestUser", "111", "hello", { badges: [{ set_id: "vip", id: "1" }] }));
   await page.waitForSelector('li[data-id="own-vip"]', { state: "attached" });
   check("your own VIP badge marks you exempt from the duplicate rule here", await page.evaluate(() => active.exemptDup === true));
+  await page.waitForFunction(() => document.getElementById("slow-note").hidden); // (its going moves the button, which the press must not miss)
   await page.evaluate(() => composer.setText("fast one"));
   await press(300);
   await page.waitForTimeout(450);
@@ -3474,7 +3475,7 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await page.click("#profile-btn");
   const menu = await page.evaluate(() => ({ expanded: document.getElementById("profile-btn").getAttribute("aria-expanded"), name: document.querySelector("#account-menu .dn").textContent, login: document.querySelector("#account-menu .ln").textContent, items: [...document.querySelectorAll("#account-menu button")].map((b) => b.textContent), h: Math.round(document.querySelector("#account-menu button").getBoundingClientRect().height), pic: !!document.querySelector("#account-menu .who img") }));
   check("the menu shows who you are (picture, name, @username) and Settings / Your clips / Log out",
-    menu.expanded === "true" && menu.name === "TestUser" && menu.login === "@testuser" && JSON.stringify(menu.items.map((x) => x.replace(/ \(\d+\)$/, ""))) === '["Settings","Your clips","Settings for #Yappa","Whispers","Bookmarks","Mentions","All chats in one feed","Focus mode","Quick switcher","Discover streams","Save this chat (text)","Save this chat (JSON)","Log out"]' && menu.pic && menu.h >= 44, JSON.stringify(menu));
+    menu.expanded === "true" && menu.name === "TestUser" && menu.login === "@testuser" && JSON.stringify(menu.items.map((x) => x.replace(/ \(\d+\)$/, ""))) === '["Settings","Your clips","Tab options","Settings for #Yappa","Whispers","Bookmarks","Mentions","All chats in one feed","Focus mode","Quick switcher","Discover streams","Save this chat (text)","Save this chat (JSON)","Log out"]' && menu.pic && menu.h >= 44, JSON.stringify(menu));
   await page.screenshot({ path: dir + "/t35-account-menu.png" });
   await shot("account-menu");
   await page.keyboard.press("Escape");
@@ -4877,7 +4878,7 @@ check("history marks messages deleted before they were loaded", await page.evalu
   check("Settings can stop screen readers announcing every message (per device)", await page.evaluate(() => [...document.querySelectorAll(".messages")].every((l) => l.getAttribute("aria-live") === "off") && !("announce" in syncBlob().settings)));
   await page.evaluate(() => { settings.announce = true; saveSettings(); });
   check("announcing is back on", await page.evaluate(() => [...document.querySelectorAll(".messages")].every((l) => l.getAttribute("aria-live") === "polite")));
-  check("errors and the slow-mode note are live regions", await page.evaluate(() => document.getElementById("error").getAttribute("role") === "alert" && document.getElementById("send-error").getAttribute("role") === "alert" && document.getElementById("slow-note").getAttribute("role") === "status"));
+  check("errors, the ended sign-in and the slow-mode status are live regions", await page.evaluate(() => document.getElementById("error").getAttribute("role") === "alert" && document.getElementById("send-error").getAttribute("role") === "alert" && document.getElementById("slow-status").getAttribute("role") === "status" && document.getElementById("expired").getAttribute("role") === "alert"));
 
   // ---- the sheet takes focus, keeps it, and gives it back ----
   await page.focus("#profile-btn");
@@ -5118,7 +5119,7 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await press("ArrowDown");
   const g2 = await sug();
   check("suggestions are a named list whose chosen entry a screen reader is told", g1.label === "Suggestions" && g1.auto === "list" && g1.options > 1 && g1.stray === 0 && g1.index === "0" && g2.index === "1" && g2.chosen === "true", JSON.stringify([g1, g2]));
-  check("...and that they appeared", await happens(() => /^\d+ suggestions\. Enter or Tab inserts/.test(document.getElementById("announcer").textContent)), await page.textContent("#announcer"));
+  check("...and that they appeared", await happens(() => /^\d+ suggestions\. Enter or Tab inserts/.test(document.getElementById("said").textContent)), await page.textContent("#said"));
   await press("Escape");
   check("nothing is chosen once they're closed", (await sug()).chosen === null);
   await at(() => { composer.setText(""); document.activeElement.blur(); });
@@ -5139,6 +5140,16 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await press("Enter");
   check("playing a clip focuses Back, and going back returns to the clip", back === "← Back" && await at(() => document.activeElement === document.querySelector("#browse-body .bcard")), back + " / " + await focused());
   await press("Escape");
+  check("every window has its own status region, and results are said in the one on top", await at(async () => {
+    const own = [...document.querySelectorAll(".sheet-backdrop")].every((d) => d.querySelectorAll(".said").length === 1);
+    openChatEmbed(active);
+    announce("said on top");
+    await new Promise((r) => setTimeout(r, 120));
+    const where = [...document.querySelectorAll(".said")].filter((n) => n.textContent === "said on top").map((n) => (n.closest(".sheet-backdrop") || n).id).join();
+    hideChatEmbed();
+    announce("");
+    return own && where === "embed-modal";
+  }));
   check("closing returns to the button that opened it", (await focused()) === "clips-btn" && !(await at(() => document.querySelector(".app").inert)), await focused());
   await page.focus("#twitch-btn");
   await at(() => openChatEmbed(active));
@@ -5222,7 +5233,7 @@ check("history marks messages deleted before they were loaded", await page.evalu
     [tab.historyDone, tab.historyBefore, tab.olderRetryAt] = keep;
     return [during, still];
   });
-  check("loading older messages doesn't read them all out, just how many there are", quiet.join() === "off,off" && await happens(() => active.list.getAttribute("aria-live") === "polite" && document.getElementById("announcer").textContent === "2 earlier messages loaded."), JSON.stringify(quiet) + await page.textContent("#announcer"));
+  check("loading older messages doesn't read them all out, just how many there are", quiet.join() === "off,off" && await happens(() => active.list.getAttribute("aria-live") === "polite" && document.getElementById("said").textContent === "2 earlier messages loaded."), JSON.stringify(quiet) + await page.textContent("#said"));
 
   // ---- motion ----
   await at(() => { const st = tabs.get("yappa").stream; window.__title = st.title; st.title = "A stream title that is much too long for the space it has on a phone and so slides to its end and back"; renderInfo(); });
@@ -5390,6 +5401,452 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await page.screenshot({ path: dir + "/a11y-phone-row.png" });
   await press("Escape", "Escape");
   await at(() => document.activeElement.blur());
+}
+
+// =============== accessibility: names, focus and announcements in the tools ===============
+{
+  const ax = await ctx.newCDPSession(page);
+  /** The names the browser itself works out, of every control it exposes: [role, name]. */
+  const axControls = async () => (await ax.send("Accessibility.getFullAXTree")).nodes
+    .filter((n) => !n.ignored && n.role && ["button", "link", "textbox", "searchbox", "combobox", "checkbox", "tab", "menuitem", "menuitemradio"].includes(n.role.value))
+    .map((n) => [n.role.value, ((n.name && n.name.value) || "").trim()]);
+  const noName = async () => (await axControls()).filter(([, name]) => !name);
+  const focused = () => page.evaluate(() => { const a = document.activeElement; return { id: a.id, tag: a.tagName, key: a.dataset.key || "", text: (a.getAttribute("aria-label") || a.textContent || "").slice(0, 80), inSheet: document.getElementById("sheet").contains(a) }; });
+  const said = (want) => happens((w) => [...document.querySelectorAll(".said")].some((n) => n.textContent.includes(w)), want);
+  const key = (k) => page.keyboard.press(k);
+  await page.evaluate(() => { activate(tabs.get("yappa")); closeSheet(); document.activeElement.blur(); });
+  cur().send(chat("999", "axcard", "SomeoneElse", "9102", "someone to open a card for")); // (the block before trimmed the older messages)
+  await page.waitForSelector('li[data-id="axcard"]');
+
+  // ---- the info bar's channel info ----
+  const live = await page.evaluate(() => { const b = document.getElementById("live"); b.focus(); return { tag: b.tagName, tab: b.tabIndex, name: b.getAttribute("aria-label"), focused: document.activeElement === b }; });
+  check("the live text is a button that says what it opens and what it shows", live.tag === "BUTTON" && live.tab === 0 && live.focused && /^Channel info: live, [\d,]+ viewers?, for .+, .*Building a chat app/.test(live.name), JSON.stringify(live));
+  await key("Enter");
+  await page.waitForSelector("#sheet [data-chaninfo]");
+  check("...Enter opens it, named after the channel", (await page.getAttribute("#sheet .sheet", "aria-label")) === "Yappa");
+  await key("Escape");
+  check("...and closing it gives the focus back", (await focused()).id === "live");
+
+  // ---- mod tools: every panel has names, and keeps the focus ----
+  await page.focus("#modtools-btn");
+  await key("Enter");
+  await page.waitForSelector("#sheet [data-modtools]");
+  const panels = await page.$$eval(".modtools .browse-tabs button", (b) => b.map((x) => x.dataset.key));
+  for (const panel of panels) {
+    await page.focus(`.modtools [data-key="${panel}"]`);
+    await key("Enter");
+    await settle(400);
+    const f = await focused(), bare = await noName();
+    check("mod tools, " + panel + ": switching to it with the keyboard keeps the focus on its button, which is marked as current", f.key === panel && await page.evaluate(() => document.activeElement.getAttribute("aria-pressed") === "true" && document.querySelectorAll('.modtools [aria-pressed="true"]').length === 1), JSON.stringify(f));
+    check("mod tools, " + panel + ": every control has a name", bare.length === 0, JSON.stringify(bare));
+  }
+  await page.click('.modtools [data-key="tab:modes"]');
+  const modes = (await axControls()).filter(([role]) => role === "checkbox" || role === "combobox").map(([, name]) => name);
+  check("the chat mode switches are named by labels", ["Slow mode", "Followers-only", "Subscribers-only", "Emote-only", "Unique chat (no repeats)"].every((n) => modes.includes(n)) && await page.$$eval(".modes-grid select, .modes-grid input", (c) => c.every((x) => x.labels.length === 1)), JSON.stringify(modes));
+  const sentModes = log.settings.length;
+  for (const l of await page.$$eval(".modes-grid label", (all) => all.map((x) => { const r = document.createRange(); r.selectNodeContents(x); const t = r.getBoundingClientRect(), c = x.control.getBoundingClientRect(); return { x: (t.right + c.left) / 2, y: (t.top + t.bottom) / 2, gap: c.left - t.right }; }))) {
+    if (l.gap > 24) await page.mouse.click(l.x, l.y);
+  }
+  await settle(300);
+  check("a tap on the empty space beside a chat mode's name changes nothing", log.settings.length === sentModes && await page.$$eval(".modes-grid label", (all) => all.every((x) => { const r = document.createRange(); r.selectNodeContents(x); return x.getBoundingClientRect().width <= r.getBoundingClientRect().width + 1; })), JSON.stringify(log.settings.slice(sentModes)));
+  await page.focus('.modtools [data-key="mode-Emote-only"]');
+  await key("Space");
+  await settle(300);
+  check("changing a chat mode keeps the focus on its switch", (await focused()).key === "mode-Emote-only", JSON.stringify(await focused()));
+  await page.evaluate(() => { active.settings = { ...active.settings, emote_mode: false }; renderInfo(); });
+  // Removing one of several terms.
+  await page.click('.modtools [data-key="tab:terms"]');
+  await page.waitForSelector(".modtools .tool-row");
+  for (const word of ["alpha", "beta"]) {
+    await page.fill('.modtools [data-key="term-box"]', word);
+    await page.focus('.modtools [data-key="send"]');
+    await key("Enter");
+    await page.waitForSelector(`.modtools .tool-row:has-text("${word}")`);
+  }
+  check("a result is said by a status region that was there before", await said("Term blocked."));
+  check("...and the button keeps the focus", (await focused()).key === "send");
+  const removes = (await axControls()).filter(([, n]) => /^Remove/.test(n)).map(([, n]) => n);
+  check("each Remove says what it removes", removes.length >= 2 && new Set(removes).size === removes.length && removes.includes("Remove “beta”"), JSON.stringify(removes));
+  const rowsBefore = await page.$$eval(".modtools .tool-row [data-key]", (b) => b.map((x) => x.dataset.key));
+  await page.focus(".modtools .tool-row [data-key]");
+  await key("Enter");
+  await page.waitForFunction((n) => document.querySelectorAll(".modtools .tool-row").length === n, rowsBefore.length - 1);
+  await settle(200);
+  check("after removing one, the focus is on the next one's Remove", (await focused()).key === rowsBefore[1], JSON.stringify([rowsBefore, await focused()]));
+  // Answering several unban requests in a row: the focus stays on the same action, so Enter can't unban by accident.
+  const keepUnbans = tools.unbans;
+  tools.unbans = ["Wa", "Wb", "Wc"].map((name, i) => ({ id: "w" + i, userId: "72" + i, login: name.toLowerCase(), name, text: "please", createdAt: new Date().toISOString(), status: "pending" }));
+  await page.evaluate(() => closeSheet());
+  await page.click("#modtools-btn");
+  await page.click('.modtools [data-key="tab:unbans"]');
+  await page.waitForFunction(() => document.querySelectorAll(".modtools .tool-card").length === 3);
+  const cardsLeft = async (n) => { await page.waitForFunction((k) => document.querySelectorAll(".modtools .tool-card").length === k, n); await settle(200); return page.evaluate(() => document.activeElement.getAttribute("aria-label")); };
+  const answered = log.tools.length;
+  await page.focus('.modtools [aria-label="Deny Wa"]');
+  await key("Enter");
+  const deny2 = await cardsLeft(2);
+  await key("Enter");
+  const deny3 = await cardsLeft(1);
+  const answers = log.tools.slice(answered).filter((x) => x.startsWith("POST /api/mod/unbans")).map((x) => /"status":"(\w+)"/.exec(x)[1]);
+  check("after denying an unban request, the focus is on the next one's Deny, and Enter denies that one", deny2 === "Deny Wb" && deny3 === "Deny Wc" && answers.join() === "denied,denied", JSON.stringify([deny2, deny3, answers]));
+  tools.unbans = keepUnbans;
+  await page.evaluate(() => { Object.assign(active, { unbanIds: null, unbanCount: 0 }); renderInfo(); });
+  await page.click('.modtools [data-key="tab:terms"]');
+  await page.waitForSelector('.modtools [data-key="term-box"]');
+  // Text being composed isn't thrown away by an answer that comes in.
+  const ime = await page.evaluate(async () => {
+    const box = document.querySelector('.modtools [data-key="term-box"]');
+    const again = () => document.querySelector('.modtools [data-key="tab:terms"]').click();
+    box.focus();
+    box.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    again();
+    const kept = box.isConnected && document.activeElement === box;
+    box.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 50));
+    return [kept, box.isConnected, document.activeElement.dataset.key];
+  });
+  check("a field with text being composed is only redrawn afterwards", JSON.stringify(ime) === '[true,false,"term-box"]', JSON.stringify(ime));
+  // A background answer doesn't take the focus.
+  await page.focus("#sheet-close");
+  await page.evaluate(() => toolsModesChanged(active));
+  await page.click('.modtools [data-key="tab:modes"]');
+  await page.focus("#sheet-close");
+  await page.evaluate(() => toolsModesChanged(active));
+  check("a redraw while the focus is elsewhere leaves it there", (await focused()).id === "sheet-close");
+  await key("Escape");
+
+  // The banned list exists only in your own channel.
+  const wasMe = await page.evaluate(() => { const id = me.userId; me.userId = "999"; return id; });
+  await page.click("#modtools-btn");
+  await page.click('.modtools [data-key="tab:banned"]');
+  await page.waitForSelector(".modtools .ban-row");
+  const bans = (await axControls()).filter(([, n]) => /^Unban ./.test(n)).map(([, n]) => n), bareBans = await noName();
+  check("each Unban in the banned list says who it's for, and nothing there is unnamed", bans.length > 0 && new Set(bans).size === bans.length && bareBans.length === 0, JSON.stringify([bans, bareBans]));
+  await key("Escape");
+  await page.evaluate((id) => { me.userId = id; }, wasMe);
+
+  // ---- the user card and the note editor name the dialog ----
+  await page.evaluate(() => document.querySelector('li[data-id="axcard"] .name').click());
+  await page.waitForSelector("#sheet .card-actions");
+  await settle(200);
+  const cardName = await page.textContent("#sheet .card-name");
+  check("a user card's dialog is named after the person", (await page.getAttribute("#sheet .sheet", "aria-label")) === cardName, await page.getAttribute("#sheet .sheet", "aria-label"));
+  check("...in the size it always had", await page.$eval("#sheet .card-name", (n) => n.tagName === "H2" && getComputedStyle(n).fontSize === "18px" && getComputedStyle(n).marginBottom === "0px"));
+  await page.focus('#sheet .card-actions button:has-text("note")');
+  await key("Enter");
+  await page.waitForSelector("#sheet [data-noteeditor]");
+  await settle(100);
+  check("...the note editor's after what it is", (await page.getAttribute("#sheet .sheet", "aria-label")) === "Note on " + cardName, await page.getAttribute("#sheet .sheet", "aria-label"));
+  check("...and the focus stays in the dialog", (await focused()).inSheet, JSON.stringify(await focused()));
+  const noteNames = (await axControls()).filter(([role]) => role === "textbox").map(([, n]) => n);
+  check("its fields are named by more than their placeholders", noteNames.includes("Label") && noteNames.includes("Note"), JSON.stringify(noteNames));
+  await key("Escape");
+
+  // ---- single-key shortcuts ----
+  await page.evaluate(() => { document.activeElement.blur(); });
+  await openSettingsUI();
+  await page.focus("#sheet-close");
+  await key("/");
+  await key("?");
+  check("/ and ? do nothing behind an open dialog", (await focused()).id === "sheet-close" && !(await page.$("[data-shortcuts]")), JSON.stringify(await focused()));
+  const bareSettings = await noName();
+  check("every control in Settings has a name of the browser's making", bareSettings.length === 0, JSON.stringify(bareSettings));
+  await page.click('#sheet label:has-text("Single-key shortcuts")');
+  check("they can be switched off, on this device only", await page.evaluate(() => settings.singleKeys === false && !("singleKeys" in syncBlob().settings)));
+  await key("Escape");
+  await page.evaluate(() => document.activeElement.blur());
+  await key("/");
+  await key("?");
+  check("...and then do nothing", await page.evaluate(() => document.activeElement.id !== "message" && document.getElementById("sheet").hidden));
+  await page.evaluate(() => { settings.singleKeys = true; saveSettings(); });
+  await key("?");
+  await page.waitForSelector("[data-shortcuts]");
+  check("switched on, ? lists the shortcuts and where to switch them off", /Settings → Appearance/.test(await page.textContent("[data-shortcuts]")));
+  await key("Escape");
+  check("an older settings copy without the choice has them on", await page.evaluate(() => { const s = { ...settings }; delete s.singleKeys; return cleanSettings(s).singleKeys === true; }));
+
+  // ---- menus ----
+  await page.focus("#tabs [role=tab]");
+  await key("Shift+F10");
+  await page.waitForSelector(".tab-menu");
+  const inMenu = () => page.evaluate(() => { const a = document.activeElement, m = a.closest("[role=menu]"); return m ? a.textContent : null; });
+  const tabItems = await page.$$eval(".tab-menu button", (b) => b.map((x) => x.textContent));
+  const walk = [await inMenu()];
+  for (const k of ["ArrowDown", "End", "ArrowDown", "ArrowUp", "Home"]) { await key(k); walk.push(await inMenu()); }
+  check("Shift+F10 on a tab opens its menu with the focus in it, and the arrow keys, Home and End move", JSON.stringify(walk) === JSON.stringify([tabItems[0], tabItems[1], tabItems.at(-1), tabItems[0], tabItems.at(-1), tabItems[0]]), JSON.stringify(walk));
+  const firstTab = () => page.evaluate(() => document.activeElement === [...tabs.values()][0].tabEl.btn);
+  await key("Escape");
+  check("Escape closes it and goes back to the tab", !(await page.$(".tab-menu")) && await firstTab());
+  await key("Shift+F10");
+  await key("Tab");
+  check("Tab leaves it, going on from the tab", !(await page.$(".tab-menu")) && await page.evaluate(() => { const a = document.activeElement; return a !== document.body && !!(document.getElementById("tabs").compareDocumentPosition(a) & Node.DOCUMENT_POSITION_FOLLOWING) && !!a.closest(".top, .video, .chat"); }), JSON.stringify(await focused()));
+  const moved = await page.evaluate(() => [...tabs.keys()][0]);
+  await page.focus("#tabs [role=tab]");
+  await key("Shift+F10");
+  await page.waitForSelector(".tab-menu");
+  await page.focus('.tab-menu button:has-text("Move right")');
+  await key("Enter");
+  check("after moving a tab the focus is still on it", await page.evaluate((n) => [...tabs.keys()][1] === n && document.activeElement === tabs.get(n).tabEl.btn, moved), JSON.stringify(await focused()));
+  await page.evaluate((n) => moveTab(tabs.get(n), 0), moved);
+  await page.focus("#profile-btn");
+  await key("Enter");
+  check("the account menu opened with a key has the focus in it", (await inMenu()) === "Settings", String(await inMenu()));
+  await key("ArrowDown");
+  check("...and arrow keys", (await inMenu()) === "Your clips", String(await inMenu()));
+  await key("Escape");
+  check("...and Escape goes back to its button", (await focused()).id === "profile-btn" && await page.$eval("#account-menu", (m) => m.hidden));
+  await page.evaluate(() => { settings.video = true; saveSettings(); return renderVideo(); });
+  await page.click("#profile-btn");
+  await page.click('#account-menu button:has-text("Tab options")');
+  check("Tab options in the account menu opens the open tab's menu", (await page.getAttribute(".tab-menu", "aria-label")) === "Tab options for Yappa" && !!(await inMenu()));
+  check("...without covering the player", await page.evaluate(() => { const v = document.getElementById("video"), m = document.querySelector(".tab-menu").getBoundingClientRect(), q = v.getBoundingClientRect(); return !v.hidden && (m.top >= q.bottom || m.bottom <= q.top); }));
+  await key("Escape");
+  check("...from where Escape goes to the tab", await page.evaluate(() => document.activeElement === active.tabEl.btn));
+
+  // ---- a long press on a tab, on a phone that doesn't report it (iOS) and one that does (Android) ----
+  const press = async (ms, dx = 0) => {
+    const at = await page.evaluate(() => { const b = [...tabs.values()].find((t) => t !== active).tabEl.btn; b.scrollIntoView({ inline: "center" }); const q = b.getBoundingClientRect(); return { x: q.x + q.width / 2, y: q.y + q.height / 2 }; });
+    await ax.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [at] });
+    if (dx) await ax.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: at.x + dx, y: at.y }] });
+    await sleep(ms);
+    await ax.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await settle(100);
+    return page.evaluate(() => ({ menus: document.querySelectorAll(".tab-menu").length, open: active.login }));
+  };
+  await page.evaluate(() => { window.__noMenu = (e) => e.stopImmediatePropagation(); window.addEventListener("contextmenu", window.__noMenu, true); });
+  let p1 = await press(300);
+  check("holding a tab opens its menu, without going to that tab", p1.menus === 1 && p1.open === "yappa", JSON.stringify(p1));
+  await key("Escape");
+  await sleep(450);
+  p1 = await press(300, 40);
+  check("a swipe along the tabs doesn't", p1.menus === 0 && p1.open === "yappa", JSON.stringify(p1));
+  await page.evaluate(() => window.removeEventListener("contextmenu", window.__noMenu, true));
+  await page.evaluate(() => { window.__opened = 0; new MutationObserver((l) => { for (const m of l) for (const n of m.addedNodes) if (n.className === "tab-menu") window.__opened++; }).observe(document.body, { childList: true }); });
+  p1 = await press(900);
+  check("where the phone reports the long press as well, the menu opens once", p1.menus === 1 && p1.open === "yappa" && (await page.evaluate(() => window.__opened)) === 1, JSON.stringify(p1));
+  await key("Escape");
+  await sleep(450);
+  check("a tab isn't dragged by touch, which would cut the press short", await page.evaluate(() => ![...tabs.values()].find((t) => t !== active).tabEl.wrap.draggable));
+
+  // ---- quick messages, the emote picker and chat search ----
+  await page.evaluate(() => { composer.setText(""); settings.snippets = [{ label: "hi", text: "hello all" }, { label: "bye", text: "good night" }]; saveSettings(); });
+  await page.focus("#snip-btn");
+  await key("Enter");
+  check("quick messages opened with a key have the focus in them", (await focused()).key === "use:hi", JSON.stringify(await focused()));
+  const snips = (await axControls()).filter(([, n]) => /“(hi|bye)”/.test(n)).map(([, n]) => n);
+  check("their buttons say which message they send or delete", JSON.stringify(snips) === '["Send “hi”","Delete quick message “hi”","Send “bye”","Delete quick message “bye”"]', JSON.stringify(snips));
+  await page.focus('#snippets [data-key="del:hi"]');
+  await key("Enter");
+  check("deleting one moves on to the next", (await focused()).key === "del:bye", JSON.stringify(await focused()));
+  await key("Escape");
+  check("Escape closes them and goes back to the button", (await focused()).id === "snip-btn" && await page.$eval("#snippets", (n) => n.hidden));
+  await page.evaluate(() => { settings.snippets = []; saveSettings(); });
+  await page.click("#emote-btn");
+  await page.waitForSelector("#picker-list .grid button");
+  await page.focus("#picker-list .grid button");
+  await key("Escape");
+  check("Escape closes the emote picker from its grid too, without opening a phone's keyboard", (await focused()).id === "emote-btn" && await page.$eval("#picker", (n) => n.hidden), JSON.stringify(await focused()));
+  await page.focus("#search-btn");
+  await key("Enter");
+  await page.keyboard.type("zzz-nothing");
+  check("the number of matches is said once you pause", await said("0 matches"));
+  await key("Escape");
+  check("closing the search goes back to its button", (await focused()).id === "search-btn", JSON.stringify(await focused()));
+
+  // ---- the quick switcher holds the keyboard ----
+  await page.focus("#clips-btn");
+  await key("Control+k");
+  await page.waitForSelector(".switcher input");
+  const stops = [];
+  for (const k of ["Tab", "Tab", "Shift+Tab", "Shift+Tab"]) { await key(k); stops.push(await page.evaluate(() => (document.activeElement.closest(".switcher") ? document.activeElement.tagName : "outside"))); }
+  check("Tab goes between the switcher's box and its close button only", stops.join() === "BUTTON,INPUT,BUTTON,INPUT" && (await page.getAttribute(".switcher", "aria-modal")) === "true", stops.join());
+  await page.evaluate(() => document.activeElement.blur());
+  await key("Escape");
+  check("Escape closes it wherever the focus is, and gives it back", !(await page.$(".switcher")) && (await focused()).id === "clips-btn", JSON.stringify(await focused()));
+  await page.evaluate(() => openSettings());
+  await key("Control+k");
+  await key("Escape");
+  check("over a dialog, Escape closes the switcher and leaves the dialog", !(await page.$(".switcher")) && await page.$eval("#sheet", (s) => !s.hidden));
+  await key("Escape");
+  await key("Control+k");
+  await page.tap('.switcher button[aria-label="Close quick switcher"]');
+  check("its close button closes it", !(await page.$(".switcher")));
+
+  // ---- the clips window ----
+  await page.click("#clips-btn");
+  await page.waitForSelector("#browse-body .browse-filter select");
+  await settle(300);
+  let clipNames = await axControls();
+  check("every control in the Clips window has a name, also the filter", clipNames.every(([, n]) => n) && clipNames.some(([role, n]) => role === "combobox" && n === "Most viewed from"), JSON.stringify(clipNames.filter(([role, n]) => !n || role === "combobox")));
+  check("how many were found is said inside the window", await happens(() => /listed/.test(document.querySelector("#browse-modal .said").textContent)));
+  await page.click('#browse-body button[data-mode]:nth-child(2)');
+  await settle(300);
+  clipNames = await axControls();
+  check("...the VODs' sorting too", clipNames.some(([role, n]) => role === "combobox" && n === "Sort"), JSON.stringify(clipNames.filter(([role]) => role === "combobox")));
+  await key("Escape");
+
+  // ---- slow mode: the ticking text is only for the eyes ----
+  await page.evaluate(() => {
+    window.__slow = [];
+    new MutationObserver(() => window.__slow.push(document.getElementById("slow-status").textContent)).observe(document.getElementById("slow-status"), { childList: true });
+    const t = tabs.get("otherchan");
+    window.__old = { settings: t.settings, isMod: t.isMod, exemptDup: t.exemptDup };
+    Object.assign(t, { settings: { ...(t.settings || {}), slow_mode: true, slow_mode_wait_time: 2 }, isMod: false, exemptDup: false, slowUntil: 0 });
+    activate(t);
+    window.__slow.length = 0;
+    toolsSent(t);
+  });
+  check("the countdown is hidden from screen readers", await page.$eval("#slow-note", (n) => !n.hidden && n.getAttribute("aria-hidden") === "true" && !n.hasAttribute("role")));
+  await page.waitForFunction(() => document.getElementById("slow-note").hidden, null, { timeout: 5000 });
+  await sleep(50);
+  const slow = await page.evaluate(() => window.__slow);
+  check("they hear when the wait starts and when it's over, and nothing between", JSON.stringify(slow) === '["Slow mode: you can chat again in 2 seconds.","You can chat now."]', JSON.stringify(slow));
+  const counts = (patch) => page.evaluate((x) => { Object.assign(active, { settings: { ...active.settings, slow_mode: true, slow_mode_wait_time: 60 }, exemptDup: false }); toolsSent(active); const on = !document.getElementById("slow-note").hidden; if (x === "off") active.settings = { ...active.settings, slow_mode: false }; else active.exemptDup = true; return on; }, patch);
+  const gone = () => happens(() => document.getElementById("slow-note").hidden && !active.slowUntil, null, 1500);
+  check("the countdown ends when a moderator turns slow mode off", (await counts("off")) && await gone());
+  check("...and when your own badges show you're exempt", (await counts("vip")) && await gone());
+  check("once that's known it doesn't start", await page.evaluate(() => { active.settings = { ...active.settings, slow_mode: true }; toolsSent(active); return document.getElementById("slow-note").hidden && !active.slowUntil; }));
+  await page.evaluate(() => { active.exemptDup = false; toolsSent(active); activate(tabs.get("yappa")); Object.assign(tabs.get("otherchan"), window.__old, { slowUntil: 0 }); });
+  check("leaving the channel empties the status", (await page.textContent("#slow-status")) === "" && await page.$eval("#slow-note", (n) => n.hidden));
+
+  // ---- all chats: one Tab stop, arrow keys, Enter ----
+  cur().send(chat("999", "ac1", "Painter", "9601", "first line of two", { color: "#FFFF00" }));
+  cur().send(chat("888", "ac2", "Painter", "9601", "second line of two", { color: "#FFFF00" }));
+  await page.waitForSelector('li[data-id="ac2"]', { state: "attached" });
+  await page.evaluate(() => document.activeElement.blur());
+  await key("Alt+a");
+  await page.waitForSelector("#sheet .combined li[data-channel]");
+  const oneStop = () => page.$$eval('#sheet .combined .shared-pill[tabindex="0"]', (p) => p.map((x) => x.getAttribute("aria-label")));
+  check("All chats has one Tab stop, on the newest line, saying where it goes", JSON.stringify(await oneStop()) === '["OtherChan: go to this chat"]', JSON.stringify(await oneStop()));
+  await page.focus('#sheet .combined .shared-pill[tabindex="0"]');
+  await key("ArrowUp");
+  const up = await page.evaluate(() => document.activeElement.closest("li").dataset.id);
+  cur().send(chat("888", "ac3", "Painter", "9601", "a third line"));
+  await page.waitForSelector('#sheet .combined li[data-id="ac3"]');
+  check("the arrow keys go from line to line, and a new line doesn't move you", up === "ac1" && (await page.evaluate(() => document.activeElement.closest("li").dataset.id)) === "ac1" && (await oneStop()).length === 1, up);
+  await page.evaluate(() => activate(tabs.get("otherchan")));
+  await key("Enter");
+  check("Enter goes to that chat", await page.evaluate(() => active.login === "yappa" && document.getElementById("sheet").hidden));
+
+  // ---- names in Mentions and Bookmarks are readable on every theme ----
+  const lumOf = ([r, g, b]) => { const f = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }; return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b); };
+  const contrast = async (sel) => { // of the text against the first solid background behind it
+    const [fg, bg] = await page.$eval(sel, (n) => { const rgb = (c) => c.match(/[\d.]+/g).map(Number); let p = n; while (p && (rgb(getComputedStyle(p).backgroundColor)[3] ?? 1) < 1) p = p.parentElement; return [rgb(getComputedStyle(n).color), rgb(getComputedStyle(p).backgroundColor)]; });
+    const [x, y] = [lumOf(fg), lumOf(bg)].sort((m, n) => n - m);
+    return (x + 0.05) / (y + 0.05);
+  };
+  await page.evaluate(() => { toolsMention(active, { message_id: "yellow1", chatter_user_name: "Sunny", color: "#FFFF00", message: { text: "hey" }, ts: Date.now() }, "mention"); toolsBookmark(active, { message_id: "yellow1", chatter_user_name: "Sunny", color: "#FFFF00", message: { text: "hey" }, ts: Date.now() }); });
+  for (const [name, alt] of [["Mentions", "Alt+m"], ["Bookmarks", null]]) {
+    if (alt) await key(alt); else { await page.click("#profile-btn"); await page.click('#account-menu button:has-text("Bookmarks")'); }
+    const at = '#sheet .mention-row:has-text("Sunny") .name';
+    await page.waitForSelector(at);
+    const dark = await page.$eval(at, (n) => getComputedStyle(n).color);
+    await page.evaluate(() => { settings.theme = "light"; saveSettings(); });
+    const light = await page.$eval(at, (n) => getComputedStyle(n).color), ratio = await contrast(at);
+    check("a yellow name in " + name + " is darkened on the light theme, also when it changes with the list open", dark === "rgb(255, 255, 0)" && light !== dark && ratio >= 4.5, dark + " " + light + " " + ratio);
+    await page.evaluate(() => { settings.theme = "dark"; saveSettings(); });
+    if (name === "Bookmarks") {
+      const rm = (await axControls()).filter(([, n]) => /^Remove/.test(n)).map(([, n]) => n);
+      check("a bookmark's Remove says whose message it is", rm.includes("Remove Sunny: “hey”"), JSON.stringify(rm));
+      await page.focus('#sheet [data-key^="bookmark:"]');
+      await key("Enter");
+      check("removing the last bookmark leaves the focus on the heading", (await focused()).tag === "H2" && await said("Bookmark removed."), JSON.stringify(await focused()));
+    }
+    await key("Escape");
+  }
+  // Very dark names are lightened as in chat on the dark theme, and keep their own color on the light one.
+  await page.evaluate(() => {
+    const m = { message_id: "navy1", chatter_user_name: "Navy", color: "#000080", message: { text: "deep" }, ts: Date.now() };
+    toolsMention(active, m, "mention"); toolsBookmark(active, m);
+  });
+  const navyOpens = {
+    Mentions: [() => key("Alt+m"), '#sheet .mention-row:has-text("Navy") .name'],
+    Bookmarks: [async () => { await page.click("#profile-btn"); await page.click('#account-menu button:has-text("Bookmarks")'); }, '#sheet .mention-row:has-text("Navy") .name'],
+    "the user card": [() => page.evaluate(() => { openUserCard(active, { id: "9602", login: "navy", name: "Navy", color: "#000080", badges: [] }); }), "#sheet .card-name"],
+  };
+  for (const [name, [open, at]] of Object.entries(navyOpens)) {
+    await open();
+    await page.waitForSelector(at);
+    const look = async () => [await page.$eval(at, (n) => getComputedStyle(n).color), await contrast(at)];
+    const onDark = await look();
+    await page.evaluate(() => { settings.theme = "light"; saveSettings(); });
+    const onLight = await look();
+    await page.evaluate(() => { settings.theme = "dark"; saveSettings(); });
+    check("a very dark name in " + name + " is lightened on the dark theme and its own color on the light one, readable on both", onDark[0] !== onLight[0] && onLight[0] === "rgb(0, 0, 128)" && onDark[1] >= 4.5 && onLight[1] >= 4.5, JSON.stringify([onDark, onLight]));
+    await settle(200);
+    await page.evaluate(() => closeSheet());
+  }
+  await page.evaluate(() => { settings.bookmarks = settings.bookmarks.filter((b) => b.id !== "navy1"); saveSettings(); });
+
+  // ---- whispers and Discover ----
+  cur().send(msg("notification", { subscription: { type: "user.whisper.message" }, event: { from_user_id: "7010", from_user_login: "whisperer", from_user_name: "Whisperer", to_user_id: "111", whisper_id: "ax1", whisper: { text: "hello again" } } }));
+  await page.waitForSelector("#profile-btn.has-whisper");
+  await page.click("#profile-btn");
+  await page.click('#account-menu button:has-text("Whispers")');
+  await page.waitForSelector(".tool-thread");
+  await page.focus(".tool-thread");
+  const thread = (await focused()).key;
+  await key("Enter");
+  await page.waitForSelector("#whisper-log");
+  check("opening a whisper thread keeps the focus in the dialog", (await focused()).key === "back", JSON.stringify(await focused()));
+  check("...and its messages are a labelled log", await page.$eval("#whisper-log", (l) => l.getAttribute("role") === "log" && /^Whispers with /.test(l.getAttribute("aria-label"))));
+  await key("Enter");
+  check("going back returns to the thread you came from", (await focused()).key === thread, JSON.stringify(await focused()));
+  await key("Escape");
+  await page.evaluate(() => document.activeElement.blur());
+  await page.click("#profile-btn");
+  await page.click('#account-menu button:has-text("Discover streams")');
+  await page.waitForSelector("#discover-results .disc-row");
+  const opens = (await axControls()).filter(([, n]) => /^Open ./.test(n)).map(([, n]) => n);
+  check("each Open in Discover names its channel", opens.length >= 1 && new Set(opens).size === opens.length, JSON.stringify(opens));
+  await key("Escape");
+
+  // ---- text and controls stand out in all three themes (WCAG 2.2: text 4.5:1), and fit a 320px screen ----
+  await page.evaluate(() => { settings.snippets = [{ label: "hi", text: "hello all" }]; saveSettings(); });
+  const before = page.viewportSize();
+  await page.setViewportSize({ width: 320, height: 640 });
+  const views = [
+    ["mod tools", () => page.click("#modtools-btn"), ".modtools", [".modtools .browse-tabs button:not(.on)", ".modtools .browse-tabs button.on", ".modes-grid label"]],
+    ["the switcher", () => key("Control+k"), ".switcher", [".sw-kind", ".sw-label", ".sw-head .icon-btn"]],
+    ["the tab menu", async () => { await page.click("#profile-btn"); await page.click('#account-menu button:has-text("Tab options")'); }, ".tab-menu", [".tab-menu button", ".tab-menu button.danger"]],
+    ["quick messages", () => page.click("#snip-btn"), "#snippets", [".snip-main b", ".snip-main .hint", ".snip-del"]],
+    ["all chats", () => page.evaluate(() => { document.activeElement.blur(); }).then(() => key("Alt+a")), ".combined", ["button.shared-pill"]],
+  ];
+  for (const theme of ["dark", "light", "contrast"]) {
+    await page.evaluate((t) => { settings.theme = t; saveSettings(); }, theme);
+    const low = [], off = [];
+    const ofLive = await contrast("#live .uptime");
+    if (ofLive < 4.5) low.push("live " + ofLive.toFixed(2));
+    for (const [name, open, box, parts] of views) {
+      await open();
+      await page.waitForSelector(box);
+      await settle(200);
+      for (const sel of parts) { const c = await contrast(sel); if (c < 4.5) low.push(sel + " " + c.toFixed(2)); }
+      const over = await page.$eval(box, (n) => { const q = n.getBoundingClientRect(); return q.left < 0 || q.right > innerWidth + 0.5 || q.top < 0 || n.scrollWidth > n.clientWidth + 1; });
+      if (over) off.push(name);
+      if (process.env.A11Y_SHOTS) await page.screenshot({ path: dir + "/a11y-" + theme + "-" + name.replace(/\W+/g, "-") + ".png" });
+      await key("Escape");
+      await page.evaluate(() => { closeSheet(); });
+    }
+    check("the tools' text has 4.5:1 contrast on the " + theme + " theme", low.length === 0, low.join(", "));
+    check("...and nothing runs off a 320px screen", off.length === 0, off.join(", "));
+  }
+  if (process.env.A11Y_SHOTS) for (const [w, h] of [[390, 760], [1280, 800]]) {
+    await page.setViewportSize({ width: w, height: h });
+    await page.evaluate(() => { settings.theme = "dark"; saveSettings(); });
+    await page.focus("#live");
+    await key("Shift+Tab"); await key("Tab");
+    await settle(200);
+    await page.screenshot({ path: dir + "/a11y-" + w + "-live.png" });
+    for (const [name, open, box] of views) { await open(); await page.waitForSelector(box); await settle(200); await page.screenshot({ path: dir + "/a11y-" + w + "-" + name.replace(/\W+/g, "-") + ".png" }); await key("Escape"); await page.evaluate(() => closeSheet()); }
+    await page.evaluate(() => document.querySelector('li[data-id="axcard"] .name').click());
+    await settle(200);
+    await page.screenshot({ path: dir + "/a11y-" + w + "-card.png" });
+    await key("Escape");
+  }
+  await page.evaluate(() => { settings.theme = "dark"; settings.snippets = []; saveSettings(); document.activeElement.blur(); });
+  await page.setViewportSize(before);
+  await ax.detach();
 }
 
 // =============== the message limit counts characters ===============

@@ -4957,6 +4957,12 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await page.click('.modtools [data-key="tab:modes"]');
   const modes = (await axControls()).filter(([role]) => role === "checkbox" || role === "combobox").map(([, name]) => name);
   check("the chat mode switches are named by labels", ["Slow mode", "Followers-only", "Subscribers-only", "Emote-only", "Unique chat (no repeats)"].every((n) => modes.includes(n)) && await page.$$eval(".modes-grid select, .modes-grid input", (c) => c.every((x) => x.labels.length === 1)), JSON.stringify(modes));
+  const sentModes = log.settings.length;
+  for (const l of await page.$$eval(".modes-grid label", (all) => all.map((x) => { const r = document.createRange(); r.selectNodeContents(x); const t = r.getBoundingClientRect(), c = x.control.getBoundingClientRect(); return { x: (t.right + c.left) / 2, y: (t.top + t.bottom) / 2, gap: c.left - t.right }; }))) {
+    if (l.gap > 24) await page.mouse.click(l.x, l.y);
+  }
+  await settle(300);
+  check("a tap on the empty space beside a chat mode's name changes nothing", log.settings.length === sentModes && await page.$$eval(".modes-grid label", (all) => all.every((x) => { const r = document.createRange(); r.selectNodeContents(x); return x.getBoundingClientRect().width <= r.getBoundingClientRect().width + 1; })), JSON.stringify(log.settings.slice(sentModes)));
   await page.focus('.modtools [data-key="mode-Emote-only"]');
   await key("Space");
   await settle(300);
@@ -4981,6 +4987,26 @@ check("history marks messages deleted before they were loaded", await page.evalu
   await page.waitForFunction((n) => document.querySelectorAll(".modtools .tool-row").length === n, rowsBefore.length - 1);
   await settle(200);
   check("after removing one, the focus is on the next one's Remove", (await focused()).key === rowsBefore[1], JSON.stringify([rowsBefore, await focused()]));
+  // Answering several unban requests in a row: the focus stays on the same action, so Enter can't unban by accident.
+  const keepUnbans = tools.unbans;
+  tools.unbans = ["Wa", "Wb", "Wc"].map((name, i) => ({ id: "w" + i, userId: "72" + i, login: name.toLowerCase(), name, text: "please", createdAt: new Date().toISOString(), status: "pending" }));
+  await page.evaluate(() => closeSheet());
+  await page.click("#modtools-btn");
+  await page.click('.modtools [data-key="tab:unbans"]');
+  await page.waitForFunction(() => document.querySelectorAll(".modtools .tool-card").length === 3);
+  const cardsLeft = async (n) => { await page.waitForFunction((k) => document.querySelectorAll(".modtools .tool-card").length === k, n); await settle(200); return page.evaluate(() => document.activeElement.getAttribute("aria-label")); };
+  const answered = log.tools.length;
+  await page.focus('.modtools [aria-label="Deny Wa"]');
+  await key("Enter");
+  const deny2 = await cardsLeft(2);
+  await key("Enter");
+  const deny3 = await cardsLeft(1);
+  const answers = log.tools.slice(answered).filter((x) => x.startsWith("POST /api/mod/unbans")).map((x) => /"status":"(\w+)"/.exec(x)[1]);
+  check("after denying an unban request, the focus is on the next one's Deny, and Enter denies that one", deny2 === "Deny Wb" && deny3 === "Deny Wc" && answers.join() === "denied,denied", JSON.stringify([deny2, deny3, answers]));
+  tools.unbans = keepUnbans;
+  await page.evaluate(() => { Object.assign(active, { unbanIds: null, unbanCount: 0 }); renderInfo(); });
+  await page.click('.modtools [data-key="tab:terms"]');
+  await page.waitForSelector('.modtools [data-key="term-box"]');
   // Text being composed isn't thrown away by an answer that comes in.
   const ime = await page.evaluate(async () => {
     const box = document.querySelector('.modtools [data-key="term-box"]');
@@ -5242,6 +5268,29 @@ check("history marks messages deleted before they were loaded", await page.evalu
     }
     await key("Escape");
   }
+  // Very dark names get the same glow as in chat, on the dark theme only.
+  await page.evaluate(() => {
+    const m = { message_id: "navy1", chatter_user_name: "Navy", color: "#000080", message: { text: "deep" }, ts: Date.now() };
+    toolsMention(active, m, "mention"); toolsBookmark(active, m);
+  });
+  const navyOpens = {
+    Mentions: [() => key("Alt+m"), '#sheet .mention-row:has-text("Navy") .name'],
+    Bookmarks: [async () => { await page.click("#profile-btn"); await page.click('#account-menu button:has-text("Bookmarks")'); }, '#sheet .mention-row:has-text("Navy") .name'],
+    "the user card": [() => page.evaluate(() => { openUserCard(active, { id: "9602", login: "navy", name: "Navy", color: "#000080", badges: [] }); }), "#sheet .card-name"],
+  };
+  for (const [name, [open, at]] of Object.entries(navyOpens)) {
+    await open();
+    await page.waitForSelector(at);
+    const glow = () => page.$eval(at, (n) => getComputedStyle(n).textShadow);
+    const onDark = await glow();
+    await page.evaluate(() => { settings.theme = "light"; saveSettings(); });
+    const onLight = await glow();
+    await page.evaluate(() => { settings.theme = "dark"; saveSettings(); });
+    check("a very dark name in " + name + " glows on the dark theme, not on the light one", /rgb/.test(onDark) && onLight === "none", onDark + " / " + onLight);
+    await settle(200);
+    await page.evaluate(() => closeSheet());
+  }
+  await page.evaluate(() => { settings.bookmarks = settings.bookmarks.filter((b) => b.id !== "navy1"); saveSettings(); });
 
   // ---- whispers and Discover ----
   cur().send(msg("notification", { subscription: { type: "user.whisper.message" }, event: { from_user_id: "7010", from_user_login: "whisperer", from_user_name: "Whisperer", to_user_id: "111", whisper_id: "ax1", whisper: { text: "hello again" } } }));

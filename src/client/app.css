@@ -21,7 +21,7 @@
   --shadow: #00000026;
   color-scheme: light;
 }
-:root[data-theme="light"] .msg .name.dark { text-shadow: none; }
+:root[data-theme="light"] .name.dark { text-shadow: none; }
 * { box-sizing: border-box; }
 /* The document never scrolls; only the message lists do. */
 html, body { position: fixed; inset: 0; overflow: hidden; overscroll-behavior: none; }
@@ -87,7 +87,7 @@ footer { grid-area: footer; }
 .msg .time { color: var(--muted); font-size: 11px; margin-right: 4px; font-variant-numeric: tabular-nums; }
 .msg .badge { width: 18px; height: 18px; vertical-align: -4px; margin-right: 3px; }
 .msg .name { font-weight: 700; }
-.msg .name.dark { text-shadow: 0 0 1px #fff, 0 0 3px #ffffff80; }
+.name.dark { text-shadow: 0 0 1px #fff, 0 0 3px #ffffff80; }
 .emote-wrap { display: inline-grid; vertical-align: middle; margin: -4px 0; }
 .emote-wrap > img { grid-area: 1/1; justify-self: center; align-self: center; height: 28px; }
 /* A gigantified emote (Bits Power-up). Height is fixed so the line doesn't jump when the image loads. */
@@ -452,6 +452,7 @@ button.shared-pill:hover { background: var(--ghost-hover); color: var(--text); }
 #modtools-btn { position: relative; }
 #modtools-btn .count { position: absolute; top: -2px; right: -3px; min-width: 15px; height: 15px; padding: 0 3px; border-radius: 8px; background: #eb0400; color: #fff; font-size: 10px; font-weight: 700; line-height: 15px; text-align: center; }
 .modes-grid { display: grid; grid-template-columns: 1fr auto; gap: 10px 12px; align-items: center; font-size: 14px; }
+.modes-grid label { justify-self: start; } /* (only as wide as its text: a tap beside it must not change a live chat mode) */
 .modes-grid select { font: inherit; padding: 4px 6px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--text); }
 /* iOS zooms the page in when you tap into a field with text under 16px. */
 @media (pointer: coarse) {

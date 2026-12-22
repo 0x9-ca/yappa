@@ -22,7 +22,10 @@ function textBox(value, max, placeholder, onInput, name) {
   return i;
 }
 
-/** Marks a control so that a redraw can find the one that takes its place. The part before the ":" groups a list's rows. */
+/**
+ * Marks a control so that a redraw can find the one that takes its place. The part before the ":" groups a list's rows, and must
+ * differ per action: the focus moves on within the group when a row goes, and the next Enter has to do the same thing.
+ */
 function keyed(node, key) { node.dataset.key = key; return node; }
 
 let parked = null; // the heading holding the focus for a control that is gone (or loading), and what it was: { node, was }
@@ -345,7 +348,7 @@ function renderUnbanList(list) {
         mt.note = status === "approved" ? r.name + " was unbanned." : "Request denied.";
       }, () => unbanAnswered(ch, r.id)), status === "denied" ? "small stop" : "small", label + " " + r.name);
       b.disabled = !!mt.busy;
-      keyed(b, "unban:" + r.id + ":" + status);
+      keyed(b, "unban-" + status + ":" + r.id); // (a group per action: once a request is denied, the focus must not land on the next one's Unban)
       row.appendChild(b);
     }
     card.appendChild(row);

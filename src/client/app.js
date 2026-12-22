@@ -1,7 +1,8 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
-const show = (id, on) => { $(id).hidden = !on; };
+const dialogHooks = {};          // dialog id -> what manageDialog does when it opens or closes
+const show = (id, on) => { $(id).hidden = !on; dialogHooks[id]?.(!!on); };
 const EVENTSUB_URL = "wss://eventsub.wss.twitch.tv/ws";
 const MAX_MESSAGES = 1000;      // per tab, trimmed only while you're at the bottom
 const HISTORY_PAGE = 100;       // history messages per request (the service recommends 50–100)
@@ -36,7 +37,7 @@ let sending = false;
 // history: null until the user answers the opt-in prompt (the service's guidelines ask for consent).
 const DEFAULT_SETTINGS = { notify: false, sound: false, rules: [], fontSize: 14, hidden: [], video: true, followRaids: true, history: null, theme: "dark", player: "embed", bitsButton: "twitch", gifs: true, nativeQuality: "auto", postClips: true, modLog: false, liveAlerts: false, streamChanges: true, syncBlocks: true, sync: true, mute: { words: [], bots: false, commands: false }, channels: {}, notes: {}, snippets: [], favEmotes: [], bookmarks: [],
   showTime: true, showBadges: true, compact: false, zebra: false, chatFont: "default",
-  previews: { x: true, media: true, images: false }, announce: true,
+  previews: { x: true, media: true, images: false }, announce: true, animateEmotes: null, // null: not chosen, so the device's reduced-motion setting decides
   modPresets: { timeouts: [60, 600, 3600, 86400], messageTimeout: 600, reasons: [] } };
 
 const isObj = (v) => !!v && typeof v === "object" && !Array.isArray(v);
@@ -155,9 +156,12 @@ function applySettings() {
   app.classList.toggle("no-badges", settings.showBadges === false);
   app.classList.toggle("font-mono", settings.chatFont === "mono");
   app.classList.toggle("font-serif", settings.chatFont === "serif");
-  for (const t of tabs.values()) t.list.setAttribute("aria-live", settings.announce === false ? "off" : "polite"); // what a screen reader reads out
+  for (const t of tabs.values()) setLive(t);
   applyTheme();
 }
+
+/** Whether a screen reader reads out this chat's new lines: your setting, except while old messages are being filled in. */
+function setLive(tab) { tab.list.setAttribute("aria-live", settings.announce === false || tab.quiet ? "off" : "polite"); }
 
 // ---------- sync between devices ----------
 
@@ -175,7 +179,7 @@ function applySettings() {
 // - `pendingTabs` is another device's tab list and pin, waiting for the next start (tabs aren't
 //   reshuffled while you chat). Until then it is what this device sends, with your changes applied.
 // - `dataOwner` is the account the data in this browser belongs to: see claimData.
-const DEVICE_SETTINGS = ["notify", "sound", "fontSize", "theme", "player", "nativeQuality", "bitsButton", "history", "sync", "showTime", "showBadges", "compact", "zebra", "chatFont", "announce"];
+const DEVICE_SETTINGS = ["notify", "sound", "fontSize", "theme", "player", "nativeQuality", "bitsButton", "history", "sync", "showTime", "showBadges", "compact", "zebra", "chatFont", "announce", "animateEmotes"];
 let syncTimer = null, syncedJson = null, localJson = null, lastPullAt = 0;
 let syncedAt = 0, changedAt = 0, pendingTabs = null;
 let syncPushing = null;  // the push in progress
@@ -422,7 +426,7 @@ function applyTheme() {
   const changed = document.documentElement.dataset.theme !== want; // theme.js set it at load
   document.documentElement.dataset.theme = want;
   document.querySelector('meta[name="theme-color"]').content = want === "light" ? "#ffffff" : want === "contrast" ? "#000000" : "#18181b";
-  if (changed) for (const n of document.querySelectorAll(".name[data-color]")) paintName(n, n.dataset.color);
+  if (changed) for (const n of document.querySelectorAll("[data-color]")) paintName(n, n.dataset.color);
 }
 prefersLight.addEventListener("change", () => { if (settings.theme === "system") applyTheme(); });
 prefersContrast.addEventListener("change", () => { if (settings.theme === "system") applyTheme(); });
@@ -434,6 +438,56 @@ function el(tag, cls, text) {
   if (cls) n.className = cls;
   if (text != null) n.textContent = text;
   return n;
+}
+
+let announceTimer = null;
+/** Says something to a screen reader only. A newer call replaces one still waiting. */
+function announce(text, wait = 50) {
+  clearTimeout(announceTimer);
+  $("announcer").textContent = ""; // (the same words twice are only read again if they went away)
+  if (text) announceTimer = setTimeout(() => { $("announcer").textContent = text; }, wait);
+}
+
+/** Marks a button of a set as the chosen one, for the eye and for a screen reader. */
+function setPressed(b, on) {
+  b.classList.toggle("on", on);
+  b.setAttribute("aria-pressed", String(on));
+}
+
+/** A named set of buttons of which one is on: [label, value] each. */
+function segmented(name, options, value, onPick) {
+  const box = el("div", "seg");
+  box.setAttribute("role", "group");
+  box.setAttribute("aria-label", name);
+  for (const [label, v] of options) {
+    const b = btn(label, () => { onPick(v); for (const x of box.children) setPressed(x, x === b); });
+    setPressed(b, v === value);
+    box.appendChild(b);
+  }
+  return box;
+}
+
+/** Arrow keys, Home, End, Escape and Tab for an open role=menu. Escape gives focus back to the button that opened it. */
+function menuKeys(menu, trigger, close) {
+  const items = () => [...menu.querySelectorAll("[role^=menuitem]")].filter((n) => !n.disabled);
+  menu.addEventListener("keydown", (e) => {
+    if (e.defaultPrevented) return;
+    const list = items(), at = list.indexOf(document.activeElement);
+    const to = { ArrowDown: at + 1, ArrowUp: at < 0 ? -1 : at - 1, Home: 0, End: -1 }[e.key];
+    if (to !== undefined && list.length) { list[(to + list.length) % list.length].focus(); e.preventDefault(); }
+    else if (e.key === "Tab") { trigger.focus(); close(); } // (Tab then goes on from the button)
+  });
+  trigger.addEventListener("keydown", (e) => {
+    if (menu.hidden || e.key !== "ArrowDown") return;
+    items()[0]?.focus();
+    e.preventDefault();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || menu.hidden) return;
+    const at = document.activeElement;
+    close();
+    if (!at || at === document.body || menu.contains(at)) trigger.focus();
+  });
 }
 
 function safeGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
@@ -674,13 +728,16 @@ function openTab(name, focus = true) {
       login: name, broadcaster: null, isMod: null, subIds: [], badges: {}, ext: new Map(), cheermotes: null,
       twitchEmotes: null, unread: 0, mentioned: false, joined: false, chatters: new Map(), loadedExtras: false,
       seen: new Set(), lastTs: 0, gapFrom: null, historyFailed: {}, extLists: [[], [], []], follow: true, lastTop: 0, holding: false,
-      list: el("ul", "messages"), tabEl: null,
+      list: el("ul", "messages"), tabEl: null, row: null, quiet: 0,
     };
     tab.list.hidden = true;
     tab.list.setAttribute("role", "log");
     tab.list.setAttribute("aria-label", "Chat in #" + name);
     tab.list.setAttribute("aria-relevant", "additions");
-    tab.list.setAttribute("aria-live", settings.announce === false ? "off" : "polite");
+    setLive(tab);
+    tab.list.id = "chat-" + name;
+    tab.list.setAttribute("aria-describedby", "chat-keys");
+    watchRows(tab);
     tab.list.addEventListener("scroll", () => {
       const top = tab.list.scrollTop;
       // Our own scrolls only ever go down, so a decrease means the user scrolled up.
@@ -714,6 +771,8 @@ function buildTabEl(tab) {
   const btn = el("button");
   btn.type = "button";
   btn.setAttribute("role", "tab");
+  btn.setAttribute("aria-controls", tab.list.id);
+  btn.setAttribute("aria-keyshortcuts", "Delete"); // closes it (see the tab bar's keys)
   btn.title = "#" + tab.login;
   const dot = el("span", "dot");
   dot.title = "Connecting…";
@@ -732,6 +791,7 @@ function buildTabEl(tab) {
   const close = el("button", "tab-close", "×");
   close.type = "button";
   close.setAttribute("aria-label", "Close " + tab.login);
+  close.tabIndex = -1; // (the Delete key does it; a tap or a screen reader's touch still works)
   close.addEventListener("click", (e) => { e.stopPropagation(); closeTab(tab); });
   wrap.append(btn, close);
   // Drag a tab to reorder (mouse; on touch use the tab menu: long-press a tab).
@@ -755,9 +815,35 @@ function moveTab(tab, index) {
   const all = new Map(tabs);
   tabs.clear();
   for (const l of order) tabs.set(l, all.get(l));
+  const at = document.activeElement;
   for (const t of tabs.values()) $("tabs").appendChild(t.tabEl.wrap);
+  if (at && $("tabs").contains(at) && document.activeElement !== at) at.focus({ preventScroll: true }); // (moving it dropped the focus)
   saveTabs();
 }
+
+// The tab bar is one Tab stop: the open tab, or the one the arrow keys went to. Arrows, Home and End only
+// move the focus; Enter opens the tab and Delete closes it.
+let tabFocus = null;
+const tabOf = (node) => [...tabs.values()].find((t) => t.tabEl.btn === node) || null;
+$("tabs").addEventListener("focusin", (e) => { tabFocus = tabOf(e.target); tabStops(); });
+$("tabs").addEventListener("focusout", (e) => { if (!$("tabs").contains(e.relatedTarget)) { tabFocus = null; tabStops(); } });
+function tabStops() {
+  const stop = (tabFocus && tabs.has(tabFocus.login) && tabFocus) || active || tabs.values().next().value;
+  for (const t of tabs.values()) if (t.tabEl) t.tabEl.btn.tabIndex = t === stop ? 0 : -1;
+}
+$("tabs").addEventListener("keydown", (e) => {
+  const tab = tabOf(e.target);
+  if (!tab || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+  const list = [...tabs.values()], at = list.indexOf(tab), n = list.length;
+  const to = { ArrowRight: at + 1, ArrowLeft: at - 1, Home: 0, End: n - 1 }[e.key];
+  if (to !== undefined) list[(to + n) % n].tabEl.btn.focus();
+  else if (e.key === "Delete") {
+    const next = list[at + 1] || list[at - 1];
+    closeTab(tab);
+    (next ? next.tabEl.btn : $("profile-btn")).focus();
+  } else return;
+  e.preventDefault();
+});
 
 function updateTabEl(tab) {
   const t = tab.tabEl;
@@ -775,6 +861,7 @@ function updateTabEl(tab) {
   t.unread.textContent = tab.unread > 99 ? "99+" : String(tab.unread);
   // A screen reader hears the whole state of the tab, not just its name.
   t.btn.setAttribute("aria-selected", String(tab === active));
+  tabStops();
   t.btn.setAttribute("aria-label", [
     (tab.broadcaster ? tab.broadcaster.name : tab.login),
     tab.stream ? "live, " + tab.stream.viewer_count.toLocaleString() + " viewers" : null,
@@ -876,6 +963,21 @@ function openFollowList() {
 function closeFollowList() {
   show("follow-list", false);
   followIndex = -1;
+  $("channel").setAttribute("aria-expanded", "false");
+  $("channel").removeAttribute("aria-activedescendant");
+}
+
+/** Makes a button in the list one of its choices: the arrow keys in the channel box reach it, Tab doesn't. */
+function followRow(b, c) {
+  b.type = "button";
+  b.tabIndex = -1;
+  b.id = "fl-" + followItems.length;
+  b.dataset.index = String(followItems.length);
+  b.setAttribute("role", "option");
+  b.setAttribute("aria-selected", "false");
+  followItems.push(c);
+  $("follow-list").setAttribute("role", "listbox");
+  return b;
 }
 
 function renderFollowList() {
@@ -884,6 +986,9 @@ function renderFollowList() {
   const match = (c) => !q || c.login.includes(q) || c.name.toLowerCase().includes(q);
   box.replaceChildren();
   box.hidden = false;
+  box.setAttribute("role", "group"); // (a listbox once it has choices)
+  $("channel").setAttribute("aria-expanded", "true");
+  $("channel").removeAttribute("aria-activedescendant");
   followItems = [];
   if (!following) { box.appendChild(el("div", "fl-note", "Loading channels you follow…")); return; }
   if (!following.ok) {
@@ -904,12 +1009,8 @@ function renderFollowList() {
     if (!list.length) return;
     box.appendChild(el("div", "fl-head", title));
     for (const c of list) {
-      const b = row(c);
-      b.type = "button";
-      b.setAttribute("role", "option");
-      b.dataset.index = String(followItems.length);
+      const b = followRow(row(c), c);
       if (tabs.has(c.login)) b.appendChild(el("span", "fl-open", "open"));
-      followItems.push(c);
       box.appendChild(b);
     }
   };
@@ -938,8 +1039,10 @@ function renderFollowList() {
 
 function highlightFollow() {
   const rows = $("follow-list").querySelectorAll(".fl-row");
-  rows.forEach((r, i) => r.classList.toggle("hl", i === followIndex));
-  if (followIndex >= 0) rows[followIndex].scrollIntoView?.({ block: "nearest" });
+  rows.forEach((r, i) => { r.classList.toggle("hl", i === followIndex); r.setAttribute("aria-selected", String(i === followIndex)); });
+  if (followIndex < 0) { $("channel").removeAttribute("aria-activedescendant"); return; }
+  $("channel").setAttribute("aria-activedescendant", rows[followIndex].id);
+  rows[followIndex].scrollIntoView?.({ block: "nearest" });
 }
 
 function pickFollow(i) {
@@ -953,9 +1056,13 @@ function pickFollow(i) {
 }
 
 $("channel").addEventListener("focus", openFollowList);
+$("channel").addEventListener("click", () => { if ($("follow-list").hidden) openFollowList(); }); // (closed with Escape, the box still has the focus)
 $("channel").addEventListener("input", () => { followIndex = -1; renderFollowList(); });
 $("channel").addEventListener("keydown", (e) => {
-  if ($("follow-list").hidden) return;
+  if ($("follow-list").hidden) {
+    if (e.key === "ArrowDown") { openFollowList(); e.preventDefault(); }
+    return;
+  }
   if (e.key === "ArrowDown" || e.key === "ArrowUp") {
     e.preventDefault();
     const n = followItems.length;
@@ -967,10 +1074,17 @@ $("channel").addEventListener("keydown", (e) => {
   } else if (e.key === "Enter" && followIndex >= 0) {
     e.preventDefault();
     pickFollow(followIndex);
-  } else if (e.key === "Escape") {
-    closeFollowList();
-    $("channel").blur();
   }
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape" || $("follow-list").hidden) return;
+  if ($("follow-list").contains(document.activeElement)) $("channel").focus(); // (opens the list, so before closing it)
+  closeFollowList();
+});
+// Tabbing on closes the list, so it doesn't cover what has the focus. (Without a relatedTarget the focus went nowhere:
+// Safari doesn't focus a button you click, and the click on a row is still to come.)
+for (const id of ["join-form", "follow-list"]) $(id).addEventListener("focusout", (e) => {
+  if (e.relatedTarget && !e.relatedTarget.closest("#join-form, #follow-list")) closeFollowList();
 });
 // click, not pointerdown: on a phone, pointerdown is also how scrolling the list starts.
 $("follow-list").addEventListener("click", (e) => {
@@ -1375,6 +1489,17 @@ function mergeHistory(tab, lines, { since = 0, until = Infinity, historical }) {
   return added;
 }
 
+const QUIET_MS = TEST_TIMING.quiet || 1000;
+
+/** Runs `fill`, which puts old messages in the chat, without a screen reader reading them all out: browsers report insertions a little later, so it stays quiet for a moment. */
+function quietly(tab, fill) {
+  tab.quiet++;
+  setLive(tab);
+  try { return fill(); } finally { setTimeout(() => { tab.quiet--; setLive(tab); }, QUIET_MS); }
+}
+function sayLoaded(tab, text) { if (tab === active && settings.announce !== false) announce(text); }
+const countOf = (n, what) => n + " " + what + " message" + (n === 1 ? "" : "s");
+
 /** Keeps what you're reading still while messages are inserted above it. */
 function keepScroll(tab, fn) {
   const list = tab.list;
@@ -1456,7 +1581,7 @@ async function backfill(tab, range) {
       if (tabs.get(tab.login) !== tab || settings.history !== true) return;
       if (!lines) return noteHistoryFailure(tab, "gap", { ...range, soFar: added, note });
       const stick = sticking(tab);
-      keepScroll(tab, () => { added += mergeHistory(tab, lines, { since, until, historical: false }); });
+      keepScroll(tab, () => { added += quietly(tab, () => mergeHistory(tab, lines, { since, until, historical: false })); });
       if (stick) scrollToBottom(tab);
       for (const l of lines) oldest = Math.min(oldest, sentAt(l) || Infinity);
       before = Math.min(...lines.map(receivedAt).filter(Boolean));
@@ -1470,6 +1595,7 @@ async function backfill(tab, range) {
     // (A second of slack: `since` can be the time EventSub gave, which needn't match the history service's to the millisecond.)
     const hole = !early && oldest > since + 1000 && Number.isFinite(oldest);
     if (hole) markHole(tab, oldest - 1, more && (() => backfill(tab, { ...range, before, soFar: added, note })));
+    if (added && !early) sayLoaded(tab, countOf(added, "missed") + " loaded" + (hole ? "; some before that are missing." : "."));
     if (added && marker && marker.isConnected) {
       marker.textContent = note + (hole ? " Caught up on the last " + added + " missed message" + (added === 1 ? "" : "s") + "; some before that are missing."
         : " Caught up on " + added + " missed message" + (added === 1 ? "" : "s") + ".");
@@ -1486,7 +1612,8 @@ async function backfill(tab, range) {
   if (!lines) return;
   const stick = sticking(tab);
   if (tab === active) startupMark("history");
-  mergeHistory(tab, lines, { until, historical: true });
+  const first = quietly(tab, () => mergeHistory(tab, lines, { until, historical: true }));
+  if (first) sayLoaded(tab, countOf(first, "earlier") + " loaded.");
   // What was said between that early request and joining.
   if (ready) {
     const newest = Math.max(0, ...lines.map((l) => (ircToEvent(l) || {}).ts || 0));
@@ -1521,7 +1648,8 @@ async function loadOlder(tab) {
   keepScroll(tab, () => {
     spinner.remove();
     if (!lines) { tab.olderRetryAt = Date.now() + 10000; return; }
-    mergeHistory(tab, lines, { historical: true });
+    const older = quietly(tab, () => mergeHistory(tab, lines, { historical: true }));
+    if (older) sayLoaded(tab, countOf(older, "earlier") + " loaded.");
     tab.historyBefore = Math.min(tab.historyBefore, ...lines.map(receivedAt).filter(Boolean));
     tab.historyDone = lines.length < HISTORY_PAGE;
     placeHistoryDivider(tab);
@@ -1825,6 +1953,27 @@ function addFlag(li, kind, label) {
   li.insertBefore(flag, li.firstChild);
 }
 
+// ---------- moving or still emotes ----------
+
+const calmMotion = matchMedia("(prefers-reduced-motion: reduce)");
+const animateEmotes = () => settings.animateEmotes ?? !calmMotion.matches;
+const movingOf = new Map(); // still picture -> the moving one it stands for
+const noStill = new Set();  // still pictures that turned out not to exist
+
+/** Which picture of an emote to show: `still` (if it has one) when emotes shouldn't move. */
+function emotePicture(url, still) {
+  if (!still || animateEmotes() || noStill.has(still)) return url;
+  movingOf.set(still, url);
+  return still;
+}
+// No still picture after all: the moving one is better than none.
+document.addEventListener("error", (e) => {
+  const url = e.target.tagName === "IMG" && movingOf.get(e.target.src);
+  if (!url) return;
+  noStill.add(e.target.src);
+  e.target.src = url;
+}, true);
+
 // ---------- third-party emotes: 7TV, BTTV, FFZ ----------
 
 const EXT_SOURCES = ["7TV", "BTTV", "FFZ"]; // priority when names collide
@@ -1844,11 +1993,11 @@ const usable = (e) => typeof e.name === "string" && !!e.name && typeof e.url ===
 
 function stvEmotes(list) {
   return items(list).filter((e) => e.data && e.data.host && e.data.host.url).map((e) => ({
-    name: e.name, url: "https:" + e.data.host.url + "/2x.webp", zeroWidth: (e.flags & 1) === 1, source: "7TV",
+    name: e.name, url: "https:" + e.data.host.url + "/2x.webp", still: e.data.animated === true ? "https:" + e.data.host.url + "/2x_static.webp" : "", zeroWidth: (e.flags & 1) === 1, source: "7TV",
   })).filter(usable);
 }
 function bttvEmotes(list) {
-  return items(list).filter((e) => e.id).map((e) => ({ name: e.code, url: "https://cdn.betterttv.net/emote/" + e.id + "/2x.webp", zeroWidth: false, source: "BTTV" })).filter(usable);
+  return items(list).filter((e) => e.id).map((e) => ({ name: e.code, url: "https://cdn.betterttv.net/emote/" + e.id + "/2x.webp", still: e.animated === true ? "https://cdn.betterttv.net/emote/" + e.id + "/static/2x.webp" : "", zeroWidth: false, source: "BTTV" })).filter(usable);
 }
 function ffzEmotes(list) {
   return items(list).map((e) => ({ name: e.code, url: e.images && (e.images["2x"] || e.images["1x"]), zeroWidth: false, source: "FFZ" })).filter(usable);
@@ -1900,8 +2049,8 @@ function cheerFor(tab, prefix, bits) {
   let tier = null;
   for (const t of cm.tiers) if (bits >= t.min_bits && (!tier || t.min_bits > tier.min_bits)) tier = t;
   if (!tier) return null;
-  const imgs = tier.images.dark.animated;
-  return { url: imgs["2"] || imgs["1.5"] || imgs["1"], color: tier.color };
+  const pick = (imgs) => (imgs ? imgs["2"] || imgs["1.5"] || imgs["1"] : "");
+  return { url: emotePicture(pick(tier.images.dark.animated), pick(tier.images.dark.static)), color: tier.color };
 }
 
 function appendCheer(tab, parent, prefix, bits, text) {
@@ -1909,7 +2058,7 @@ function appendCheer(tab, parent, prefix, bits, text) {
   if (!c) { parent.appendChild(document.createTextNode(text)); return; }
   appendEmote(parent, emoteImg(c.url, text, "Cheer", "Bits cheer emote"), false);
   const amount = el("b", "cheer-bits", String(bits));
-  amount.style.color = c.color;
+  paintName(amount, c.color);
   parent.appendChild(amount);
 }
 
@@ -1917,12 +2066,12 @@ function appendCheer(tab, parent, prefix, bits, text) {
 
 // Chat follows new messages only while you're at the very bottom. Any scroll up stops that,
 // so what you're reading (or copying) doesn't move; so does a finger on the chat or text
-// selected in it. Scrolling back to the bottom, or "More messages below", resumes.
+// selected in it, or the keyboard on one of its messages. Scrolling back to the bottom, or "More messages below", resumes.
 const atBottom = (tab) => tab.list.scrollHeight - tab.list.scrollTop - tab.list.clientHeight <= 4;
 
 function sticking(tab) {
   if (tab !== active) return true;
-  if (!tab.follow || tab.holding) return false;
+  if (!tab.follow || tab.holding || inRow(tab) || (emoteTip && emoteTip.back)) return false;
   const sel = getSelection();
   return !(sel && !sel.isCollapsed && tab.list.contains(sel.anchorNode));
 }
@@ -2051,8 +2200,6 @@ function userColor(ev) {
   return DEFAULT_COLORS[Math.abs(h) % DEFAULT_COLORS.length];
 }
 
-function isDark(hex) { return luminance(hex) < 0.06; }
-
 /** `detail` is where it belongs ("this channel's emote", "global"), shown when you tap the emote. */
 function emoteImg(src, name, source, detail) {
   const img = document.createElement("img");
@@ -2109,7 +2256,7 @@ function appendText(tab, parent, text, hasBits) {
       appendLink(parent, link);
       continue;
     }
-    if (e) appendEmote(parent, emoteImg(e.url, part, e.source, tab.ext.has(part) ? "this channel's emote" : "global emote"), e.zeroWidth);
+    if (e) appendEmote(parent, emoteImg(emotePicture(e.url, e.still), part, e.source, tab.ext.has(part) ? "this channel's emote" : "global emote"), e.zeroWidth);
     else if (parent.lastChild && parent.lastChild.nodeType === 3) parent.lastChild.textContent += part;
     else parent.appendChild(document.createTextNode(part));
   }
@@ -2299,7 +2446,7 @@ function renderFragments(tab, parent, fragments, skipPrefix, hasBits, gigantify)
       appendCheer(tab, parent, f.cheermote.prefix, f.cheermote.bits, f.text);
     } else if (f.type === "emote" && f.emote) {
       const giant = k === giantAt;
-      const img = emoteImg("https://static-cdn.jtvnw.net/emoticons/v2/" + f.emote.id + "/default/dark/" + (giant ? "4.0" : "2.0"), f.text, giant ? "Twitch, gigantified" : "Twitch", twitchEmoteDetail(tab, f));
+      const img = emoteImg("https://static-cdn.jtvnw.net/emoticons/v2/" + f.emote.id + (animateEmotes() ? "/default" : "/static") + "/dark/" + (giant ? "4.0" : "2.0"), f.text, giant ? "Twitch, gigantified" : "Twitch", twitchEmoteDetail(tab, f));
       if (giant) img.classList.add("giant");
       appendEmote(parent, img, false);
     } else if (f.type === "gif" && f.gif) {
@@ -2332,27 +2479,57 @@ function nameNode(ev) {
 function paintName(node, color) {
   node.dataset.color = color;
   node.style.color = readableColor(color);
-  node.classList.toggle("dark", !isLightTheme() && isDark(color));
+  node.style.setProperty("--on-tint", readableColor(color, true)); // used on tinted rows (see "Name colors" in app.css)
 }
 
-function luminance(hex) {
-  const n = parseInt(hex.slice(1), 16);
-  const [r, g, b] = [n >> 16, (n >> 8) & 255, n & 255].map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; });
+/** "#rgb", "#rrggbb" or "#rrggbbaa" as [r, g, b, a], each 0-255. */
+function rgba(hex) {
+  let h = hex.trim().slice(1);
+  if (h.length < 6) h = [...h].map((c) => c + c).join("");
+  return [0, 2, 4, 6].map((i) => (i < h.length ? parseInt(h.slice(i, i + 2), 16) : 255));
+}
+const mix = (from, to, part) => from.slice(0, 3).map((v, i) => Math.round(v + (to[i] - v) * part));
+const over = (top, under) => mix(under, top, top[3] / 255); // what a see-through color looks like on another
+
+function luminance(rgb) {
+  const [r, g, b] = rgb.map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; });
   return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+const contrast = (a, b) => (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05); // of two luminances
+
+// Tinted rows: a mention, a highlight, a notice, a deleted message...
+const ROW_TINTS = ["--mention", "--hl-bg", "--points-bg", "--notice", "--raid-bg", "--am-bg", "--first-bg", "--deleted-bg"];
+let nameRules = null; // for one theme: { theme, plain, tinted (the luminance of the hardest background), target, colors }
+
+function rulesForNames() {
+  const theme = document.documentElement.dataset.theme;
+  if (nameRules && nameRules.theme === theme) return nameRules;
+  const css = getComputedStyle(document.documentElement);
+  const panel = rgba(css.getPropertyValue("--panel"));
+  const hardest = (backs) => (theme === "light" ? Math.min : Math.max)(...backs.map(luminance));
+  return (nameRules = {
+    theme, target: theme === "contrast" ? 7.1 : 4.6, colors: new Map(),
+    plain: hardest([panel, over(rgba(css.getPropertyValue("--hover")), panel)].map((c) => c.slice(0, 3))),
+    tinted: hardest(ROW_TINTS.map((v) => over(rgba(css.getPropertyValue(v)), panel))),
+  });
 }
 
 /**
- * On the light theme, darkens bright names (yellow, lime…) just enough to read on white
- * (about 3:1 contrast). The dark theme keeps the real color; very dark names get a glow there.
+ * The color itself if it reads well enough on this theme's rows (4.5:1, High contrast 7:1), else mixed with
+ * just enough white (black on the light theme). `tinted`: for rows with a colored background, which need more.
  */
-function readableColor(hex) {
-  if (!isLightTheme() || !/^#[0-9a-f]{6}$/i.test(hex)) return hex;
-  let n = parseInt(hex.slice(1), 16);
-  let [r, g, b] = [n >> 16, (n >> 8) & 255, n & 255];
-  for (let i = 0; i < 30 && luminance("#" + ((1 << 24) | (r << 16) | (g << 8) | b).toString(16).slice(1)) > 0.3; i++) {
-    r = Math.floor(r * 0.92); g = Math.floor(g * 0.92); b = Math.floor(b * 0.92);
-  }
-  return "#" + ((1 << 24) | (r << 16) | (g << 8) | b).toString(16).slice(1);
+function readableColor(hex, tinted = false) {
+  if (!/^#[0-9a-f]{6}$/i.test(hex)) return hex;
+  const rules = rulesForNames(), key = hex + tinted;
+  let out = rules.colors.get(key);
+  if (out) return out;
+  const back = tinted ? rules.tinted : rules.plain, end = rules.theme === "light" ? [0, 0, 0] : [255, 255, 255], from = rgba(hex);
+  let part = 0;
+  while (part < 1 && contrast(luminance(mix(from, end, part)), back) < rules.target) part += 0.02;
+  out = part ? "#" + mix(from, end, Math.min(1, part)).map((v) => v.toString(16).padStart(2, "0")).join("") : hex;
+  if (rules.colors.size > 5000) rules.colors.clear();
+  rules.colors.set(key, out);
+  return out;
 }
 
 function actionButton(label, onClick, danger) {
@@ -2360,7 +2537,9 @@ function actionButton(label, onClick, danger) {
   b.type = "button";
   b.addEventListener("click", (e) => {
     e.stopPropagation();
-    b.closest(".msg")?.classList.remove("selected");
+    const li = b.closest(".msg");
+    li?.classList.remove("selected");
+    if (li && active && active.row === li && li.contains(document.activeElement)) li.focus({ preventScroll: true }); // (the button is about to disappear)
     onClick();
   });
   return b;
@@ -2438,10 +2617,8 @@ function renderMessage(tab, ev, opts = {}) {
     li.appendChild(from);
   }
   const nm = nameNode(ev);
-  nm.addEventListener("click", (e) => {
-    e.stopPropagation();
-    openUserCard(tab, { id: ev.chatter_user_id, login: ev.chatter_user_login, name: ev.chatter_user_name, color: nm.style.color, badges: ev.badges || [] });
-  });
+  const card = () => openUserCard(tab, { id: ev.chatter_user_id, login: ev.chatter_user_login, name: ev.chatter_user_name, color: nm.dataset.color, badges: ev.badges || [] });
+  nm.addEventListener("click", (e) => { e.stopPropagation(); card(); });
   li.appendChild(nm);
   const tag = userTag(ev.chatter_user_id);
   if (tag) li.appendChild(tag);
@@ -2464,6 +2641,7 @@ function renderMessage(tab, ev, opts = {}) {
 
   const actions = el("div", "actions");
   actions.appendChild(actionButton("Reply", () => setReply({ id: ev.message_id, user: ev.chatter_user_name, text: ev.message.text })));
+  actions.appendChild(actionButton("User", card));
   actions.appendChild(actionButton("Save", () => window.toolsBookmark?.(tab, ev)));
   actions.appendChild(actionButton("Translate", () => window.toolsTranslate?.(tab, ev, li)));
   const target = !mine && tab.broadcaster && ev.chatter_user_id !== tab.broadcaster.id;
@@ -2581,19 +2759,25 @@ function handleEvent(type, ev, ts) {
 
 // ---------- emote tooltip: tap an emote for its name and where it comes from ----------
 
-let emoteTip = null; // { node, img }
+let emoteTip = null; // { node, img, back: the message to return to, if the keyboard opened it }
 
 function hideEmoteTip() {
-  if (emoteTip) emoteTip.node.remove();
+  if (!emoteTip) return;
+  const { node, back } = emoteTip, had = node.contains(document.activeElement);
   emoteTip = null;
+  node.remove();
+  if (had && back && back.isConnected) back.focus({ preventScroll: true });
 }
 
-function showEmoteTip(img) {
+/** `row`: opened from that message's Emotes button, so the tip takes the focus and can go on to its next emote. */
+function showEmoteTip(img, row) {
   if (emoteTip && emoteTip.img === img) { hideEmoteTip(); return; } // tap again to close
   hideEmoteTip();
   const name = img.dataset.emote, source = img.dataset.source, detail = img.dataset.detail;
   const tip = el("div", "emote-tip");
-  tip.setAttribute("role", "tooltip");
+  tip.setAttribute("role", "dialog");
+  tip.setAttribute("aria-label", "Emote " + name + ", " + source + (detail ? ", " + detail : ""));
+  tip.tabIndex = -1;
   const pic = document.createElement("img");
   pic.src = img.src;
   pic.alt = "";
@@ -2606,9 +2790,20 @@ function showEmoteTip(img) {
     tip.appendChild(add);
     tip.appendChild(btn(isFavorite(name) ? "★ Unfavorite" : "☆ Favorite", () => { toggleFavorite(name, img.src); hideEmoteTip(); }, "small"));
   }
+  const others = row ? rowEmotes(row) : [];
+  if (others.length > 1) tip.appendChild(btn("Next emote", () => showEmoteTip(others[(others.findIndex((x) => x.dataset.emote === name) + 1) % others.length], row), "small"));
   document.body.appendChild(tip);
-  emoteTip = { node: tip, img };
+  emoteTip = { node: tip, img, back: row || null };
   placeEmoteTip();
+  if (!row || !emoteTip) return;
+  tip.focus({ preventScroll: true });
+  tip.addEventListener("focusout", (e) => { if (e.relatedTarget && !tip.contains(e.relatedTarget) && emoteTip && emoteTip.node === tip) hideEmoteTip(); });
+}
+
+/** A message's emotes, each once. */
+function rowEmotes(li) {
+  const seen = new Set();
+  return [...li.querySelectorAll(".body .emote-wrap img[data-emote]")].filter((n) => !seen.has(n.dataset.emote) && seen.add(n.dataset.emote));
 }
 
 /** Below the emote if it fits, else above; kept inside the screen. Goes away if the emote scrolled out of view. */
@@ -2640,6 +2835,144 @@ $("chat").addEventListener("click", (e) => {
   const wasSelected = li && li.classList.contains("selected");
   document.querySelectorAll(".msg.selected").forEach((n) => n.classList.remove("selected"));
   if (li && !wasSelected && !e.target.closest(".actions")) li.classList.add("selected");
+});
+
+// ---------- chat by keyboard ----------
+
+// The chat is one Tab stop. Tabbing into it lands on the newest message (or the one you were on); the arrow keys,
+// Home and End move between messages, Enter opens the message's buttons and Escape goes back a step. `tab.row` is
+// the line that has the stop; Tab goes on through its own links and buttons, while those in other lines are skipped.
+// Notices and lines with something to press count as messages here; plain status lines are passed over.
+const rowUsable = (n) => !n.matches(".ignored, .filtered, .bare:has(> .user-text.ignored)") && (n.matches(".msg, .notice, .automod") || !!n.querySelector("a[href], button"));
+const inRow = (tab) => !!tab.row && tab.row.contains(document.activeElement);
+
+function nextRow(n, dir) {
+  do n = dir < 0 ? n.previousElementSibling : n.nextElementSibling; while (n && !rowUsable(n));
+  return n;
+}
+/** The first (1) or last (-1) one. */
+function edgeRow(tab, dir) {
+  const n = dir > 0 ? tab.list.firstElementChild : tab.list.lastElementChild;
+  return n && !rowUsable(n) ? nextRow(n, dir) : n;
+}
+
+/** What can be pressed in a line, apart from the buttons that show once a message is opened. */
+const rowControls = (li) => [...li.querySelectorAll("a[href], button")].filter((n) => !n.closest(".actions"));
+
+/** Whether Tab stops at them. */
+function linkStops(li, on) {
+  for (const a of rowControls(li)) if (on) a.removeAttribute("tabindex"); else a.tabIndex = -1;
+}
+
+/** For copies of messages shown elsewhere: ordinary content again. */
+function withoutStops(node) {
+  for (const n of [node, ...node.querySelectorAll("[tabindex]")]) n.removeAttribute("tabindex");
+  node.removeAttribute("aria-describedby");
+  return node;
+}
+
+/** Gives a message the chat's Tab stop (none: back to the list itself), and the focus if asked. */
+function setRow(tab, li, focus) {
+  const old = tab.row;
+  tab.row = li || null;
+  tab.list.tabIndex = li ? -1 : 0;
+  if (li) { li.tabIndex = 0; linkStops(li, true); }
+  if (focus) (li || tab.list).focus({ preventScroll: true });
+  if (old && old !== li) { linkStops(old, false); old.removeAttribute("tabindex"); old.removeAttribute("aria-describedby"); }
+}
+
+function goToRow(tab, li) {
+  setRow(tab, li, true);
+  li.scrollIntoView({ block: "nearest" });
+}
+
+/** Messages were hidden: if the one with the stop is among them, a neighbour takes over. */
+function settleRow(tab) {
+  const li = tab.row;
+  if (li && !rowUsable(li)) setRow(tab, nextRow(li, 1) || nextRow(li, -1), inRow(tab));
+}
+
+function watchRows(tab) {
+  const list = tab.list;
+  list.tabIndex = 0;
+  let here = false; // the focus is in the chat, or was when what had it went away
+  list.addEventListener("focusin", () => { here = true; });
+  new MutationObserver((changes) => {
+    for (const c of changes) for (const n of c.addedNodes) { // (cards and pictures arrive after their message)
+      const li = n.nodeType === 1 && n.isConnected && n.closest(".messages > li");
+      if (li && li !== tab.row) linkStops(li, false);
+    }
+    if (!tab.row) return;
+    const lost = here && tab === active && !openDialogs.length && document.activeElement === document.body;
+    if (tab.row.isConnected) { if (lost) tab.row.focus({ preventScroll: true }); return; }
+    // Trimmed, or a button that takes its line away: the line that's now in its place takes over.
+    const c = changes.find((x) => [...x.removedNodes].includes(tab.row));
+    let next = c && c.nextSibling && c.nextSibling.isConnected ? c.nextSibling : c && !c.nextSibling ? null : list.firstElementChild;
+    if (next && !rowUsable(next)) next = nextRow(next, 1);
+    setRow(tab, next || edgeRow(tab, -1), lost);
+  }).observe(list, { childList: true, subtree: true });
+  list.addEventListener("focus", () => {
+    if (tab.row || !list.matches(":focus-visible")) return; // (a click on the chat focuses it too)
+    let li = edgeRow(tab, -1);
+    if (!tab.follow) { // scrolled up: the last one in view, so what you're reading stays
+      const bottom = list.getBoundingClientRect().bottom + 1;
+      for (let n = li; n; n = nextRow(n, -1)) if (n.getBoundingClientRect().bottom <= bottom) { li = n; break; }
+    }
+    if (!li) return;
+    li.setAttribute("aria-describedby", "chat-keys");
+    goToRow(tab, li);
+  });
+  list.addEventListener("focusout", (e) => {
+    const to = e.relatedTarget;
+    if (to && !list.contains(to)) here = false;
+    if (!to || !tab.row) return;
+    if (!tab.row.contains(to)) tab.row.classList.remove("selected");
+    // Moved on while the chat was at its newest: start from the newest again next time.
+    if (tab.follow && !list.contains(to) && !to.closest(".sheet-backdrop, .switcher-backdrop, .emote-tip, .tab-menu")) setRow(tab, null);
+  });
+  // Pointing takes over from the keyboard, or the row left behind would keep the chat from following.
+  list.addEventListener("pointerdown", () => { if (tab.row) setRow(tab, null); });
+}
+
+function openRow(li) {
+  const actions = li.querySelector(".actions");
+  if (!actions) { // a notice: its own buttons; a restricted person's line only leads to their card
+    const first = rowControls(li).find((n) => !n.disabled);
+    if (first && !li.matches(".msg")) first.focus({ preventScroll: true }); else li.querySelector(".name")?.click();
+    return;
+  }
+  document.querySelectorAll(".msg.selected").forEach((n) => n.classList.remove("selected"));
+  if (rowEmotes(li).length && !actions.querySelector(".emotes")) {
+    const b = actionButton("Emotes", () => { const list = rowEmotes(li); if (list.length) showEmoteTip(list[0], li); });
+    b.classList.add("emotes");
+    actions.insertBefore(b, actions.children[2]);
+  }
+  li.classList.add("selected");
+  actions.querySelector("button").focus({ preventScroll: true });
+  li.scrollIntoView({ block: "nearest" });
+}
+
+$("chat").addEventListener("keydown", (e) => {
+  const tab = active, li = tab && tab.row;
+  if (!li || !li.contains(e.target) || e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || (e.shiftKey && e.key !== "Tab")) return;
+  const onRow = e.target === li, bar = e.target.closest(".actions");
+  if (e.key === "Escape") {
+    if (emoteTip) return; // (closes first)
+    if (!onRow) { li.focus({ preventScroll: true }); li.classList.remove("selected"); }
+    else if ($("message").isContentEditable && $("message").getClientRects().length) composer.focus();
+    else return;
+  } else if ((e.key === "Enter" || e.key === " ") && onRow) openRow(li);
+  else if (!onRow && ["ArrowLeft", "ArrowRight"].includes(e.key)) {
+    const all = bar ? [...bar.children] : rowControls(li), n = all.length;
+    all[(all.indexOf(e.target) + (e.key === "ArrowRight" ? 1 : -1) + n) % n].focus();
+  } else if (["ArrowUp", "ArrowDown", "Home", "End"].includes(e.key)) {
+    const to = e.key === "Home" ? edgeRow(tab, 1) : e.key === "End" ? edgeRow(tab, -1) : nextRow(li, e.key === "ArrowUp" ? -1 : 1);
+    if (to) goToRow(tab, to);
+    if (to ? to === edgeRow(tab, -1) : e.key === "ArrowDown") { scrollToBottom(tab); show("more", false); }
+    if (!to && e.key === "ArrowUp") return; // (nothing above yet: scroll on, which loads more history)
+  } else return;
+  e.preventDefault();
+  e.stopPropagation(); // one key press, one step: Escape would also leave focus mode
 });
 
 // ---------- raids ----------
@@ -2770,7 +3103,7 @@ function runCommand(tab, text) {
 const TWITCH_GROUPS = ["This channel", "Other channels", "Twitch global", "Other"];
 
 function twitchEmoteUrl(e) {
-  return "https://static-cdn.jtvnw.net/emoticons/v2/" + e.id + "/" + (e.animated ? "animated" : "static") + "/dark/2.0";
+  return "https://static-cdn.jtvnw.net/emoticons/v2/" + e.id + "/" + (e.animated && animateEmotes() ? "animated" : "static") + "/dark/2.0";
 }
 
 function allEmotes(tab) {
@@ -2780,8 +3113,8 @@ function allEmotes(tab) {
   if (tab && tab.twitchEmotes && tab.twitchEmotes.ok) {
     for (const g of TWITCH_GROUPS) for (const e of tab.twitchEmotes.emotes) if (e.group === g) push(e.name, twitchEmoteUrl(e), "Twitch");
   }
-  if (tab) for (const [name, e] of tab.ext) push(name, e.url, e.source);
-  for (const [name, e] of extGlobal) push(name, e.url, e.source);
+  if (tab) for (const [name, e] of tab.ext) push(name, emotePicture(e.url, e.still), e.source);
+  for (const [name, e] of extGlobal) push(name, emotePicture(e.url, e.still), e.source);
   return out;
 }
 
@@ -2798,7 +3131,7 @@ function emoteInChannel(tab, name) {
     if (e) return { name, url: twitchEmoteUrl(e) };
   }
   const ext = findExt(tab, name);
-  return ext ? { name, url: ext.url } : null;
+  return ext ? { name, url: emotePicture(ext.url, ext.still) } : null;
 }
 
 /**
@@ -2874,7 +3207,7 @@ function renderPicker() {
     items = items.filter((e) => match(e.name));
     if (items.length) sections.push([title, items]);
   };
-  const ext = (m, src) => [...m].filter(([, e]) => e.source === src).map(([name, e]) => ({ name, url: e.url }));
+  const ext = (m, src) => [...m].filter(([, e]) => e.source === src).map(([name, e]) => ({ name, url: emotePicture(e.url, e.still) }));
   const tw = (group) => tab && tab.twitchEmotes && tab.twitchEmotes.ok
     ? tab.twitchEmotes.emotes.filter((e) => e.group === group).map((e) => ({ name: e.name, url: twitchEmoteUrl(e) }))
     : [];
@@ -3113,7 +3446,6 @@ function dropChatEmbed(login) {
 
 $("embed-close").addEventListener("click", hideChatEmbed);
 $("embed-modal").addEventListener("click", (e) => { if (e.target === $("embed-modal")) hideChatEmbed(); });
-document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("embed-modal").hidden) hideChatEmbed(); });
 // ---------- autocomplete ----------
 
 let suggestions = [];
@@ -3168,30 +3500,50 @@ function updateSuggest() {
   suggestStrong = !!w && /^[:@]/.test(w.text);
   suggestIndex = 0;
   renderSuggest();
+  const n = suggestions.length;
+  if (n && !$("suggest").hidden && n !== suggestSaid) announce(n + (n === 1 ? " suggestion. " : " suggestions. ") + (suggestStrong ? "Enter or Tab" : "Tab") + " inserts the chosen one.", QUIET_MS / 2);
+  suggestSaid = n;
+}
+let suggestSaid = 0; // how many a screen reader was told about
+
+/** Tells a screen reader which suggestion is highlighted (none: the list is closed). */
+function markSuggestion(row) {
+  if (row) $("message").setAttribute("aria-activedescendant", row.id);
+  else $("message").removeAttribute("aria-activedescendant");
 }
 
 function renderSuggest() {
   const box = $("suggest");
-  if (!suggestions.length) { box.hidden = true; return; }
+  if (!suggestions.length) { box.hidden = true; markSuggestion(null); return; }
   closePicker();
   box.replaceChildren();
   suggestions.forEach((s, i) => {
     const row = el("div", "row" + (i === suggestIndex ? " hl" : ""));
     row.dataset.index = String(i);
+    row.id = "sg-" + i;
+    row.setAttribute("role", "option");
+    row.setAttribute("aria-selected", String(i === suggestIndex));
+    row.setAttribute("aria-label", (s.user || s.name) + ", " + (s.user ? "chatter" : s.source));
     if (s.user) row.appendChild(el("span", "avatar", "@"));
     else row.appendChild(emoteImg(s.url, s.name, s.source));
     row.appendChild(el("span", null, s.user || s.name));
     row.appendChild(el("span", "src", s.user ? "chatter" : s.source));
     box.appendChild(row);
   });
-  box.appendChild(el("div", "hint", coarse ? "Tap to insert" : (suggestStrong ? "Tab or Enter" : "Tab") + " to insert · ↑↓ to choose · Esc to close"));
+  const hint = el("div", "hint", coarse ? "Tap to insert" : (suggestStrong ? "Tab or Enter" : "Tab") + " to insert · ↑↓ to choose · Esc to close");
+  hint.setAttribute("aria-hidden", "true"); // (not a choice; it's said when the list opens)
+  box.appendChild(hint);
   box.hidden = false;
   const hl = box.querySelector(".row.hl");
+  markSuggestion(hl);
   if (hl) hl.scrollIntoView?.({ block: "nearest" });
 }
 
 function closeSuggest() {
   suggestions = [];
+  if (suggestSaid) announce("");
+  suggestSaid = 0;
+  markSuggestion(null);
   show("suggest", false);
 }
 
@@ -3915,6 +4267,8 @@ async function renderVideoNow() {
     Element.prototype.setAttribute = setAttr;
   }
   playerChannel = channel;
+  const frame = host.querySelector("iframe");
+  if (frame && !frame.title) frame.title = "Twitch video player"; // (its name for a screen reader)
   player.addEventListener(Twitch.Player.PLAYBACK_BLOCKED, () => {
     player.setMuted(true);
     player.play();
@@ -4455,19 +4809,28 @@ function fmtMinutes(m) {
   return m + "m";
 }
 
-/** A stream title too long for its space scrolls back and forth (slowly) instead of being cut off. */
+/**
+ * A stream title too long for its space slides to its end and back once (slowly), then rests with its end cut
+ * off; pointing at it or focusing it slides it again. The info bar is redrawn often, so the slide picks up
+ * where it was instead of starting over.
+ */
+let titleSlide = { text: "", since: 0 };
 function fitTitle() {
   const t = document.querySelector("#live .title");
   if (!t) return;
   const inner = t.firstElementChild;
-  t.classList.remove("scrolls");
+  t.classList.remove("scrolls", "rested");
   const over = inner.scrollWidth - t.clientWidth;
-  if (over > 2) {
-    t.style.setProperty("--shift", -over + "px");
-    t.style.setProperty("--dur", Math.max(4, Math.round(over / 25)) + "s");
-    t.classList.add("scrolls");
-  }
+  if (over <= 2) return;
+  if (titleSlide.text !== inner.textContent) titleSlide = { text: inner.textContent, since: performance.now() };
+  const secs = Math.max(4, Math.round(over / 25)), gone = (performance.now() - titleSlide.since) / 1000;
+  t.style.setProperty("--shift", -over + "px");
+  t.style.setProperty("--dur", secs + "s");
+  t.style.setProperty("--wait", 1.5 - gone + "s");
+  t.classList.add("scrolls");
+  t.classList.toggle("rested", gone > 1.5 + 2 * secs);
 }
+$("live").addEventListener("animationend", (e) => { if (e.animationName === "title-scroll") e.target.parentElement.classList.add("rested"); });
 new ResizeObserver(() => fitTitle()).observe($("live"));
 
 /** "2h14" / "37m": how long the stream has been live, for the info bar. */
@@ -4478,6 +4841,7 @@ function uptimeLabel(iso) {
 
 function renderInfo() {
   const tab = active;
+  $("chat-heading").textContent = tab ? "Chat: " + (tab.broadcaster ? tab.broadcaster.name : tab.login) : "Chat";
   if (!tab || !tab.broadcaster) { show("infobar", false); return; }
   show("infobar", true);
   const live = $("live");
@@ -4554,6 +4918,7 @@ function renderHeld(tab, ev) {
   li.appendChild(body);
   const actions = el("div", "am-actions");
   const decide = async (allow) => {
+    if (actions.contains(document.activeElement)) li.focus({ preventScroll: true }); // (from the keyboard: the buttons stop working now)
     actions.querySelectorAll("button").forEach((b) => (b.disabled = true));
     const r = await api("/api/chat/automod", { msg_id: ev.message_id, allow });
     if (!r.ok) {
@@ -4664,7 +5029,7 @@ async function loadBrowse(reset) {
   b.loading = false;
   renderBrowse();
   // The button that was pressed is gone: carry on from the first new item.
-  if (fromButton && !b.player && b.items[had] && document.activeElement === document.body) b.view.cards.get(b.items[had]).querySelector("button")?.focus({ preventScroll: true });
+  if (fromButton && !b.player && b.items[had] && (document.activeElement === document.body || document.activeElement === $("browse-close"))) b.view.cards.get(b.items[had]).querySelector("button")?.focus({ preventScroll: true });
 }
 
 const embedParams = (extra) => new URLSearchParams({ ...extra, parent: location.hostname, autoplay: "true" });
@@ -4737,8 +5102,9 @@ function browseCard(b, item) {
   return row;
 }
 
-function dropdown(options, value, onChange) {
+function dropdown(options, value, onChange, name) {
   const sel = document.createElement("select");
+  if (name) sel.setAttribute("aria-label", name);
   for (const [v, label] of options) {
     const o = document.createElement("option");
     o.value = v;
@@ -4842,10 +5208,13 @@ function renderBrowse() {
   if (b.player) {
     if (v.playing === b.player) return; // already on: a new player would start over
     v.playing = b.player;
+    const had = body.contains(document.activeElement);
     body.replaceChildren(...renderPlayer(b));
+    if (had) body.querySelector(".browse-actions button").focus({ preventScroll: true }); // Back
     sheet.scrollTop = 0;
     return;
   }
+  const watched = body.contains(document.activeElement) ? v.playing : null;
   v.playing = null;
 
   if (b.mine) {
@@ -4856,22 +5225,24 @@ function renderBrowse() {
     v.clipper.update?.();
     if (!v.tabs) {
       v.tabs = el("div", "browse-tabs seg");
+      v.tabs.setAttribute("role", "group");
+      v.tabs.setAttribute("aria-label", "What to show");
       for (const [mode, label] of BROWSE_MODES) {
         const t = btn(label, () => { if (b.mode !== mode) { b.mode = mode; loadBrowse(true); } }, "ghost small");
         t.dataset.mode = mode;
         v.tabs.appendChild(t);
       }
     }
-    for (const t of v.tabs.children) t.classList.toggle("on", t.dataset.mode === b.mode);
+    for (const t of v.tabs.children) setPressed(t, t.dataset.mode === b.mode);
     if (v.filterFor !== b.mode) {
       v.filterFor = b.mode;
       const filter = v.filter = el("div", "browse-filter");
       if (b.mode === "schedule") {
         filter.append("Upcoming streams, in your time zone");
       } else if (b.mode === "clips") {
-        filter.append("Most viewed from", dropdown(CLIP_PERIODS, b.period, (p) => { b.period = p; loadBrowse(true); }));
+        filter.append("Most viewed from", dropdown(CLIP_PERIODS, b.period, (p) => { b.period = p; loadBrowse(true); }, "Most viewed from"));
       } else {
-        filter.append("Sort", dropdown([["time", "Newest"], ["views", "Most viewed"]], b.sort, (o) => { b.sort = o; loadBrowse(true); }));
+        filter.append("Sort", dropdown([["time", "Newest"], ["views", "Most viewed"]], b.sort, (o) => { b.sort = o; loadBrowse(true); }, "Sort"));
       }
     }
   }
@@ -4892,6 +5263,7 @@ function renderBrowse() {
   } else if (!b.items.length) parts.push(el("div", "browse-note", b.mine ? "You haven't made any clips with Yappa yet." : b.mode === "schedule" ? "No streams scheduled." : "Nothing here yet."));
   setChildren(v.list, parts);
   setChildren(body, b.mine ? [v.note, v.list] : [v.clipper, v.tabs, v.filter, v.list]);
+  if (watched) v.cards.get(watched)?.querySelector("button")?.focus({ preventScroll: true }); // back from the player
   sheet.scrollTop = scroll;
 }
 
@@ -4976,7 +5348,6 @@ function announceClip(tab, clip, editUrl, posted) {
 $("clips-btn").addEventListener("click", openBrowse);
 $("browse-close").addEventListener("click", closeBrowse);
 $("browse-modal").addEventListener("click", (e) => { if (e.target === $("browse-modal")) closeBrowse(); });
-document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("browse-modal").hidden) closeBrowse(); });
 
 // ---------- search / filter ----------
 
@@ -5035,6 +5406,7 @@ function applyFilter() {
   }
   updateSearchOlder();
   for (const n of active.list.children) filterNode(n);
+  settleRow(active);
   countMatches();
   scrollToBottom(active);
 }
@@ -5067,39 +5439,85 @@ function openSheet(...children) {
 }
 function closeSheet() { show("sheet", false); $("sheet-body").replaceChildren(); }
 
-// Keyboard and screen-reader behaviour for the sheet: focus moves into it when it opens, Tab stays
-// inside, it's named after its heading, and closing returns focus to where you were.
-(() => {
-  const sheet = $("sheet");
+// Keyboard and screen-reader behaviour of the windows (this sheet, Clips & VODs, Twitch's chat): focus moves in
+// when one opens, Tab stays inside, Escape closes the top one, and closing it returns focus to where you were.
+// Everything behind is inert: a Tab trap can't see keys pressed inside a Twitch iframe. show() calls the hook, so
+// by the time show(id, false) returns the page takes focus again.
+const openDialogs = []; // oldest first; the last is on top
+const topDialog = () => openDialogs[openDialogs.length - 1];
+const focusable = (n) => !!n && n !== document.body && n.isConnected && !n.disabled && n.getClientRects().length > 0;
+
+function manageDialog(id, closeId, close) {
+  const backdrop = $(id), box = backdrop.querySelector(".sheet"), closeBtn = $(closeId);
   let opener = null;
+  const relabel = () => { // (the others are named by aria-labelledby)
+    if (box.hasAttribute("aria-labelledby")) return;
+    const h = box.querySelector("h2"), name = h ? h.textContent : "Panel";
+    if (box.getAttribute("aria-label") !== name) box.setAttribute("aria-label", name);
+  };
+  const enter = () => closeBtn.focus({ preventScroll: true });
   // (the contents of a closed <details> still report layout boxes, but can't be tabbed to)
-  const inClosedDetails = (n) => { for (let p = n.parentElement; p && p !== sheet; p = p.parentElement) if (p.tagName === "DETAILS" && !p.open && !(n.tagName === "SUMMARY" && n.parentElement === p)) return true; return false; };
-  const focusables = () => [...sheet.querySelectorAll("button, a[href], input, select, textarea, summary, [tabindex]")]
-    .filter((n) => !n.disabled && (n.tabIndex >= 0 || n.tagName === "SUMMARY") && n.getClientRects().length && !n.closest("[hidden]") && !inClosedDetails(n));
-  new MutationObserver(() => {
-    if (!sheet.hidden) {
-      if (!sheet.contains(document.activeElement)) { opener = document.activeElement; $("sheet-close").focus(); }
-      const h = sheet.querySelector("h2");
-      sheet.querySelector(".sheet").setAttribute("aria-label", h ? h.textContent : "Panel");
-    } else if (opener) {
-      // (not into the message box on a phone: that would pop the keyboard up)
-      const back = opener !== document.body && opener.getClientRects().length ? opener : $("profile-btn"); // (a menu item that closed itself can't take it)
-      if (!(coarse && back.isContentEditable)) try { back.focus(); } catch {}
+  const inClosedDetails = (n) => { for (let p = n.parentElement; p && p !== box; p = p.parentElement) if (p.tagName === "DETAILS" && !p.open && !(n.tagName === "SUMMARY" && n.parentElement === p)) return true; return false; };
+  const dialog = {
+    backdrop, box, close, enter,
+    stops: () => [...box.querySelectorAll("button, a[href], input, select, textarea, summary, iframe, [tabindex]")]
+      .filter((n) => (n.tabIndex >= 0 || n.tagName === "SUMMARY") && focusable(n) && !inClosedDetails(n)),
+  };
+  dialogHooks[id] = (on) => {
+    const at = openDialogs.indexOf(dialog);
+    if (on) {
+      relabel();
+      if (at >= 0 && topDialog() === dialog) return;
+      if (at >= 0) openDialogs.splice(at, 1); else opener = document.activeElement;
+      openDialogs.push(dialog);
+      stackDialogs();
+      enter();
+    } else if (at >= 0) {
+      const mine = !focusable(document.activeElement) || box.contains(document.activeElement); // (else something on top of it has the focus)
+      openDialogs.splice(at, 1);
+      stackDialogs();
+      if (mine) giveBack(opener);
       opener = null;
     }
-  }).observe(sheet, { attributes: true, attributeFilter: ["hidden"] });
-  sheet.addEventListener("keydown", (e) => {
-    if (e.key !== "Tab") return;
-    const list = focusables();
-    if (!list.length) return;
-    const first = list[0], last = list[list.length - 1];
-    if (e.shiftKey && (document.activeElement === first || !sheet.contains(document.activeElement))) { last.focus(); e.preventDefault(); }
-    else if (!e.shiftKey && document.activeElement === last) { first.focus(); e.preventDefault(); }
-  });
-})();
+  };
+  // New content in an open window: its name may have changed, and what had the focus may be gone.
+  new MutationObserver(() => {
+    if (backdrop.hidden) return;
+    relabel();
+    if (topDialog() === dialog && (!document.activeElement || document.activeElement === document.body)) enter();
+  }).observe(box, { childList: true, subtree: true });
+}
+
+function stackDialogs() {
+  openDialogs.forEach((d, i) => { d.backdrop.style.zIndex = String(50 + i); d.backdrop.inert = i < openDialogs.length - 1; });
+  for (const n of [document.querySelector(".app"), $("focus-exit")]) n.inert = openDialogs.length > 0;
+}
+
+function giveBack(opener) {
+  const under = topDialog();
+  let to = opener;
+  // A menu item that closed itself, or a message that went away, can't take it.
+  if (!focusable(to)) to = to && to.closest(".msg") && active && focusable(active.row) ? active.row : $("profile-btn");
+  if (under && !under.box.contains(to)) { under.enter(); return; }
+  // (not into the message box on a phone: that would pop the keyboard up)
+  if (!(coarse && to.isContentEditable)) to.focus({ preventScroll: true });
+}
+
+manageDialog("sheet", "sheet-close", closeSheet);
+manageDialog("browse-modal", "browse-close", closeBrowse);
+manageDialog("embed-modal", "embed-close", hideChatEmbed);
+document.addEventListener("keydown", (e) => {
+  const d = topDialog();
+  if (!d) return;
+  if (e.key === "Escape") { d.close(); return; }
+  if (e.key !== "Tab") return;
+  const at = document.activeElement, inside = d.box.contains(at);
+  if (!inside && focusable(at)) return; // something on top of it (the quick switcher)
+  const list = d.stops(), first = list[0], last = list[list.length - 1];
+  if (e.shiftKey ? !inside || at === first : !inside || at === last) { (e.shiftKey ? last : first).focus(); e.preventDefault(); }
+});
 $("sheet-close").addEventListener("click", closeSheet);
 $("sheet").addEventListener("click", (e) => { if (e.target === $("sheet")) closeSheet(); });
-document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("sheet").hidden) closeSheet(); });
 
 function btn(label, onClick, cls) {
   const b = el("button", cls || "ghost", label);
@@ -5193,7 +5611,7 @@ async function openUserCard(tab, u) {
   avatar.alt = "";
   const names = el("div");
   const nm = el("div", "card-name", u.name);
-  nm.style.color = u.color || "";
+  if (u.color) paintName(nm, u.color);
   names.append(nm, el("div", "hint", "@" + (u.login || u.name.toLowerCase())));
   head.append(avatar, names);
 
@@ -5244,7 +5662,7 @@ async function openUserCard(tab, u) {
     const time = li.querySelector(".time");
     row.appendChild(el("span", "time", time ? time.textContent : ""));
     const body = li.querySelector(".body");
-    if (body) row.appendChild(body.cloneNode(true));
+    if (body) row.appendChild(withoutStops(body.cloneNode(true)));
     if (li.classList.contains("deleted")) row.appendChild(el("span", "hint", " (deleted)"));
     msgs.appendChild(row);
   }
@@ -5276,6 +5694,7 @@ function isHidden(id) { return settings.hidden.some((h) => h.id === id) || (sett
 function refreshHidden() {
   document.querySelectorAll(".msg[data-user], .user-text[data-user], .quote[data-user]").forEach((n) => n.classList.toggle("ignored", isHidden(n.dataset.user) || !!n.dataset.muted));
   if (active && filterText) for (const n of active.list.children) filterNode(n); // (a search only finds what you can see)
+  for (const t of tabs.values()) settleRow(t);
   updateSearchCount();
 }
 
@@ -5315,13 +5734,18 @@ function normLogin(u) { return String(u || "").trim().replace(/^@/, "").toLowerC
 function chanSetting(login) { return (settings.channels && settings.channels[login]) || {}; }
 
 const NOTE_COLORS = ["#ff4d4d", "#ff9f1a", "#f2d600", "#2ecc71", "#3aa0ff", "#b36bff"];
+const NOTE_COLOR_NAMES = ["Red", "Orange", "Yellow", "Green", "Blue", "Purple"];
 
 /** Your private label for someone, shown after their name wherever they chat. */
 function userTag(id) {
   const n = settings.notes && settings.notes[id];
   if (!n || !(n.label || n.note)) return null;
   const t = el("span", "user-tag", n.label || "note");
-  if (n.color) t.style.setProperty("--tag", n.color);
+  if (n.color) {
+    t.style.setProperty("--tag", n.color);
+    const back = luminance(rgba(n.color).slice(0, 3));
+    if (contrast(back, 0) > contrast(back, 1)) t.classList.add("dark-text");
+  }
   t.title = n.note || n.label;
   return t;
 }
@@ -5476,7 +5900,7 @@ function closeAccountMenu() {
   $("profile-btn").setAttribute("aria-expanded", "false");
 }
 
-function toggleAccountMenu() {
+function toggleAccountMenu(e) {
   const menu = $("account-menu");
   if (!menu.hidden) { closeAccountMenu(); return; }
   const tw = status && status.twitch;
@@ -5498,7 +5922,11 @@ function toggleAccountMenu() {
     const b = el("button", cls || null, label);
     b.type = "button";
     b.setAttribute("role", "menuitem");
-    b.addEventListener("click", () => { closeAccountMenu(); onClick(); });
+    b.addEventListener("click", () => {
+      if (menu.contains(document.activeElement)) $("profile-btn").focus(); // (the item is about to disappear)
+      closeAccountMenu();
+      onClick();
+    });
     return b;
   };
   menu.replaceChildren(
@@ -5510,11 +5938,12 @@ function toggleAccountMenu() {
   );
   show("account-menu", true);
   $("profile-btn").setAttribute("aria-expanded", "true");
+  if (e && e.detail === 0) menu.querySelector("button").focus(); // opened with a key
 }
 
 $("profile-btn").addEventListener("click", toggleAccountMenu);
 document.addEventListener("pointerdown", (e) => { if (!$("account-menu").hidden && !e.target.closest("#account-menu, #profile-btn")) closeAccountMenu(); });
-document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("account-menu").hidden) closeAccountMenu(); });
+menuKeys($("account-menu"), $("profile-btn"), closeAccountMenu);
 
 // ---------- settings backup ----------
 
@@ -5706,33 +6135,11 @@ function openSettings(wantGroup) {
   muteIn.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); addMuteBtn.click(); } });
   addMute.append(muteIn, addMuteBtn);
 
-  const seg = el("div", "seg");
-  for (const [label, px] of [["S", 13], ["M", 14], ["L", 16], ["XL", 18]]) {
-    const b = btn(label, () => { settings.fontSize = px; saveSettings(); seg.querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b)); });
-    if (settings.fontSize === px) b.classList.add("on");
-    seg.appendChild(b);
-  }
-
-  const playerSeg = el("div", "seg");
-  for (const [label, value] of [["Twitch player", "embed"], ["Native (HLS)", "native"]]) {
-    const b = btn(label, () => { setPlayer(value); playerSeg.querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b)); });
-    if ((settings.player || "embed") === value) b.classList.add("on");
-    playerSeg.appendChild(b);
-  }
-
-  const bitsSeg = el("div", "seg");
-  for (const [label, value] of [["Twitch", "twitch"], ["Chat embed (experimental)", "embed"]]) {
-    const b = btn(label, () => { settings.bitsButton = value; saveSettings(); bitsSeg.querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b)); });
-    if ((settings.bitsButton || "twitch") === value) b.classList.add("on");
-    bitsSeg.appendChild(b);
-  }
-
-  const themeSeg = el("div", "seg");
-  for (const [label, value] of [["Dark", "dark"], ["Light", "light"], ["High contrast", "contrast"], ["Match device", "system"]]) {
-    const b = btn(label, () => { settings.theme = value; saveSettings(); themeSeg.querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b)); });
-    if ((settings.theme || "dark") === value) b.classList.add("on");
-    themeSeg.appendChild(b);
-  }
+  const seg = segmented("Chat text size", [["S", 13], ["M", 14], ["L", 16], ["XL", 18]], settings.fontSize, (px) => { settings.fontSize = px; saveSettings(); });
+  ["Small", "Medium", "Large", "Extra large"].forEach((name, i) => { seg.children[i].title = name; });
+  const playerSeg = segmented("Video player", [["Twitch player", "embed"], ["Native (HLS)", "native"]], settings.player || "embed", setPlayer);
+  const bitsSeg = segmented("Bits and channel points", [["Twitch", "twitch"], ["Chat embed (experimental)", "embed"]], settings.bitsButton || "twitch", (v) => { settings.bitsButton = v; saveSettings(); });
+  const themeSeg = segmented("Theme", [["Dark", "dark"], ["Light", "light"], ["High contrast", "contrast"], ["Match device", "system"]], settings.theme || "dark", (v) => { settings.theme = v; saveSettings(); });
 
   // Moderator presets: quick timeout lengths, the message menu's timeout, and reasons.
   const presetsBox = el("div", "mod-presets");
@@ -5852,10 +6259,12 @@ function openSettings(wantGroup) {
   };
 
   group("color", "Chat color", "Change it every message", [item(null, color, cyclerEl)]);
-  group("chat", "Chat", "History, GIFs, clips, raids", [
+  group("chat", "Chat", "History, GIFs, emotes, clips, raids", [
     item("Chat history", historyRow),
     item("GIFs", row("Show GIFs", checkbox(settings.gifs !== false, (c) => { settings.gifs = c.checked; saveSettings(); }),
       "Tier 2 and 3 subscribers can send GIFs. They're big and animated, so turn this off to get a link instead (applies to new messages).")),
+    item("Emotes", row("Animate emotes", checkbox(animateEmotes(), (c) => { settings.animateEmotes = c.checked; saveSettings(); composer.refresh(); }),
+      "Turn this off for still pictures, where the emote has one (applies to new messages). Until you choose, it follows this device's reduced-motion setting. Saved per device.")),
     item("Clips", row("Post new clips in chat", checkbox(settings.postClips !== false, (c) => { settings.postClips = c.checked; saveSettings(); }),
       "When you create a clip with Yappa (the clapper button in the info bar), send its link to the channel's chat as you.")),
     item("Link previews",
@@ -5979,6 +6388,9 @@ if (vv) {
     const h = Math.round(vv.height * vv.scale) + "px";
     const t = vv.offsetTop && vv.scale < 1.01 ? "translateY(" + vv.offsetTop + "px)" : "";
     if (h === height && t === shift) return;
+    // (a class, not a media query: on an iPhone the keyboard only shrinks the visual viewport)
+    app.classList.toggle("short", parseInt(h) < 480);
+    app.classList.toggle("tiny", parseInt(h) < 300);
     const stick = active && sticking(active);
     app.style.setProperty("--app-height", (height = h));
     app.style.transform = shift = t;

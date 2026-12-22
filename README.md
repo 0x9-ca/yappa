@@ -112,8 +112,11 @@ WebSocket and Helix API, and it runs as a web app you can install on your phone 
   permission is for and a reconnect link), recent failed requests and startup timings, with a copy button.
 - Accessibility: a **high-contrast** theme (also picked by "Match device" when the device asks for more
   contrast), tabs and chat exposed to screen readers as a tab list and labelled logs (with an option to stop them
-  announcing every message), sheets that take focus, keep it inside and give it back, and a test that every
-  control has a name.
+  announcing every message), windows and menus that take focus, keep it inside and give it back, and names whose
+  colors are lightened or darkened just enough to read. The chat works from the keyboard: Tab into it, the arrow
+  keys go from message to message and Enter opens a message's buttons (reply, user card, emotes, moderation).
+  Animated emotes can be shown as still pictures. Tests measure the text contrast in all three themes and check
+  that every control has a name.
 - Light, dark and high-contrast themes, compact or shaded rows, hidden times or badges, monospace or serif font. Settings is a short list of collapsible sections with a search box.
 - **Focus mode** (Alt+F, the account menu or the quick switcher) hides everything but the tabs and the chat for
   reading; a button (or Esc) brings it back.

@@ -306,9 +306,12 @@ function renderMod() {
   root.dataset.modtools = "1";
   root.appendChild(el("h2", null, "Mod tools: #" + mt.channel.broadcaster.name));
   const tabs = el("div", "browse-tabs");
+  tabs.setAttribute("role", "group");
+  tabs.setAttribute("aria-label", "Moderator tools");
   for (const [id, label] of [["modes", "Chat modes"], ["announce", "Announce"], ["shout", "Shoutout"], ["terms", "Blocked terms"], ["banned", "Banned"], ["shield", "Shield Mode"], ["unbans", unbansLabel()], ["chatters", "Chatters"]]) {
     if (id === "banned" && !ownChannel(mt.channel)) continue;
     const b = btn(label, () => { mt.tab = id; mt.err = mt.note = ""; renderMod(); loadMod(id); }, mt.tab === id ? "on" : "");
+    b.setAttribute("aria-pressed", String(mt.tab === id));
     if (id === "unbans") b.id = "mod-unbans-tab";
     tabs.appendChild(b);
   }
@@ -474,7 +477,7 @@ function showWithheld(tab, ev) {
   li.dataset.ts = String(line.ts);
   markHidden(li, line, tab.login);
   const name = nameNode(line);
-  name.addEventListener("click", (e) => { e.stopPropagation(); openUserCard(tab, { id: ev.user_id, login: ev.user_login, name: line.chatter_user_name, color: name.style.color, badges: [] }); });
+  name.addEventListener("click", (e) => { e.stopPropagation(); openUserCard(tab, { id: ev.user_id, login: ev.user_login, name: line.chatter_user_name, color: name.dataset.color, badges: [] }); });
   const tag = userTag(ev.user_id), body = el("span", "body");
   renderFragments(tab, body, line.message.fragments, false);
   li.append(el("span", "time", timeLabel(line.ts)), name, ...(tag ? [tag] : []), document.createTextNode(": "), body);
@@ -862,11 +865,9 @@ window.toolsFollowExtra = (q, box) => {
     if (!r.ok || !r.channels.length || $("follow-list").hidden || normalizeChannel($("channel").value) !== q) return;
     box.appendChild(el("div", "fl-head", "On Twitch"));
     for (const c of r.channels.slice(0, 6)) {
-      const b = el("button", "fl-row" + (c.live ? " live" : ""));
-      b.type = "button";
+      const b = followRow(el("button", "fl-row" + (c.live ? " live" : "")), c); // (picked like the rows above it)
       b.dataset.find = c.login;
       b.append(el("span", c.live ? "dot" : "dot off"), el("span", "fl-name", c.name), el("span", "fl-sub", c.live ? (c.game || "") : "offline"));
-      b.addEventListener("click", () => { closeFollowList(); $("channel").value = ""; openTab(c.login); });
       box.appendChild(b);
     }
   }, (window.__timing || {}).find || 350);
@@ -930,6 +931,7 @@ function combinedLine(tab, li) {
   const c = li.cloneNode(true);
   c.querySelectorAll(".actions, .clip-card").forEach((n) => n.remove());
   c.classList.remove("selected", "filtered");
+  withoutStops(c);
   const pill = el("span", "shared-pill", tab.broadcaster ? tab.broadcaster.name : tab.login);
   c.insertBefore(pill, c.querySelector(".time") ? c.querySelector(".time").nextSibling : c.firstChild);
   c.dataset.channel = tab.login;
@@ -1176,7 +1178,7 @@ function openShortcuts() {
   for (const [keys, what] of [
     ["Alt + 1 … 9", "Go to that tab"], ["Alt + ←  /  →", "Previous / next tab"], ["Alt + W", "Close this tab"],
     ["Alt + V", "Show or hide the video"], ["Alt + F", "Focus mode: just the chat and tabs"], ["Alt + M", "Mentions"], ["Alt + A", "All chats in one feed"],
-    ["Ctrl + K  (⌘ K)", "Quick switcher: tabs, channels, settings, actions"], ["/", "Jump to the message box"], ["?", "This list"], ["Esc", "Close a sheet or menu"],
+    ["Ctrl + K  (⌘ K)", "Quick switcher: tabs, channels, settings, actions"], ["Tab, then ↑  /  ↓", "Go through the chat's messages; Enter opens a message's buttons"], ["/", "Jump to the message box"], ["?", "This list"], ["Esc", "Close a sheet or menu"],
   ]) {
     const r = el("div", "row");
     r.append(el("kbd", null, onMac() ? keys.replace("Alt", "Option") : keys), el("span", null, what));
@@ -1323,12 +1325,15 @@ function openNoteEditor(tab, u) {
   root.append(el("h2", null, "Note on " + u.name), el("p", "hint", "Only you see this. It shows after their name in every chat and syncs to your other devices."));
   root.appendChild(textBox(draft.label, 16, "Label, e.g. regular, mod friend, spammer", (v) => { draft.label = v; }));
   const sw = el("div", "swatches");
+  sw.setAttribute("role", "group");
+  sw.setAttribute("aria-label", "Label color");
   for (const c of NOTE_COLORS) {
-    const b = el("button", "swatch" + (c === draft.color ? " on" : ""));
+    const b = el("button", "swatch");
+    setPressed(b, c === draft.color);
     b.type = "button";
     b.style.background = c;
-    b.setAttribute("aria-label", "Color " + c);
-    b.addEventListener("click", () => { draft.color = c; sw.querySelectorAll(".swatch").forEach((x) => x.classList.toggle("on", x === b)); });
+    b.setAttribute("aria-label", NOTE_COLOR_NAMES[NOTE_COLORS.indexOf(c)]);
+    b.addEventListener("click", () => { draft.color = c; sw.querySelectorAll(".swatch").forEach((x) => setPressed(x, x === b)); });
     sw.appendChild(b);
   }
   root.appendChild(sw);

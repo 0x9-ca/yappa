@@ -90,16 +90,16 @@ export function renderPage(): string {
     <header>
       <h1><img src="${versioned("/icons/icon-192.png")}" alt="${APP_NAME}" width="30" height="30"></h1>
       <form id="join-form">
-        <input id="channel" placeholder="Open a channel" autocomplete="off" spellcheck="false" aria-label="Channel">
+        <input id="channel" placeholder="Open a channel" autocomplete="off" spellcheck="false" aria-label="Channel" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="follow-list">
         <button class="ghost" type="submit">Open</button>
       </form>
+      <div class="follow-list" id="follow-list" role="group" aria-label="Channels" tabindex="-1" hidden></div>
       <div class="account" id="account" hidden>
         <button class="avatar-btn" id="profile-btn" type="button" aria-haspopup="menu" aria-expanded="false" title="Account" aria-label="Account menu">
           <span class="avatar-letter" id="avatar-letter"></span>
           <img id="avatar-img" alt="" referrerpolicy="no-referrer" hidden>
         </button>
       </div>
-      <div class="follow-list" id="follow-list" role="listbox" aria-label="Channels you follow" hidden></div>
       <div class="account-menu" id="account-menu" role="menu" aria-label="Account" hidden></div>
     </header>
     <nav class="tabs" id="tabs" role="tablist" aria-label="Open channels" hidden></nav>
@@ -114,11 +114,15 @@ export function renderPage(): string {
 
   <div class="video" id="video" data-hls-src="${versioned("/hls.js")}" hidden></div>
   <div class="video2" id="video2" hidden><div class="v2-bar"><span id="v2-name"></span><button type="button" class="ghost small" id="v2-close">Close</button></div><div class="v2-frame" id="v2-frame"></div></div>
-  <div class="chat" id="chat" hidden>
+  <div class="chat" id="chat" role="main" hidden>
+    <h2 class="sr-only" id="chat-heading">Chat</h2>
+    <span id="chat-keys" hidden>Up and down arrows move between messages, Enter opens a message's buttons.</span>
     <div class="infobar" id="infobar" hidden>
       <span class="live" id="live"></span>
-      <span class="sub-chip" id="sub-chip" hidden></span>
-      <span class="modes" id="modes"></span>
+      <span class="chips">
+        <span class="sub-chip" id="sub-chip" hidden></span>
+        <span class="modes" id="modes"></span>
+      </span>
       <button class="icon-btn" id="video-btn" type="button" title="Show or hide the stream" aria-label="Show or hide the stream" aria-pressed="true">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="13" rx="2"/><path d="m8 2 4 4 4-4"/></svg>
       </button>
@@ -153,7 +157,7 @@ export function renderPage(): string {
     <div class="empty-chat" id="empty-chat">Open a channel above to start chatting.</div>
     <button class="more" id="more" hidden>More messages below</button>
   </div>
-  <div class="connect" id="connect" hidden>
+  <div class="connect" id="connect" role="main" hidden>
     <div>
       <p>Connect your Twitch account to read and send chat.</p>
       <a class="btn" href="/auth/login">Connect Twitch</a>
@@ -168,8 +172,8 @@ export function renderPage(): string {
       <div class="scroll" id="picker-list"></div>
     </div>
     <div class="popover snippets" id="snippets" hidden></div>
-    <div class="popover suggest" id="suggest" role="listbox" hidden></div>
-    <form id="send-form">
+    <div class="popover suggest" id="suggest" role="listbox" aria-label="Suggestions" hidden></div>
+    <form id="send-form" aria-label="Send a message">
       <button type="button" class="ghost" id="emote-btn" aria-label="Emotes" title="Emotes" disabled>
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M8.5 14.5a4.5 4.5 0 0 0 7 0"/><path d="M9 9.5h.01M15 9.5h.01" stroke-width="3"/></svg>
       </button>
@@ -179,7 +183,7 @@ export function renderPage(): string {
       <button type="button" class="ghost" id="snip-btn" aria-label="Quick messages" title="Quick messages" disabled>
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg>
       </button>
-      <div id="message" class="composer" contenteditable="false" role="textbox" aria-label="Message" aria-disabled="true"
+      <div id="message" class="composer" contenteditable="false" role="textbox" aria-label="Message" aria-autocomplete="list" aria-controls="suggest" aria-disabled="true"
         data-placeholder="Open a channel to chat" autocapitalize="off" autocorrect="off" spellcheck="true" enterkeyhint="send"></div>
       <button type="submit" id="send" disabled>Chat</button>
     </form>
@@ -189,6 +193,7 @@ export function renderPage(): string {
   </footer>
 </div>
 <button type="button" class="focus-exit" id="focus-exit" hidden>Exit focus mode</button>
+<div class="sr-only" id="announcer" role="status"></div>
 <div class="sheet-backdrop" id="sheet" hidden>
   <div class="sheet" role="dialog" aria-modal="true">
     <button class="icon-btn sheet-close" id="sheet-close" type="button" aria-label="Close">×</button>

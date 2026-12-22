@@ -1,10 +1,12 @@
 :root {
   --bg: #0e0e10; --panel: #18181b; --raised: #1f1f23; --line: #2f2f35; --text: #efeff1; --muted: #adadb8;
-  --accent: #9147ff; --accent-hover: #772ce8; --danger: #eb0400; --mention: #5c1618; --notice: #1f1a2e; --mod: #00ad03;
+  --accent: #9147ff; --accent-hover: #772ce8; --danger: #eb0400; --mention: #5c1618; --notice: #1f1a2e; --mod: #008a02;
   --points: #a970ff; --points-bg: #2a1d4a;
   --ghost: #2f2f35; --ghost-hover: #3a3a3d; --border: #3a3a3d; --hover: #ffffff0f; --hover-strong: #ffffff1a;
   --link: #bf94ff; --link-hover: #d5b8ff; --err-text: #ff8080; --live-text: #ff7a7a; --ok-text: #7ee787;
   --err-bg: #3a1214; --err-fg: #ffb3b3; --info-bg: #22183a; --am-bg: #2a2210; --am-border: #5c4a14; --am-head: #f5c451;
+  --first-bg: #00c8531c; --deleted-bg: #eb040021;
+  --on-points: #14062b; --on-danger: #fff; --field-border: #74747e;
   --hl-bg: #4a2a10; --raid-bg: #2a1520; --clip-hover-border: #5a3e8a; --clip-hover-bg: #24212b;
   --shadow: #0009;
   color-scheme: dark;
@@ -17,11 +19,11 @@
   --ghost: #e6e6ea; --ghost-hover: #d9d9df; --border: #c8c8d0; --hover: #0000000a; --hover-strong: #00000012;
   --link: #6c2bd9; --link-hover: #5418b5; --err-text: #c40000; --live-text: #d40000; --ok-text: #18794e;
   --err-bg: #fde2e2; --err-fg: #8a1111; --info-bg: #efe6ff; --am-bg: #fff6dc; --am-border: #e8cf7a; --am-head: #8a6100;
+  --on-points: #fff; --field-border: #7e7e89;
   --hl-bg: #ffe8cc; --raid-bg: #ffe5ea; --clip-hover-border: #b48cf2; --clip-hover-bg: #f3edfc;
   --shadow: #00000026;
   color-scheme: light;
 }
-:root[data-theme="light"] .msg .name.dark { text-shadow: none; }
 * { box-sizing: border-box; }
 /* The document never scrolls; only the message lists do. */
 html, body { position: fixed; inset: 0; overflow: hidden; overscroll-behavior: none; }
@@ -32,11 +34,14 @@ button:hover, a.btn:hover { background: var(--accent-hover); }
 button:disabled { opacity: .5; cursor: default; }
 button.ghost { background: var(--ghost); color: var(--text); }
 button.ghost:hover { background: var(--ghost-hover); }
-button.stop { background: var(--danger); }
+button.stop { background: var(--danger); color: var(--on-danger); }
 button.link { background: none; padding: 0; color: var(--muted); font-weight: 400; text-decoration: underline; }
-input { padding: 7px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--text); min-width: 0; }
+input { padding: 7px 10px; border-radius: 6px; border: 1px solid var(--field-border); background: var(--bg); color: var(--text); min-width: 0; }
 input:focus { outline: 2px solid var(--accent); outline-offset: -1px; border-color: transparent; }
+::placeholder { color: var(--muted); opacity: 1; }
 [hidden] { display: none !important; }
+/* Only for screen readers. */
+.sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 .app { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto minmax(0, 1fr) auto; grid-template-areas: "top" "video" "chat" "footer"; height: var(--app-height, 100dvh); padding-bottom: env(safe-area-inset-bottom); max-width: 900px; margin: 0 auto; border-inline: 1px solid var(--line); background: var(--panel); }
 .top { grid-area: top; position: sticky; top: 0; z-index: 10; background: var(--panel); padding-top: env(safe-area-inset-top); }
@@ -57,10 +62,10 @@ header form input { flex: 1; }
 .tab.active { border-bottom-color: var(--accent); }
 .tab button { background: none; color: var(--muted); font-weight: 600; padding: 8px 4px 8px 8px; border-radius: 0; display: flex; align-items: center; gap: 6px; }
 .tab.active button, .tab button:hover { color: var(--text); background: none; }
-.tab .tab-close { padding: 8px 8px 8px 2px; font-weight: 400; opacity: .6; }
+.tab .tab-close { padding: 8px 8px 8px 4px; min-width: 24px; justify-content: center; font-weight: 400; opacity: .85; }
 .tab .tab-close:hover { opacity: 1; }
 .tab .unread { min-width: 18px; padding: 0 5px; border-radius: 9px; background: var(--ghost-hover); color: var(--text); font-size: 11px; line-height: 18px; text-align: center; }
-.tab.mentioned .unread { background: var(--danger); }
+.tab.mentioned .unread { background: var(--danger); color: var(--on-danger); }
 .tab .mod-pill { font-size: 10px; letter-spacing: .04em; padding: 0 4px; border-radius: 3px; background: var(--mod); color: #fff; line-height: 15px; }
 .tab .dot { width: 6px; height: 6px; border-radius: 50%; background: #e6a23c; }
 .tab.joined .dot { display: none; }
@@ -84,7 +89,8 @@ footer { grid-area: footer; }
 .msg .time { color: var(--muted); font-size: 11px; margin-right: 4px; font-variant-numeric: tabular-nums; }
 .msg .badge { width: 18px; height: 18px; vertical-align: -4px; margin-right: 3px; }
 .msg .name { font-weight: 700; }
-.msg .name.dark { text-shadow: 0 0 1px #fff, 0 0 3px #ffffff80; }
+/* The message the keyboard is on (see "chat by keyboard" in app.js). */
+.msg:focus-visible { outline: 2px solid var(--link); outline-offset: -2px; background-color: var(--hover); }
 .emote-wrap { display: inline-grid; vertical-align: middle; margin: -4px 0; }
 .emote-wrap > img { grid-area: 1/1; justify-self: center; align-self: center; height: 28px; }
 /* A gigantified emote (Bits Power-up). Height is fixed so the line doesn't jump when the image loads. */
@@ -94,23 +100,29 @@ footer { grid-area: footer; }
 /* Channel points redemptions (highlighted / sub-only-mode / reward messages). Defined before
    the mention, first-chatter, deleted and highlight-rule styles, so those win when both apply. */
 .msg.points { background: var(--points-bg); box-shadow: inset 3px 0 0 var(--points); }
-.msg .flag.points { background: var(--points); color: #fff; }
+.msg .flag.points { background: var(--points); color: var(--on-points); }
 .msg.mentioned { background: var(--mention); }
-.msg.historical { opacity: .7; }
+/* Older messages are quieter, but not by fading their text: that would drop it below readable contrast. */
+.msg.historical .body { color: var(--muted); }
+.msg.historical img { opacity: .7; }
 /* Flagged messages keep their content; the tint, edge and label say what happened. */
 .msg .flags, .user-text .flags { margin: 1px 0 2px; }
 .msg .flag, .user-text .flag { display: inline-block; padding: 0 6px; border-radius: 3px; font-size: 11px; font-weight: 700; letter-spacing: .02em; line-height: 17px; }
-.msg.first { background: rgba(0, 200, 83, .11); box-shadow: inset 3px 0 0 #00c853; }
+.msg.first { background: var(--first-bg); box-shadow: inset 3px 0 0 #00c853; }
 .msg .flag.first { background: #00c853; color: #03140a; }
-.msg.deleted, .user-text.deleted { background: rgba(235, 4, 0, .13); box-shadow: inset 3px 0 0 var(--danger); }
-.msg .flag.deleted, .user-text .flag.deleted { background: var(--danger); color: #fff; }
+.msg.deleted, .user-text.deleted { background: var(--deleted-bg); box-shadow: inset 3px 0 0 var(--danger); }
+.msg .flag.deleted, .user-text .flag.deleted { background: var(--danger); color: var(--on-danger); }
+/* Name colors: paintName makes them readable on a plain row, and keeps a second shade for rows with a colored background. */
+.msg:is(.points, .mentioned, .first, .deleted, .highlighted) [data-color], .notice [data-color], .automod [data-color] { color: var(--on-tint) !important; }
 .msg.deleted .body { text-decoration: line-through; text-decoration-color: rgba(255, 128, 128, .6); }
 .msg .reply-ctx { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .msg .actions { position: absolute; right: 8px; top: -14px; display: none; gap: 2px; padding: 2px; background: var(--raised); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 2px 8px var(--shadow); z-index: 2; }
 .msg:first-child .actions { top: 2px; }
 /* Tapped (touch) messages get the bar inline beneath them rather than floating over the row above. */
-.msg.selected .actions { display: flex; position: static; width: max-content; max-width: 100%; margin: 4px 0 2px; box-shadow: none; }
+.msg .actions:has(:focus-visible) { display: flex; }
+.msg.selected .actions { display: flex; flex-wrap: wrap; position: static; width: max-content; max-width: 100%; margin: 4px 0 2px; box-shadow: none; }
 .msg .actions button { padding: 3px 8px; font-size: 12px; background: none; color: var(--text); }
+.msg.selected .actions button { padding-inline: 6px; }
 .msg .actions button:hover { background: var(--hover-strong); }
 .msg .actions button.danger { color: var(--err-text); }
 .sys { padding: 4px 12px; color: var(--muted); font-size: 13px; font-style: italic; }
@@ -126,7 +138,7 @@ footer .replying { display: flex; justify-content: space-between; gap: 8px; font
 footer .replying span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 footer form { display: flex; gap: 8px; }
 /* Message box: contenteditable so typed emote names can show as images. */
-.composer { flex: 1; min-width: 0; min-height: 38px; max-height: 120px; overflow-y: auto; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; line-height: 20px; cursor: text; }
+.composer { flex: 1; min-width: 0; min-height: 38px; max-height: 120px; overflow-y: auto; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--field-border); background: var(--bg); color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; line-height: 20px; cursor: text; }
 .composer:focus { outline: 2px solid var(--accent); outline-offset: -1px; border-color: transparent; }
 .composer:empty::before { content: attr(data-placeholder); color: var(--muted); pointer-events: none; display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .composer[aria-disabled="true"] { opacity: .5; cursor: default; }
@@ -158,7 +170,7 @@ footer form { align-items: flex-end; }
 /* Autocomplete */
 .suggest { padding: 4px; max-height: min(320px, calc(var(--app-height, 100dvh) * 0.45)); overflow-y: auto; }
 .suggest .row { display: flex; align-items: center; gap: 10px; padding: 5px 8px; border-radius: 6px; cursor: pointer; }
-.suggest .row.hl { background: var(--hover-strong); }
+.suggest .row.hl { background: var(--hover-strong); outline: 2px solid var(--link); outline-offset: -2px; }
 .suggest .row img { width: 28px; height: 28px; object-fit: contain; }
 .suggest .row .avatar { width: 28px; height: 28px; display: grid; place-items: center; font-weight: 700; }
 .suggest .row .src { margin-left: auto; font-size: 11px; color: var(--muted); }
@@ -187,11 +199,17 @@ button.small, a.btn.small { padding: 3px 9px; font-size: 12px; }
 .infobar .live.on b { color: var(--live-text); }
 .infobar .live .title { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .infobar .live .title-text { display: inline-block; white-space: nowrap; }
-/* A title too long for its space slides to its end and back (see fitTitle). */
+/* A title too long for its space slides to its end and back once, and again when you point at it (see fitTitle). */
 .infobar .live .title.scrolls { text-overflow: clip; }
-.infobar .live .title.scrolls .title-text { animation: title-scroll var(--dur, 8s) ease-in-out 1.5s infinite alternate; }
+.infobar .live .title.scrolls .title-text { animation: title-scroll var(--dur, 8s) ease-in-out var(--wait, 1.5s) 2 alternate; }
+.infobar .live .title.rested { text-overflow: ellipsis; }
+.infobar .live .title.rested .title-text { animation: none; }
+.infobar .live:is(:hover, :focus-visible) .title.rested { text-overflow: clip; }
+.infobar .live:is(:hover, :focus-visible) .title.rested .title-text { animation: title-again var(--dur, 8s) ease-in-out .3s 2 alternate; }
 @keyframes title-scroll { to { transform: translateX(var(--shift, 0)); } }
-@media (prefers-reduced-motion: reduce) { .infobar .live .title.scrolls .title-text { animation: none; } .infobar .live .title.scrolls { text-overflow: ellipsis; } }
+@keyframes title-again { to { transform: translateX(var(--shift, 0)); } }
+@media (prefers-reduced-motion: reduce) { .infobar .live .title.scrolls .title-text.title-text { animation: none !important; } .infobar .live .title.scrolls { text-overflow: ellipsis; } }
+.infobar .chips { display: contents; }
 .infobar .modes { display: flex; gap: 4px; margin-right: 4px; flex-wrap: nowrap; overflow: hidden; }
 .chip { padding: 1px 7px; border-radius: 10px; background: var(--ghost); color: var(--text); font-size: 11px; white-space: nowrap; }
 .searchbar { flex: none; display: flex; align-items: center; gap: 8px; padding: 6px 12px; border-bottom: 1px solid var(--line); }
@@ -202,7 +220,7 @@ button.small, a.btn.small { padding: 3px 9px; font-size: 12px; }
 
 /* Mod chat-modes panel */
 .panel { flex: none; margin: 8px 8px 0; padding: 10px 12px; background: var(--raised); border: 1px solid var(--line); border-radius: 8px; display: grid; grid-template-columns: 1fr auto; gap: 8px 12px; align-items: center; font-size: 13px; }
-.panel select { font: inherit; padding: 4px 6px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--text); }
+.panel select { font: inherit; padding: 4px 6px; border-radius: 6px; border: 1px solid var(--field-border); background: var(--bg); color: var(--text); }
 .panel input[type=checkbox], .sheet input[type=checkbox] { width: 18px; height: 18px; accent-color: var(--accent); }
 .panel .panel-title { grid-column: 1 / -1; font-weight: 700; display: flex; justify-content: space-between; align-items: center; }
 
@@ -212,7 +230,7 @@ button.small, a.btn.small { padding: 3px 9px; font-size: 12px; }
 .automod .am-body { margin: 2px 0 6px; overflow-wrap: anywhere; }
 .automod .am-actions { display: flex; gap: 6px; align-items: center; font-size: 12px; color: var(--muted); }
 .automod .am-actions .allow { background: #1f7a33; }
-.automod .am-actions .deny { background: var(--danger); }
+.automod .am-actions .deny { background: var(--danger); color: var(--on-danger); }
 .automod.resolved { opacity: .6; }
 
 /* Highlights */
@@ -233,7 +251,7 @@ button.small, a.btn.small { padding: 3px 9px; font-size: 12px; }
 .sheet .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 6px 0; }
 .sheet .row label, .sheet .row .row-text { flex: 1; }
 .sheet .hint { font-size: 12px; color: var(--muted); }
-.sheet .seg { display: flex; gap: 4px; }
+.sheet .seg { display: flex; flex-wrap: wrap; gap: 4px; }
 .sheet .seg button.on { background: var(--accent); color: #fff; }
 .sheet input[type=text] { width: 100%; }
 .card-head { display: flex; gap: 12px; align-items: center; padding-right: 28px; }
@@ -253,7 +271,8 @@ button.small, a.btn.small { padding: 3px 9px; font-size: 12px; }
    chat stays usable with the keyboard open. Deliberately not padded to Twitch's documented
    400×300 minimum: that would only add bars, and the player plays fine at this size. */
 .video { grid-area: video; background: #000; aspect-ratio: 16 / 9; width: 100%; max-height: calc(var(--app-height, 100dvh) * 0.45); }
-.video .player-host { width: 100%; height: 100%; display: grid; place-items: center; }
+/* (a definite row: with an automatic one the player's height: 100% means its default 150px, taller than a small box) */
+.video .player-host { width: 100%; height: 100%; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); place-items: center; }
 .video iframe { display: block; width: 100%; height: 100%; border: 0; }
 .video video { display: block; width: 100%; height: 100%; background: #000; }
 /* Shown instead of the player when its script can't load; the video area is always dark. */
@@ -264,10 +283,27 @@ button.small, a.btn.small { padding: 3px 9px; font-size: 12px; }
 #video-btn[aria-pressed="true"], #pin-btn[aria-pressed="true"] { color: var(--link); }
 #pin-btn[aria-pressed="true"] svg { fill: currentColor; }
 .tab .tab-pin { width: 11px; height: 11px; background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23bf94ff' stroke='%23bf94ff' stroke-width='2' stroke-linejoin='round'%3E%3Cpath d='M12 17v5M9 3h6l-1 7 3 3v2H7v-2l3-3z'/%3E%3C/svg%3E") center / contain no-repeat; flex: none; }
+/* A short window (a phone's keyboard, or a page zoomed to 400%): the chat keeps room for some messages. The
+   video shrinks but is never hidden by itself, which could stop it; the button that hides it stays in view. */
+.app.short header { padding-block: 4px; }
+.app.short .tab button { padding-block: 4px; }
+.app.short footer { padding-block: 4px 6px; }
+.app.short .video { max-height: calc(var(--app-height, 100dvh) * .28); }
+/* One row, and the buttons always fit: the chips give way first (each shows whole or not at all, as those that
+   don't fit wrap out of sight), then the title. */
+.app.short .infobar { flex-wrap: nowrap; padding-block: 2px; }
+.app.short .infobar .live { flex-basis: 60px; min-width: 0; }
+.app.short .infobar .chips { flex: 0 1000 auto; min-width: 0; height: 20px; display: flex; flex-wrap: wrap; gap: 0 4px; line-height: 18px; overflow: hidden; }
+.app.short .infobar .chips::before { content: ""; height: 100%; } /* (so even the first chip can wrap) */
+.app.short .infobar .modes { display: contents; }
+.app.short .infobar button { flex: none; }
+.app.tiny .video { max-height: calc(var(--app-height, 100dvh) * .22); }
+.app.tiny .messages { padding: 2px 0; }
 /* Video beside the chat: on wide screens, and on a phone turned sideways (short and wide). */
 @media (min-width: 1000px), (orientation: landscape) and (max-height: 520px) and (min-width: 560px) {
   .app.with-video { max-width: none; margin: 0; border-inline: 0; grid-template-columns: minmax(0, 1fr) 380px; grid-template-rows: auto minmax(0, 1fr) auto; grid-template-areas: "video top" "video chat" "video footer"; }
   .app.with-video .video { aspect-ratio: auto; max-height: none; height: 100%; border-right: 1px solid var(--line); display: grid; place-items: center; }
+  .app.with-video .follow-list { left: 8px; right: 8px; width: auto; }
   /* Largest 16:9 box that fits the column. */
   .app.with-video .video video { width: 100%; height: 100%; }
   .app.with-video .video iframe { width: min(100%, calc((var(--app-height, 100dvh)) * 16 / 9)); height: auto; aspect-ratio: 16 / 9; }
@@ -306,12 +342,13 @@ button.small, a.btn.small { padding: 3px 9px; font-size: 12px; }
 
 /* Followed channels, under the channel box */
 .follow-list { position: absolute; left: 8px; right: 8px; top: calc(100% - 6px); z-index: 30; max-height: min(480px, calc(var(--app-height, 100dvh) * 0.6)); overflow-y: auto; overscroll-behavior: contain; background: var(--raised); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 12px 30px var(--shadow); padding: 4px; }
-@media (min-width: 700px) { .follow-list { right: auto; width: 420px; left: 70px; } }
+@media (min-width: 700px) { .follow-list { right: auto; width: min(420px, calc(100% - 78px)); left: 70px; } }
 .fl-head { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); padding: 8px 10px 4px; }
 .fl-note { padding: 12px 10px; color: var(--muted); font-size: 13px; }
 .fl-note a { color: var(--link); }
 .fl-row { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 44px; padding: 6px 10px; background: none; color: var(--text); border: 0; border-radius: 6px; text-align: left; font: inherit; }
-.fl-row:hover, .fl-row.hl { background: var(--hover); }
+.fl-row:hover { background: var(--hover); }
+.fl-row.hl { background: var(--hover-strong); outline: 2px solid var(--link); outline-offset: -2px; }
 .fl-row .dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: #eb0400; }
 .fl-row .dot.off { background: #53535f; }
 .fl-text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
@@ -343,7 +380,7 @@ button.small, a.btn.small { padding: 3px 9px; font-size: 12px; }
 .browse-tabs { display: flex; gap: 4px; flex-wrap: wrap; margin: 0 0 8px; }
 .browse-tabs button.on { background: var(--accent); color: #fff; }
 .browse-filter { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; font-size: 13px; color: var(--muted); }
-.browse-filter select { font: inherit; padding: 4px 6px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--text); }
+.browse-filter select { font: inherit; padding: 4px 6px; border-radius: 6px; border: 1px solid var(--field-border); background: var(--bg); color: var(--text); }
 .bcard { display: flex; align-items: flex-start; gap: 10px; width: 100%; padding: 6px; border-radius: 8px; background: none; color: var(--text); text-align: left; font-weight: 400; white-space: normal; }
 .bcard:hover { background: var(--hover); }
 .bthumb { position: relative; flex: none; width: 128px; aspect-ratio: 16 / 9; border-radius: 5px; overflow: hidden; background: #000; }
@@ -432,7 +469,7 @@ button.small, a.btn.small { padding: 3px 9px; font-size: 12px; }
 .disc-meta { min-width: 0; flex: 1; }
 .disc-meta .hint { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .brow.sched .bmeta { padding: 8px 4px; }
-.brow.sched.canceled { opacity: .6; text-decoration: line-through; }
+.brow.sched.canceled { opacity: .85; text-decoration: line-through; }
 .tools h2 { margin: 0 0 10px; font-size: 16px; }
 .tools input[type=text] { width: 100%; margin-bottom: 6px; }
 .tool-option { display: flex; gap: 4px; align-items: center; }
@@ -446,7 +483,7 @@ button.small, a.btn.small { padding: 3px 9px; font-size: 12px; }
 #modtools-btn { position: relative; }
 #modtools-btn .count { position: absolute; top: -2px; right: -3px; min-width: 15px; height: 15px; padding: 0 3px; border-radius: 8px; background: #eb0400; color: #fff; font-size: 10px; font-weight: 700; line-height: 15px; text-align: center; }
 .modes-grid { display: grid; grid-template-columns: 1fr auto; gap: 10px 12px; align-items: center; font-size: 14px; }
-.modes-grid select { font: inherit; padding: 4px 6px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--text); }
+.modes-grid select { font: inherit; padding: 4px 6px; border-radius: 6px; border: 1px solid var(--field-border); background: var(--bg); color: var(--text); }
 /* iOS zooms the page in when you tap into a field with text under 16px. */
 @media (pointer: coarse) {
   :root input, :root select, :root textarea, .composer { font-size: 16px; }
@@ -469,7 +506,8 @@ button.small, a.btn.small { padding: 3px 9px; font-size: 12px; }
 .shortcut-list kbd { min-width: 110px; font: 600 12px ui-monospace, monospace; padding: 2px 6px; border: 1px solid var(--line); border-radius: 4px; background: var(--raised); }
 
 /* Notes, quick messages, bookmarks, translations, swatches */
-.user-tag { display: inline-block; margin-left: 4px; padding: 0 5px; border-radius: 3px; font-size: 10px; font-weight: 700; line-height: 16px; vertical-align: 1px; color: #fff; background: var(--tag, var(--accent)); text-shadow: 0 0 2px #0006; }
+.user-tag { display: inline-block; margin-left: 4px; padding: 0 5px; border-radius: 3px; font-size: 10px; font-weight: 700; line-height: 16px; vertical-align: 1px; color: #fff; background: var(--tag, var(--accent)); }
+.user-tag.dark-text { color: #000; }
 .card-note { flex-basis: 100%; font-size: 13px; color: var(--muted); }
 .swatches { display: flex; gap: 8px; margin: 4px 0 10px; }
 .swatch { width: 28px; height: 28px; padding: 0; border-radius: 50%; border: 2px solid transparent; }
@@ -491,7 +529,7 @@ button.small, a.btn.small { padding: 3px 9px; font-size: 12px; }
 /* Chat layout options (per device) */
 .app.compact .msg { padding-top: 1px; padding-bottom: 1px; line-height: 1.25; }
 /* An overlay (not a background color) so mention, first-chatter, highlight and deleted rows keep their own color. */
-.app.zebra .messages > .msg[data-alt="1"] { background-image: linear-gradient(var(--hover), var(--hover)); }
+.app.zebra .messages > .msg[data-alt="1"]:not(.points, .mentioned, .first, .deleted, .highlighted) { background-image: linear-gradient(var(--hover), var(--hover)); }
 .app.no-time .msg .time { display: none; }
 .app.no-badges .msg .badge { display: none; }
 .app.font-mono .chat { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
@@ -577,7 +615,7 @@ button.small, a.btn.small { padding: 3px 9px; font-size: 12px; }
 /* Moderator presets */
 .preset-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
 .chip.removable { display: inline-flex; align-items: center; gap: 4px; padding-right: 3px; font-size: 13px; }
-.chip-x { width: 18px; height: 18px; padding: 0; border-radius: 50%; background: none; color: var(--muted); font-size: 14px; line-height: 1; }
+.chip-x { width: 24px; height: 24px; padding: 0; border-radius: 50%; background: none; color: var(--muted); font-size: 14px; line-height: 1; }
 .chip-x:hover { background: var(--hover-strong); color: var(--text); }
 .reason-select { flex-basis: 100%; }
 
@@ -609,6 +647,7 @@ button.small, a.btn.small { padding: 3px 9px; font-size: 12px; }
   --ghost: #262626; --ghost-hover: #3a3a3a; --border: #fff; --hover: #ffffff1f; --hover-strong: #ffffff38;
   --link: #d2b8ff; --link-hover: #fff; --err-text: #ff9d9d; --live-text: #ff9d9d; --ok-text: #8dff9d;
   --err-bg: #4a0000; --err-fg: #fff; --info-bg: #1c1240; --am-bg: #2e2400; --am-border: #ffd24d; --am-head: #ffd24d;
+  --on-points: #000; --on-danger: #000; --field-border: #fff;
   --hl-bg: #5a3000; --raid-bg: #3a0f25; --clip-hover-border: #fff; --clip-hover-bg: #1a1a1a;
   --shadow: #000;
   color-scheme: dark;
@@ -618,3 +657,17 @@ button.small, a.btn.small { padding: 3px 9px; font-size: 12px; }
 :root[data-theme="contrast"] a.link, :root[data-theme="contrast"] .hint a { text-decoration: underline; }
 :root[data-theme="contrast"] .tab.active { border-bottom-width: 4px; }
 :root[data-theme="contrast"] .msg .time { color: #e6e6e6; }
+
+/* The device's own high-contrast colors (Windows): backgrounds go away there, so what's chosen or highlighted says so with
+   the system's highlight colors, and only the open tab keeps its line. */
+@media (forced-colors: active) {
+  button[aria-pressed="true"]:not(.icon-btn, .swatch), .quality-menu button.on, .sw-row.on, .fl-row.hl, .suggest .row.hl, .msg.selected .time { forced-color-adjust: none; background: Highlight; color: HighlightText; }
+  .sw-row.on *, .fl-row.hl *, .suggest .row.hl * { color: HighlightText; }
+  .icon-btn[aria-pressed="true"] { border: 1px solid Highlight; }
+  .swatch, .user-tag, .dot, .tab .live-pill::before { forced-color-adjust: none; }
+  .swatch.on { border-color: CanvasText; }
+  .tab { border-bottom-color: Canvas; }
+  .tab.active { border-bottom-color: Highlight; }
+  :focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+  .msg:focus-visible, .fl-row.hl, .suggest .row.hl { outline: 2px solid CanvasText; outline-offset: -2px; }
+}

@@ -5021,6 +5021,46 @@ check("history marks messages deleted before they were loaded", await page.evalu
   check("a tap doesn't stop the chat from following", await at(() => sticking(active) && atBottom(active)));
   await at(() => document.querySelectorAll(".msg.selected").forEach((n) => n.classList.remove("selected")));
 
+  // Only Tab puts you on a message. A window handing the focus back after a click in the chat doesn't.
+  await at(() => document.activeElement.blur());
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await settle(300);
+  let next = 0;
+  const following = async () => {
+    for (let i = 0; i < 3; i++) say("fol" + ++next, "keeps coming " + next);
+    await page.waitForSelector('li[data-id="fol' + next + '"]');
+    await settle(100);
+    return at(() => ({ sticking: sticking(active), bottom: atBottom(active), more: !document.getElementById("more").hidden, row: !!active.row, focus: document.activeElement.className || document.activeElement.id || document.activeElement.tagName }));
+  };
+  const follows = (f) => f.sticking && f.bottom && !f.more && !f.row;
+  await following(); // (enough lines to scroll)
+  await page.click('li[data-id="fol3"] .name');
+  await page.waitForSelector("#sheet .card-name");
+  await press("Escape");
+  const afterCard = await following();
+  check("clicking a name and closing the card with Escape leaves the chat following", follows(afterCard), JSON.stringify(afterCard));
+  await page.click('li[data-id="fol6"] .body');
+  await press("Control+k");
+  await page.waitForSelector(".switcher input");
+  await press("Escape");
+  const afterSwitcher = await following();
+  check("...and so does the quick switcher after clicking a message", !(await page.$(".switcher")) && follows(afterSwitcher), JSON.stringify(afterSwitcher));
+  const ontoRow = async () => { await page.focus("#emote-btn"); for (let i = 0; i < 10 && !(await at(() => document.activeElement === active.row)); i++) await press("Shift+Tab"); return at(() => !!active.row && document.activeElement === active.row); };
+  const on1 = await ontoRow();
+  const blank = await at(() => { const h = document.querySelector("header").getBoundingClientRect(); return { x: h.left + 2, y: h.top + 2 }; });
+  await page.mouse.click(blank.x, blank.y);
+  const afterBlank = await following();
+  check("clicking an empty part of the page leaves the message for good, and the chat follows", on1 && follows(afterBlank) && afterBlank.focus === "BODY", JSON.stringify([on1, afterBlank]));
+  const on2 = await ontoRow();
+  await at(() => { activate(tabs.get("otherchan")); });
+  await settle(200);
+  await at(() => { activate(tabs.get("yappa")); });
+  const afterTabs = await following();
+  check("...and so does going to another tab and back", on2 && follows(afterTabs) && afterTabs.focus === "BODY", JSON.stringify([on2, afterTabs]));
+  await at(() => { for (const n of active.list.querySelectorAll('[data-id^="fol"]')) n.remove(); document.querySelectorAll(".msg.selected").forEach((n) => n.classList.remove("selected")); });
+  await page.setViewportSize({ width: 390, height: 760 });
+  await settle(200);
+
   // ---- the tab bar ----
   await page.focus('#tabs [role="tab"][aria-selected="true"]');
   const tabInfo = () => at(() => { const n = document.activeElement; const t = [...tabs.values()].find((x) => x.tabEl.btn === n); return { login: t && t.login, zero: [...document.querySelectorAll("#tabs button")].filter((b) => b.tabIndex === 0).length, active: active.login, order: [...tabs.keys()], controls: !!document.getElementById(n.getAttribute("aria-controls") || "") }; });
@@ -5280,8 +5320,8 @@ check("history marks messages deleted before they were loaded", await page.evalu
   // ---- small and wide windows ----
   await at(() => { settings.video = true; saveSettings(); setPinned(null); });
   const room = () => at(() => {
-    const l = active.list.getBoundingClientRect(), f = document.getElementById("footer").getBoundingClientRect(), v = document.getElementById("video").getBoundingClientRect(), b = document.getElementById("video-btn").getBoundingClientRect(), i = document.getElementById("infobar").getBoundingClientRect();
-    return { list: Math.round(Math.min(l.bottom, f.top) - l.top), video: Math.round(v.height), foot: Math.round(f.bottom), bar: Math.round(i.height), button: b.width > 0 && b.left >= 0 && b.right <= innerWidth && b.top >= v.bottom - 1 && b.bottom <= f.top + 1, over: v.bottom > i.top + 1, h: innerHeight };
+    const l = active.list.getBoundingClientRect(), f = document.getElementById("footer").getBoundingClientRect(), v = document.getElementById("video").getBoundingClientRect(), b = document.getElementById("video-btn").getBoundingClientRect(), i = document.getElementById("infobar").getBoundingClientRect(), p = document.querySelector("#video iframe")?.getBoundingClientRect();
+    return { list: Math.round(Math.min(l.bottom, f.top) - l.top), video: Math.round(v.height), foot: Math.round(f.bottom), bar: Math.round(i.height), button: b.width > 0 && b.left >= 0 && b.right <= innerWidth && b.top >= v.bottom - 1 && b.bottom <= f.top + 1, over: v.bottom > i.top + 1 || (!!p && (p.bottom > v.bottom + 1 || p.bottom > i.top + 1 || p.top < v.top - 1)), player: p ? Math.round(p.height) : 0, h: innerHeight };
   });
   const sizes = {};
   for (const [w, h] of [[390, 400], [390, 460], [320, 256]]) {
@@ -5291,12 +5331,40 @@ check("history marks messages deleted before they were loaded", await page.evalu
     await page.screenshot({ path: dir + "/a11y-" + w + "x" + h + ".png" });
   }
   check("on short screens the chat keeps at least 100px, with the video still showing", ["390x400", "390x460"].every((k) => sizes[k].list >= 100 && sizes[k].video > 60 && sizes[k].foot <= sizes[k].h && !sizes[k].over), JSON.stringify(sizes));
+  check("the player itself stays inside its box, clear of the info bar and the chat", Object.values(sizes).every((s) => s.player > 0 && Math.abs(s.player - s.video) <= 1 && !s.over), JSON.stringify(sizes));
   await page.click("#video-btn");
   await settle(200);
   const noVideo = await room();
   check("at 320x256 (400% zoom) some chat shows, and the button that hides the video is there to make it 100px", sizes["320x256"].list >= 40 && sizes["320x256"].button && sizes["320x256"].foot <= 256 && noVideo.list >= 100, JSON.stringify([sizes["320x256"], noVideo]));
   await page.screenshot({ path: dir + "/a11y-320x256-novideo.png" });
   await page.click("#video-btn");
+  // The info bar in a short window: with everything in it, on a small phone held sideways and upright.
+  const bars = {};
+  for (const [w, h] of [[740, 320], [667, 290], [568, 320], [390, 400], [320, 256]]) {
+    await page.setViewportSize({ width: w, height: h });
+    await settle(200);
+    bars[w + "x" + h] = await at(() => {
+      const chip = document.getElementById("sub-chip"), modes = document.getElementById("modes"), box = document.getElementById("infobar");
+      const extra = [...box.querySelectorAll("button")].filter((b) => b.hidden), wasChip = chip.hidden, kept = [...modes.childNodes];
+      const measure = () => {
+        const r = box.getBoundingClientRect(), out = [...box.querySelectorAll("button")].filter((b) => !b.hidden).map((b) => [b.id, b.getBoundingClientRect()]).filter(([, q]) => !q.width || q.left < r.left - 1 || q.right > r.right + 1 || q.top < r.top - 1 || q.bottom > r.bottom + 1).map(([id]) => id);
+        const chips = box.querySelector(".chips")?.getBoundingClientRect();
+        const cut = chips ? [chip, ...modes.children].map((n) => n.getBoundingClientRect()).filter((q) => q.top < chips.bottom && q.right > chips.right + 1).length : -1;
+        return { out, cut, live: Math.round(document.getElementById("live").getBoundingClientRect().width), wide: box.scrollWidth - box.clientWidth };
+      };
+      chip.hidden = false; chip.textContent = "Sub · T1";
+      modes.replaceChildren(...["Slow 10s", "Followers 10m"].map((t) => el("span", "chip", t)));
+      document.getElementById("modtools-btn").hidden = false;
+      const usual = measure();
+      for (const b of extra) b.hidden = false;
+      const all = measure();
+      for (const b of extra) b.hidden = true;
+      return { usual, all, undo: (chip.hidden = wasChip, modes.replaceChildren(...kept), renderInfo(), 1) };
+    });
+    await page.screenshot({ path: dir + "/a11y-bar-" + w + "x" + h + ".png" });
+  }
+  check("in a short window every info bar button lies inside the bar, and no chip is cut in half", Object.values(bars).every((b) => !b.usual.out.length && !b.all.out.length && !b.usual.cut && !b.all.cut), JSON.stringify(bars));
+  check("...and the way into the channel's info stays", Object.values(bars).every((b) => b.usual.live >= 24), JSON.stringify(bars));
   await page.setViewportSize({ width: 320, height: 640 });
   await settle(200);
   await page.screenshot({ path: dir + "/a11y-320.png" });

@@ -728,7 +728,7 @@ function openTab(name, focus = true) {
       login: name, broadcaster: null, isMod: null, subIds: [], badges: {}, ext: new Map(), cheermotes: null,
       twitchEmotes: null, unread: 0, mentioned: false, joined: false, chatters: new Map(), loadedExtras: false,
       seen: new Set(), lastTs: 0, gapFrom: null, historyFailed: {}, extLists: [[], [], []], follow: true, lastTop: 0, holding: false,
-      list: el("ul", "messages"), tabEl: null, row: null, quiet: 0,
+      list: el("ul", "messages"), tabEl: null, row: null, rowFocus: null, quiet: 0,
     };
     tab.list.hidden = true;
     tab.list.setAttribute("role", "log");
@@ -875,6 +875,7 @@ function updateTabEl(tab) {
 function activate(tab) {
   if (active === tab) return;
   const prev = active;
+  if (prev) { prev.rowFocus = null; setRow(prev, null); } // coming back starts at the newest message, following
   active = tab;
   for (const t of tabs.values()) {
     t.list.hidden = t !== tab;
@@ -2892,18 +2893,27 @@ function settleRow(tab) {
   if (li && !rowUsable(li)) setRow(tab, nextRow(li, 1) || nextRow(li, -1), inRow(tab));
 }
 
+// True only while a press of Tab is moving the focus. A window that closes also hands the focus back to the chat if
+// you had clicked in it, and that must not put you on a message: the chat would stop following.
+let tabbing = false;
+window.addEventListener("keydown", (e) => {
+  if (e.key !== "Tab") return;
+  tabbing = true;
+  setTimeout(() => { tabbing = false; });
+}, true);
+
+/** `tab.rowFocus` is what has the focus in the chat, or had it when it went away (null: the focus left by itself). */
 function watchRows(tab) {
   const list = tab.list;
   list.tabIndex = 0;
-  let here = false; // the focus is in the chat, or was when what had it went away
-  list.addEventListener("focusin", () => { here = true; });
+  list.addEventListener("focusin", (e) => { tab.rowFocus = e.target; });
   new MutationObserver((changes) => {
     for (const c of changes) for (const n of c.addedNodes) { // (cards and pictures arrive after their message)
       const li = n.nodeType === 1 && n.isConnected && n.closest(".messages > li");
       if (li && li !== tab.row) linkStops(li, false);
     }
     if (!tab.row) return;
-    const lost = here && tab === active && !openDialogs.length && document.activeElement === document.body;
+    const lost = !!tab.rowFocus && !focusable(tab.rowFocus) && tab === active && !openDialogs.length && document.activeElement === document.body;
     if (tab.row.isConnected) { if (lost) tab.row.focus({ preventScroll: true }); return; }
     // Trimmed, or a button that takes its line away: the line that's now in its place takes over.
     const c = changes.find((x) => [...x.removedNodes].includes(tab.row));
@@ -2912,7 +2922,7 @@ function watchRows(tab) {
     setRow(tab, next || edgeRow(tab, -1), lost);
   }).observe(list, { childList: true, subtree: true });
   list.addEventListener("focus", () => {
-    if (tab.row || !list.matches(":focus-visible")) return; // (a click on the chat focuses it too)
+    if (tab.row || !tabbing) return; // (a click on the chat focuses it too)
     let li = edgeRow(tab, -1);
     if (!tab.follow) { // scrolled up: the last one in view, so what you're reading stays
       const bottom = list.getBoundingClientRect().bottom + 1;
@@ -2924,7 +2934,13 @@ function watchRows(tab) {
   });
   list.addEventListener("focusout", (e) => {
     const to = e.relatedTarget;
-    if (to && !list.contains(to)) here = false;
+    if (!to) setTimeout(() => { // (what had it may be on its way out, which the observer above deals with first)
+      const on = document.activeElement, left = on === document.body;
+      if (list.contains(on) || (left && !focusable(tab.rowFocus))) return;
+      tab.rowFocus = null;
+      if (left && tab.follow && tab.row) setRow(tab, null); // a click on an empty part of the page
+    });
+    else if (!list.contains(to)) tab.rowFocus = null;
     if (!to || !tab.row) return;
     if (!tab.row.contains(to)) tab.row.classList.remove("selected");
     // Moved on while the chat was at its newest: start from the newest again next time.

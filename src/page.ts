@@ -119,8 +119,10 @@ export function renderPage(): string {
     <span id="chat-keys" hidden>Up and down arrows move between messages, Enter opens a message's buttons.</span>
     <div class="infobar" id="infobar" hidden>
       <span class="live" id="live"></span>
-      <span class="sub-chip" id="sub-chip" hidden></span>
-      <span class="modes" id="modes"></span>
+      <span class="chips">
+        <span class="sub-chip" id="sub-chip" hidden></span>
+        <span class="modes" id="modes"></span>
+      </span>
       <button class="icon-btn" id="video-btn" type="button" title="Show or hide the stream" aria-label="Show or hide the stream" aria-pressed="true">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="13" rx="2"/><path d="m8 2 4 4 4-4"/></svg>
       </button>

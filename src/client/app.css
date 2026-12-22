@@ -209,6 +209,7 @@ button.small, a.btn.small { padding: 3px 9px; font-size: 12px; }
 @keyframes title-scroll { to { transform: translateX(var(--shift, 0)); } }
 @keyframes title-again { to { transform: translateX(var(--shift, 0)); } }
 @media (prefers-reduced-motion: reduce) { .infobar .live .title.scrolls .title-text.title-text { animation: none !important; } .infobar .live .title.scrolls { text-overflow: ellipsis; } }
+.infobar .chips { display: contents; }
 .infobar .modes { display: flex; gap: 4px; margin-right: 4px; flex-wrap: nowrap; overflow: hidden; }
 .chip { padding: 1px 7px; border-radius: 10px; background: var(--ghost); color: var(--text); font-size: 11px; white-space: nowrap; }
 .searchbar { flex: none; display: flex; align-items: center; gap: 8px; padding: 6px 12px; border-bottom: 1px solid var(--line); }
@@ -270,7 +271,8 @@ button.small, a.btn.small { padding: 3px 9px; font-size: 12px; }
    chat stays usable with the keyboard open. Deliberately not padded to Twitch's documented
    400×300 minimum: that would only add bars, and the player plays fine at this size. */
 .video { grid-area: video; background: #000; aspect-ratio: 16 / 9; width: 100%; max-height: calc(var(--app-height, 100dvh) * 0.45); }
-.video .player-host { width: 100%; height: 100%; display: grid; place-items: center; }
+/* (a definite row: with an automatic one the player's height: 100% means its default 150px, taller than a small box) */
+.video .player-host { width: 100%; height: 100%; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); place-items: center; }
 .video iframe { display: block; width: 100%; height: 100%; border: 0; }
 .video video { display: block; width: 100%; height: 100%; background: #000; }
 /* Shown instead of the player when its script can't load; the video area is always dark. */
@@ -287,11 +289,15 @@ button.small, a.btn.small { padding: 3px 9px; font-size: 12px; }
 .app.short .tab button { padding-block: 4px; }
 .app.short footer { padding-block: 4px 6px; }
 .app.short .video { max-height: calc(var(--app-height, 100dvh) * .28); }
-.app.short .infobar { flex-wrap: nowrap; padding-block: 2px; overflow-x: auto; scrollbar-width: none; }
-.app.short .infobar .live { flex-basis: 60px; min-width: 60px; }
-.app.short .infobar .icon-btn { flex: none; }
+/* One row, and the buttons always fit: the chips give way first (each shows whole or not at all, as those that
+   don't fit wrap out of sight), then the title. */
+.app.short .infobar { flex-wrap: nowrap; padding-block: 2px; }
+.app.short .infobar .live { flex-basis: 60px; min-width: 0; }
+.app.short .infobar .chips { flex: 0 1000 auto; min-width: 0; height: 20px; display: flex; flex-wrap: wrap; gap: 0 4px; line-height: 18px; overflow: hidden; }
+.app.short .infobar .chips::before { content: ""; height: 100%; } /* (so even the first chip can wrap) */
+.app.short .infobar .modes { display: contents; }
+.app.short .infobar button { flex: none; }
 .app.tiny .video { max-height: calc(var(--app-height, 100dvh) * .22); }
-.app.tiny .infobar .live, .app.tiny .infobar .modes, .app.tiny .infobar .sub-chip { display: none; }
 .app.tiny .messages { padding: 2px 0; }
 /* Video beside the chat: on wide screens, and on a phone turned sideways (short and wide). */
 @media (min-width: 1000px), (orientation: landscape) and (max-height: 520px) and (min-width: 560px) {
